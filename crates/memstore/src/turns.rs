@@ -1151,7 +1151,12 @@ pub async fn resume(
          of files, which may have changed since.",
     );
     if members.len() > 1 {
-        let path: Vec<String> = members.iter().map(|m| m.name().0).collect();
+        // In the order each took it up. The session it began in is first, and is named again where it took the
+        // work back later (it then stands where it last took it up).
+        let mut path: Vec<String> = members.iter().map(|m| m.name().0).collect();
+        if members[0].name() != root && members.iter().any(|m| m.name() == root) {
+            path.insert(0, root.0.clone());
+        }
         text.push_str(&format!(
             "\nIt is one piece of work carried from agent to agent ({}), and {} names it in each of them: this is \
              the session it was last taken up in, {}.",

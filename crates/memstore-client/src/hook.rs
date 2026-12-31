@@ -6916,7 +6916,17 @@ pub async fn resume(ask: Resume<'_>) -> Result<()> {
             "this AmpUp Memory server doesn't resume sessions yet (it answered without a handoff): it needs a newer engine"
         );
     };
-    println!("{text}");
+    // Written, not printed: a reader that stops early (`| head`) ends the command quietly.
+    let mut out = std::io::stdout().lock();
+    macro_rules! say {
+        ($($arg:tt)*) => {{
+            use std::io::Write as _;
+            if writeln!(out, $($arg)*).is_err() {
+                return Ok(());
+            }
+        }};
+    }
+    say!("{text}");
     // The session asking holds the chain from now on: its checkpoints say which session it took up.
     if let (Some(t), Some(from)) = (
         req["not_session_id"].as_str(),
@@ -6931,11 +6941,11 @@ pub async fn resume(ask: Resume<'_>) -> Result<()> {
             git(&["rev-parse", "--short", "HEAD"]),
         ) {
             match dirty_count(&cwd) {
-                Some(changed) => println!(
+                Some(changed) => say!(
                     "\nThis checkout now: branch {branch} at {head}, {changed} file{} with uncommitted changes.",
                     if changed == 1 { "" } else { "s" }
                 ),
-                None => println!("\nThis checkout now: branch {branch} at {head}."),
+                None => say!("\nThis checkout now: branch {branch} at {head}."),
             }
             // Its work is on another branch or commit than this checkout's: said, never switched to.
             let was = &v["checkout"];
@@ -6946,7 +6956,7 @@ pub async fn resume(ask: Resume<'_>) -> Result<()> {
                 let has = was["head"].as_str().is_some_and(|h| {
                     git(&["cat-file", "-e", &format!("{h}^{{commit}}")]).is_some()
                 });
-                println!(
+                say!(
                     "The session's checkout was elsewhere ({}{}): {}",
                     was["branch"].as_str().unwrap_or("no branch"),
                     was["head"]
@@ -6963,7 +6973,7 @@ pub async fn resume(ask: Resume<'_>) -> Result<()> {
             }
         }
     } else if req.get("repo").is_some() {
-        println!(
+        say!(
             "Asked for: a session in {} that {}. Name one with --session <id> (search_sessions lists yours), or \
              another agent with --from.",
             req["repo"].as_str().unwrap_or_default(),
