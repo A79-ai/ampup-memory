@@ -14684,6 +14684,11 @@ async fn a_forgotten_part_leaves_its_sessions_row_too() {
     let hold = dir.path().join("hold");
     for (tag, finished) in [("routed", true), ("routedheld", false)] {
         let id = begun(0, tag).await;
+        if !finished {
+            // Past the early write of its opening, 2 s after it: the next write of a row is the forget's.
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            flush().await;
+        }
         let part = part(&id).await;
         std::fs::write(hold.join("advising"), "").unwrap();
         let question = format!("xask{tag} renewal, how long");
@@ -14711,6 +14716,25 @@ async fn a_forgotten_part_leaves_its_sessions_row_too() {
         ask(0, "/forget", part).await;
         assert_eq!(without(&id, tag).await, (false, None));
     }
+
+    // One whose commit lands and is answered, and after which the ledger, that its server reads again for another request
+    // meanwhile, can't be read: it says that it is made and not finished, and made again is finished.
+    let id = begun(0, "thenunread").await;
+    let named = part(&id).await;
+    let (at, by) = (format!("{}/forget?org=acme", urls[0]), alice.clone());
+    held[0].once_forgotten(&scope, move |h| {
+        *h.fails.lock().unwrap() = Some(table(memstore::SYSTEM_NS, memstore::LEDGER));
+        let none = json!({"episode_id": "none"});
+        let other = post(&at, &by, &none);
+        tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(other));
+    });
+    let (status, said) = sent(0, "/forget", named.clone()).await;
+    *held[0].fails.lock().unwrap() = None;
+    assert!(held[0].did(), "not listed");
+    let words = "some of this is forgotten, but not all of it yet. Forget it again";
+    assert!(status == 503 && said.contains(words), "{status}: {said}");
+    ask(0, "/forget", named).await;
+    assert_eq!(without(&id, "thenunread").await, (false, None));
 
     // A forget whose commit lands with its answer lost: made, as the ledger says, and finished. Where that can't be read
     // either, it says so, and made again is finished. A whole conversation's as a part's.

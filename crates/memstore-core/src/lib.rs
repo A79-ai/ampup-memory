@@ -17017,7 +17017,8 @@ impl Store {
     /// [`Store::forget`] of `episode_id`, and with it each of `also` (other versions of the same thing, records of
     /// it) whose own `is_author` accepts every committed row of it, in the same commit: one owner check and one
     /// ledger append for all of them, not one each. Only when `episode_id` itself is forgotten: else `None`, and
-    /// nothing is. For each of `also`, whether it was forgotten.
+    /// nothing is. For each of `also`, whether it was forgotten. [`NotFinished`] where what fails comes once some of
+    /// them are.
     pub async fn forget_with(
         &self,
         scope: &Scope,
@@ -17075,11 +17076,20 @@ impl Store {
         let made = self
             .change_acl_why(scope, actor, &targets, &no_one, Why::Forgot)
             .await;
-        if let Err(e) = made {
-            self.forgot_all_the_same(scope, &targets, e).await?;
+        let made = match made {
+            Ok(changed) => changed > 0,
+            Err(e) => {
+                self.forgot_all_the_same(scope, &targets, e).await?;
+                true
+            }
+        };
+        match self.say_forgot(scope, actor, episode_id).await {
+            Err(e) if made => {
+                eprintln!("forget in {scope}: made, but not finished: {e:#}");
+                Err(NotFinished::some().into())
+            }
+            said => said.map(|()| Some(flags)),
         }
-        self.say_forgot(scope, actor, episode_id).await?;
-        Ok(Some(flags))
     }
 
     /// Records that the author of `id`, hidden already by something else (a change they applied to their notes), forgot it:
