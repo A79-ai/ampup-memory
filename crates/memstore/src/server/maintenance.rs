@@ -585,6 +585,8 @@ async fn turn(
         }
     }
     let mut purged_episodes = false;
+    // The purge's tables whose replaced files were kept ([`crate::offboard::KeptReplaced`]).
+    let mut kept: Vec<&str> = vec![];
     for &table in &tables {
         if left().is_zero() {
             ended = ended.and(Ended::OutOfBudget);
@@ -603,6 +605,9 @@ async fn turn(
                     && crate::offboard::ERASED_TABLES.contains(&table)
                 {
                     erasure.stop();
+                    if e.is::<crate::offboard::KeptReplaced>() {
+                        kept.push(table);
+                    }
                 }
                 failed(&mut ended, &e)
             }
@@ -638,9 +643,12 @@ async fn turn(
             v["finished"] = json!(false);
             v["left_for_later"] = json!(left + waiting);
         }
-        if took > 0 || failed || left > 0 || waiting > 0 {
+        if !kept.is_empty() {
+            v["replaced_files_kept"] = json!(kept);
+        }
+        if took > 0 || failed || left > 0 || waiting > 0 || !kept.is_empty() {
             let detail = format!(
-                "scheduled purge (deleted at the source or past retention for over {}s): {}{}{}",
+                "scheduled purge (deleted at the source or past retention for over {}s): {}{}{}{}",
                 c.purge_grace.as_secs(),
                 serde_json::to_string(&e.counts).unwrap_or_default(),
                 match waiting {
@@ -655,6 +663,14 @@ async fn turn(
                     (_, 0) => String::new(),
                     (_, n) => format!(
                         ": unfinished ({n} record(s) were written again while it ran and are left for the next night)"
+                    ),
+                },
+                match kept.is_empty() {
+                    true => String::new(),
+                    false => format!(
+                        ": the files that {} had before were kept, as the table didn't read back as it should, and may \
+                         hold what was deleted: a later purge may leave them, so someone has to look",
+                        kept.join(", ")
                     ),
                 }
             );

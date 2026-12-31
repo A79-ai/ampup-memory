@@ -181,6 +181,19 @@ impl std::fmt::Display for PutOff {
 
 impl std::error::Error for PutOff {}
 
+/// A rewrite committed, and the table read back doesn't hold what it should: the files it replaced were kept, and an
+/// erasure run again may find nothing to take out, and leave them. Someone has to look.
+#[derive(Debug)]
+pub struct KeptReplaced(String);
+
+impl std::fmt::Display for KeptReplaced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for KeptReplaced {}
+
 /// How a rewrite of the episodes that drops nothing keeps them found by searches: before its commit, under the
 /// scope's index turn, it leaves the index a record of what it did ([`crate::search::passages::rewritten`]).
 struct Cover {
@@ -2310,16 +2323,16 @@ impl Store {
     /// `why` the rewrite `id` of `ident` doesn't hold what it should, as an error: what it replaced is kept, its sweep
     /// mark taken off so no sweep deletes that. Said in the log first, and again if the mark couldn't be.
     async fn kept_replaced(&self, ident: &TableIdent, id: &str, why: String) -> anyhow::Error {
-        eprintln!("memstore: {why}");
+        eprintln!("ALERT memstore: {why}");
         match self.swept(ident, |s| s.contains(id), true).await {
-            Ok(_) => anyhow::anyhow!(why),
+            Ok(_) => KeptReplaced(why).into(),
             Err(e) => {
                 let left = format!(
                     "{why}. BUT the mark {SWEEP_PROP} of {ident} is still there, and the next sweep deletes what was \
                      replaced: remove it first ({e:#})"
                 );
-                eprintln!("memstore: {left}");
-                anyhow::anyhow!(left)
+                eprintln!("ALERT memstore: {left}");
+                KeptReplaced(left).into()
             }
         }
     }
