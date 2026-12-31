@@ -957,6 +957,39 @@ async fn tidy_manifest(uri: &str) {
     }
 }
 
+/// Joins the files of an index's marks (`files.lance`, at `uri`) once there are more than [`MAX_FRAGMENTS`], every mark
+/// kept. Each update adds a file of them, and they are read whole at every update and by each server that opens the
+/// index, a request or more a file. Called before an update adds its own, by the holder of the scope's index turn. Not
+/// joined is only logged: the next update tries again.
+pub(crate) async fn join_marks(store: &Store, scope: &Scope, uri: &str) -> Result<()> {
+    let ds = match open_ds(uri).await {
+        Ok(d) if d.fragments().len() > MAX_FRAGMENTS => d,
+        Ok(_) | Err(lance::Error::DatasetNotFound { .. }) => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("open {uri}")),
+    };
+    dropping::may_write(store, scope).await?;
+    let (files, started) = (ds.fragments().len(), std::time::Instant::now());
+    let joined = async {
+        // The joined file is in no version before it, which is one way a server tells that the index it holds wasn't
+        // deleted ([`deleted_since`]): the id first, which tells it from then on.
+        let mut ds = identified(ds).await?;
+        let options = lance::dataset::optimize::CompactionOptions {
+            num_threads: Some(1),
+            ..Default::default()
+        };
+        lance::dataset::optimize::compact_files(&mut ds, options, None).await?;
+        anyhow::Ok(ds.fragments().len())
+    };
+    match joined.await {
+        Ok(now) => eprintln!(
+            "memstore: joined the {files} files of {uri} into {now} in {} ms",
+            started.elapsed().as_millis()
+        ),
+        Err(e) => eprintln!("memstore: the files of {uri} not joined: {e:#}"),
+    }
+    Ok(())
+}
+
 /// Deletes the versions of an index's manifest or progress record (`staged.lance`) made more than
 /// [`keep_versions_secs`] ago, and the files only they used, at most once in that time per dataset. Every update leaves
 /// one or two behind, which nothing reads again. Called before the write that replaces the newest version, which is
@@ -4493,6 +4526,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
         ))],
     )?;
     running.step(format!("fact index of {scope}: marks and old versions"));
+    join_marks(store, scope, &Part::Files.uri(base, scope)).await?;
     // The mark is the commit: not once a delete of this index began, however long the steps before it took.
     dropping::may_write(store, scope).await?;
     append_part(base, scope, Part::Files, vec![marks], files_schema()).await?;
