@@ -18542,23 +18542,24 @@ impl Store {
     /// (`advice-requests/`) from the ledger every server reads, without reading each scope.
     pub async fn committed_by(&self, prefix: &str, since: i64) -> Result<(BTreeSet<String>, i64)> {
         let snap = self.rows(SYSTEM_NS, LEDGER).await?;
-        let (mut found, mut newest) = (BTreeSet::new(), since);
-        for b in snap.rows.iter() {
-            let (actor, branch, sc) = (
-                strings(b, "actor"),
-                strings(b, "branch"),
-                strings(b, "scope"),
-            );
-            let recorded = timestamps(b, "recorded_at");
-            for i in 0..b.num_rows() {
-                let at = recorded[i].unwrap_or_default();
-                if at > since && branch[i] == MAIN && actor[i].starts_with(prefix) {
-                    found.insert(sc[i].clone());
-                    newest = newest.max(at);
+        // Every scope's commits, gone over at each poll: only the rows since are read past their time.
+        Ok(running::cpu(many(&snap.rows), || {
+            let (mut found, mut newest) = (BTreeSet::new(), since);
+            for b in snap.rows.iter() {
+                let col = |c: &str| text(b, c).expect("a ledger column of text");
+                let (actor, branch, sc) = (col("actor"), col("branch"), col("scope"));
+                for (i, at) in timestamps(b, "recorded_at").into_iter().enumerate() {
+                    let at = at.unwrap_or_default();
+                    if at > since && branch.value(i) == MAIN && actor.value(i).starts_with(prefix) {
+                        if !found.contains(sc.value(i)) {
+                            found.insert(sc.value(i).to_string());
+                        }
+                        newest = newest.max(at);
+                    }
                 }
             }
-        }
-        Ok((found, newest))
+            (found, newest)
+        }))
     }
 
     /// Per namespace with anything in the ledger, how many rows it has there and the newest one's time (µs), from
@@ -18575,17 +18576,20 @@ impl Store {
         {
             return Ok(v.clone());
         }
-        let mut by: HashMap<String, (u64, i64)> = HashMap::new();
-        for b in snap.rows.iter() {
-            let sc = strings(b, "scope");
-            let recorded = timestamps(b, "recorded_at");
-            for i in 0..b.num_rows() {
-                let e = by.entry(sc[i].clone()).or_default();
-                e.0 += 1;
-                e.1 = e.1.max(recorded[i].unwrap_or_default());
+        let v: Versions = running::cpu(many(&snap.rows), || {
+            let mut by: HashMap<&str, (u64, i64)> = HashMap::new();
+            let cols: Vec<_> = (snap.rows.iter())
+                .map(|b| text(b, "scope").expect("scope"))
+                .collect();
+            for (b, sc) in snap.rows.iter().zip(&cols) {
+                for (i, at) in timestamps(b, "recorded_at").into_iter().enumerate() {
+                    let e = by.entry(sc.value(i)).or_default();
+                    e.0 += 1;
+                    e.1 = e.1.max(at.unwrap_or_default());
+                }
             }
-        }
-        let v: Versions = Arc::new(by);
+            Arc::new(by.into_iter().map(|(s, v)| (s.to_string(), v)).collect())
+        });
         *LAST.lock().unwrap() = Some((snap.rows.clone(), v.clone()));
         Ok(v)
     }
@@ -22730,6 +22734,11 @@ fn after_model(id: &str) -> Option<&str> {
                 && i > 0)
                 .then(|| &id[i..])
         })
+}
+
+/// Whether `rows` are enough for a pass over them to be kept off the async workers ([`running::cpu`]).
+fn many(rows: &[RecordBatch]) -> bool {
+    rows.iter().map(|b| b.num_rows()).sum::<usize>() >= running::CPU_ROWS
 }
 
 /// Every row of text column `col` of `b` (as stored, or coded in the table cache: [`coded`]).
