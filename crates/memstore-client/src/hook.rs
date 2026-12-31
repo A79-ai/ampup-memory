@@ -6535,22 +6535,25 @@ fn git_in(cwd: &str, args: &[&str]) -> Option<String> {
 fn dirty_count(cwd: &str) -> Option<usize> {
     // Every setting's name, read as bytes: no pattern of git's own decides which is a filter's.
     let listed = git_in(cwd, &["config", "--null", "--name-only", "--list"])?;
+    // A name that isn't text as git holds it can't be named back to git exactly: nothing is counted.
+    if listed.contains('\u{FFFD}') {
+        return None;
+    }
     let mut off: Vec<String> = vec![];
     for name in listed.split('\0') {
-        let n = name.trim();
-        let lower = n.to_ascii_lowercase();
+        let lower = name.to_ascii_lowercase();
         let Some(end) = [".clean", ".smudge", ".process", ".required"]
             .iter()
             .find(|e| lower.ends_with(**e))
         else {
             continue;
         };
-        if !lower.starts_with("filter.") || n.len() <= "filter.".len() + end.len() {
+        if !lower.starts_with("filter.") || name.len() < "filter.".len() + end.len() {
             continue;
         }
-        // A driver's name can't be given on a command line where it holds a line break or an `=`.
-        let driver = &n["filter.".len()..n.len() - end.len()];
-        if driver.contains(['\n', '=']) {
+        // A driver with no name, or one a command line can't hold (a line break, an `=`): nothing is counted.
+        let driver = &name["filter.".len()..name.len() - end.len()];
+        if driver.is_empty() || driver.contains(['\n', '\r', '=']) || driver != driver.trim() {
             return None;
         }
         for (key, value) in [
