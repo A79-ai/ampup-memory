@@ -11986,6 +11986,56 @@ async fn a_failed_saves_other_append_leaves_no_text_behind() {
     assert_eq!(left, Vec::<PathBuf>::new(), "its text");
 }
 
+/// A server stops while it takes a save refused for a forgotten person out of storage, before either table's rows went:
+/// the same person's forget, run again, leaves neither the text nor a fact of it in any file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forget_run_again_finishes_what_a_stopped_server_was_taking_back() {
+    use memstore::forgets::Begun;
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::local_store(dir.path()).await;
+    let op = memstore::people::directory::Actor {
+        user: "op".into(),
+        superuser: true,
+        ..Default::default()
+    };
+    for (org, stops_at) in [("one", memstore::FACTS), ("two", memstore::EPISODES)] {
+        let made = json!({"op": "create_org", "org": org, "admin": "alice@acme.com"});
+        memstore::people::directory::apply(&store, &op, &serde_json::from_value(made).unwrap())
+            .await
+            .unwrap();
+        let scope = Scope::org(org).unwrap();
+        store.ensure_scope(&scope).await.unwrap();
+        let forget = || memstore::offboard::forget_user(&store, &op, "bea@acme.com", Some(org));
+
+        let stops = DemoteMidForget::on(store.catalog());
+        let server = Store::new(stops.clone());
+        let began = server.directory_loaded_after(None).await.unwrap().last_at;
+        forget().await.unwrap();
+        // The save's own append is the table's first update, the taking back its next.
+        let updates = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        stops.before(&scope.namespace(), stops_at, usize::MAX, move || {
+            let nth = updates.fetch_add(1, Ordering::SeqCst);
+            async move { assert!(nth == 0, "the server stops here") }
+        });
+        let (text, value) = (format!("xqtext{org}"), format!("xqvalue{org}"));
+        let source = "mcp:remember_memory:bea@acme.com:notes";
+        let note = Episode::new(source, text.as_bytes(), &["*"]);
+        let fact = Fact::new("deal:one", "owner", &value).from_episodes(&[&note]);
+        let (notes, facts) = ([note], [fact]);
+        let save = server.commit(&scope, "bea@acme.com", &notes, &facts);
+        let heard = memstore::log_org::since(Some(Begun::At(began)), save).await;
+        assert!(heard.is_err(), "{org}: saved after their forget");
+        *stops.before.lock().unwrap() = None;
+        let left = |word: &str| files_with(dir.path(), word);
+        let midway = !left(&value).is_empty() || !left(source).is_empty();
+        assert!(midway, "{org}: it did not stop midway");
+
+        forget().await.unwrap();
+        assert_eq!(left(&value), Vec::<PathBuf>::new(), "{org}: the fact");
+        assert_eq!(left(&text), Vec::<PathBuf>::new(), "{org}: the text");
+    }
+}
+
 /// A record deleted without holding it back and written again while a purge takes it is a new one: its new rows and
 /// what cites them stay, with its body, however far the purge has come and also where they say what the old ones said.
 /// The rows from before go. Of a record deleted for good beside it everything goes, what was written or logged meanwhile

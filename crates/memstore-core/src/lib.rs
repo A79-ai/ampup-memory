@@ -12429,13 +12429,15 @@ impl Store {
     }
 
     /// Deletes the texts `commit` put of `episodes`, once it is sure to land nowhere: its rows are read by no one, nor
-    /// would a forget find their texts. Best effort: a failure is said.
-    async fn take_back_texts(&self, ns: &str, commit: &str, episodes: &[Episode]) {
+    /// would a forget find their texts. Best effort: a failure is said, and answered as false.
+    async fn take_back_texts(&self, ns: &str, commit: &str, episodes: &[Episode]) -> bool {
         LANDED_NOWHERE.lock().unwrap().insert(commit.to_string());
         let texts: Vec<&Episode> = episodes.iter().collect();
         if let Err(e) = self.take_back_unnamed(ns, commit, &texts).await {
             eprintln!("a text of {ns} no commit has stays in storage: {e:#}");
+            return false;
         }
+        true
     }
 
     /// Deletes the texts of `episodes` that no commit but `commit` has a row of ([`Store::take_back`]).

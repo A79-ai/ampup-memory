@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
 use anyhow::Result;
-use arrow_array::{Array, ArrayRef, RecordBatch, StringArray};
+use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, StringArray};
 
 use crate::people::directory::{Directory, Folded, Org, forgets};
 use crate::{
@@ -313,31 +313,43 @@ impl Store {
 
     /// Takes commits refused so out of storage: their rows in `tables`, and the texts no other commit has. No ledger row
     /// names them, so no reader saw them.
+    ///
+    /// The rows of the episodes go last, and only once all else has: a forget finds what is left of a person by them, so
+    /// one run again finishes what a server that stopped, or a step that failed, left.
     pub(crate) async fn take_back_commits(
         &self,
         ns: &str,
         commits: &[(String, Arc<[Episode]>)],
         tables: &[&str],
     ) {
-        let took = async {
-            let ids: Vec<&str> = commits.iter().map(|(id, _)| id.as_str()).collect();
-            self.appends_ended(&ids).await;
-            for (id, episodes) in commits.iter().filter(|(_, e)| !e.is_empty()) {
-                self.take_back_texts(ns, id, episodes).await;
+        let ids: Vec<&str> = commits.iter().map(|(id, _)| id.as_str()).collect();
+        self.appends_ended(&ids).await;
+        let rows_of = async |table: &str| {
+            let mut others = |b: &RecordBatch| -> Result<BooleanArray> {
+                let ids = strings(b, "commit_id").into_iter();
+                Ok(ids
+                    .map(|c| Some(!commits.iter().any(|(id, _)| *id == c)))
+                    .collect())
+            };
+            match self.rewrite_table(ns, table, &mut others).await {
+                Ok(_) => true,
+                Err(e) => {
+                    eprintln!(
+                        "what refused commits to {ns} wrote to {table} stays in storage: {e:#}"
+                    );
+                    false
+                }
             }
-            for table in tables {
-                self.rewrite_table(ns, table, &mut |b| {
-                    Ok(strings(b, "commit_id")
-                        .iter()
-                        .map(|c| Some(!commits.iter().any(|(id, _)| id == c)))
-                        .collect())
-                })
-                .await?;
-            }
-            anyhow::Ok(())
         };
-        if let Err(e) = took.await {
-            eprintln!("what refused commits to {ns} wrote stays in storage: {e:#}");
+        let mut all = true;
+        for table in tables.iter().filter(|t| **t != EPISODES) {
+            all &= rows_of(table).await;
+        }
+        for (id, episodes) in commits.iter().filter(|(_, e)| !e.is_empty()) {
+            all &= self.take_back_texts(ns, id, episodes).await;
+        }
+        if all && tables.contains(&EPISODES) {
+            rows_of(EPISODES).await;
         }
     }
 }
