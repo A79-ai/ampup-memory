@@ -144,6 +144,18 @@ pub(crate) fn self_command() -> String {
     }
 }
 
+/// This binary as a person types it in a terminal. On Windows that is PowerShell or cmd, and PowerShell reads a quoted
+/// path as only a string: so bare, as Codex's hooks have it ([`program`]), else quoted after PowerShell's `&`.
+pub(crate) fn typed_command() -> String {
+    #[cfg(windows)]
+    return match windows_bare(&exe()) {
+        Some(bare) => bare.replace("\\\\", "\\"),
+        None => format!("& \"{}\"", exe()),
+    };
+    #[cfg(not(windows))]
+    quoted(&exe())
+}
+
 /// A word for a shell command line, quoted where it needs to be.
 fn quoted(s: &str) -> String {
     shlex::try_quote(s).map_or_else(|_| crate::naming::BIN.into(), |q| q.into_owned())

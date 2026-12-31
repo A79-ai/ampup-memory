@@ -20330,9 +20330,18 @@ async fn mcp(
             crate::phases::mark("call");
             let name = req["params"]["name"].as_str().unwrap_or_default();
             let _running = crate::running::running(format!("tool {name}"));
-            // The advice and session tools carry what a person typed: masked before anything reads it.
             // The Codex conversation an agent's own call is made in, and what a session it opens there is kept under.
-            let agent = codex_agent(app, &req["params"]);
+            let store = state.store.read().unwrap().clone();
+            let agent = match name {
+                "get_advice" | "start_session" | "end_session" => {
+                    match codex_agent(&store, scope, who, app, &req["params"]).await {
+                        Ok(a) => a,
+                        Err(e) => return ok(text(format!("{e:#}"), true)),
+                    }
+                }
+                _ => None,
+            };
+            // The advice and session tools carry what a person typed: masked before anything reads it.
             let said = matches!(name, "get_advice" | "start_session" | "end_session").then(|| {
                 let mut a = said_redacted(req["params"]["arguments"].clone());
                 // Never `codex` alone, whatever the agent says: that is a session Codex's own hooks opened.
@@ -20417,7 +20426,6 @@ async fn mcp(
                 a
             });
             let args = said.as_ref().unwrap_or(&req["params"]["arguments"]);
-            let store = state.store.read().unwrap().clone();
             if acting && !ACTING_TOOLS.contains(&name) {
                 eprintln!("mcp {name} refused for {}: acting for a member", who.user());
                 return ok(text(
@@ -25113,19 +25121,34 @@ fn chatgpt_thread(params: &Value) -> Option<String> {
     (!t.is_empty() && t.len() <= 128).then(|| t.to_string())
 }
 
-/// The conversation a call through OpenAI's connector was made in where the agent is Codex: `_meta`'s `sessionId`, the
-/// `session_id` Codex gives its hooks. The connector passes on no turn metadata ([`codex_thread`]).
+/// The conversation a call through OpenAI's connector was made in: `_meta`'s `sessionId`, in Codex the `session_id` it
+/// gives its hooks. ChatGPT's calls carry one too, so it doesn't say which of them is calling ([`codex_agent`]).
 fn connector_thread(app: &str, params: &Value) -> Option<String> {
     let t = params["_meta"]["sessionId"].as_str()?.trim();
     (app == "openai-mcp" && !t.is_empty() && t.len() <= 128).then(|| t.to_string())
 }
 
 /// The conversation a Codex agent's own call was made in, and the harness a session it opens there is kept under, by
-/// the way the call came: OpenAI's connector, or our plugin's (or the person's own) entry for this server.
-fn codex_agent(app: &str, params: &Value) -> Option<(String, &'static str)> {
+/// the way the call came: our plugin's (or the person's own) entry for this server, or OpenAI's connector. Through the
+/// connector it is Codex where the agent says so, or where `who` has a Codex session open in that conversation.
+async fn codex_agent(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    app: &str,
+    params: &Value,
+) -> Result<Option<(String, &'static str)>> {
     use crate::sessions::{AGENT, CONNECTOR};
-    (connector_thread(app, params).map(|t| (t, CONNECTOR)))
-        .or_else(|| codex_thread(params).map(|t| (t, AGENT)))
+    if let Some(t) = codex_thread(params) {
+        return Ok(Some((t, AGENT)));
+    }
+    let Some(t) = connector_thread(app, params) else {
+        return Ok(None);
+    };
+    let says = (params["arguments"]["harness"].as_str())
+        .is_some_and(|h| h.trim().to_ascii_lowercase().starts_with("codex"));
+    let codex = says || (crate::sessions::codex_in(store, scope, who, &t).await?).is_some();
+    Ok(codex.then_some((t, CONNECTOR)))
 }
 
 /// What an agent's end of a session Codex's hooks have open is answered.

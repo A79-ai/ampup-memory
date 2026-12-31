@@ -322,7 +322,7 @@ pub async fn bridge(hooks: Option<&str>) -> Result<()> {
                     if msg["method"] == "initialize" {
                         unsigned.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
-                    id.map(|id| unsigned_answer(&client, id, &msg))
+                    id.map(|id| unsigned_answer(&client, codex, id, &msg))
                 }
                 Err(e) => id.map(|id| {
                     json!({"jsonrpc": "2.0", "id": id,
@@ -362,7 +362,19 @@ const TOOLS_CHANGED: &str = r#"{"jsonrpc":"2.0","method":"notifications/tools/li
 /// The bridge's own answer to a request that isn't a tool call where nobody is signed in (or the sign-in can't be
 /// renewed): a server that works and has no tools yet. Nothing is sent anywhere for it. The instructions are read
 /// once, and stay in the agent's context after the sign-in, so they say what holds then too.
-fn unsigned_answer(client: &Client, id: Value, msg: &Value) -> Value {
+fn unsigned_answer(client: &Client, codex: bool, id: Value, msg: &Value) -> Value {
+    // Codex lists a server's tools once per conversation.
+    let after = match codex {
+        true => format!(
+            "They work from the person's next conversation after they sign in, with {} in a terminal.",
+            client.codex_join()
+        ),
+        false => format!(
+            "They appear here once the person signs in, with /ampup-memory:login where that command is, else {}: once \
+             they have, use them, and don't bring up the earlier sign-in state.",
+            client.join_hint()
+        ),
+    };
     let result = match msg["method"].as_str().unwrap_or_default() {
         "initialize" => json!({
             "protocolVersion": msg["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
@@ -370,9 +382,7 @@ fn unsigned_answer(client: &Client, id: Value, msg: &Value) -> Value {
             "serverInfo": {"name": crate::naming::MCP_SERVER, "version": env!("CARGO_PKG_VERSION")},
             "instructions": format!(
                 "AmpUp Memory, the team memory. When this conversation started nobody was signed in to it on this \
-                 machine, so it had no tools. They appear here once the person signs in, with /ampup-memory:login where \
-                 that command is, else {}: once they have, use them, and don't bring up the earlier sign-in state.",
-                client.join_hint()
+                 machine, so it had no tools. {after}"
             ),
         }),
         "ping" => json!({}),
@@ -680,7 +690,7 @@ impl Client {
     /// [`Self::join_hint`] for Codex, whose plugin puts this program where a terminal may not look: by its whole path.
     fn codex_join(&self) -> String {
         let args = crate::client::sign_in_args(Some(&self.url), self.org.as_deref());
-        format!("`{} join {args}`", crate::hook_install::self_command())
+        format!("`{} join {args}`", crate::hook_install::typed_command())
     }
 
     /// Whether the memory is personal mode's local server, the one a session's start starts where nothing answers

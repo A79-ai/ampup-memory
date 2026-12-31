@@ -4798,6 +4798,20 @@ pub async fn starting(
 pub const CONNECTOR: &str = "codex:connector";
 pub const AGENT: &str = "codex:agent";
 
+/// The harness of the Codex session `who` has open in conversation `thread`, if any.
+pub async fn codex_in(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    thread: &str,
+) -> Result<Option<String>> {
+    let (open, _) = open_in_thread(store, scope, who, &json!({"thread": thread})).await?;
+    let harness = open.and_then(|l| l.session?.harness);
+    Ok(harness
+        .filter(|h| h.split(':').next() == Some("codex"))
+        .map(|h| h.to_string()))
+}
+
 /// Whether Codex's hooks have a session of `who`'s open in conversation `thread`.
 pub async fn hooks_have(
     store: &Store,
@@ -4805,11 +4819,8 @@ pub async fn hooks_have(
     who: &Principal,
     thread: &str,
 ) -> Result<bool> {
-    let (open, _) = open_in_thread(store, scope, who, &json!({"thread": thread})).await?;
-    let harness = open.and_then(|l| l.session?.harness);
-    Ok(harness.is_some_and(|h| {
-        ![CONNECTOR, AGENT].contains(&h.as_ref()) && h.split(':').next() == Some("codex")
-    }))
+    let harness = codex_in(store, scope, who, thread).await?;
+    Ok(harness.is_some_and(|h| ![CONNECTOR, AGENT].contains(&h.as_str())))
 }
 
 /// Open session `l` as a start with `args` finds it: one Codex's agent opened ([`CONNECTOR`], [`AGENT`]) before its
