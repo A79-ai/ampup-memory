@@ -15161,7 +15161,18 @@ async fn a_purge_erases_what_its_author_forgot_and_nothing_else() {
     let forgot = store.forget_fact(&acme, carol, &single.fact_id, sentence);
     forgot.await.unwrap();
 
-    let stays = ["block", "kept", "last", "ops", "unsaid", "read"].map(|w| format!("xqstays {w}"));
+    // The versions of her profile, whose lines hold her notes' words: one that names a note she forgot, and one that
+    // names none.
+    let profile = |of: &Episode, text: &str| {
+        let line = json!({"text": text, "from": of.episode_id, "notes": [of.episode_id]});
+        let body = json!({"lines": [line]}).to_string();
+        made(&hers("memstore:profile"), Some("profile-mine/c"), &body)
+    };
+    save(&profile(&paste, "xqline of a forgotten note")).await;
+    save(&profile(&read, "xqstays line")).await;
+
+    let stays = ["block", "kept", "last", "ops", "unsaid", "read", "line"];
+    let stays = stays.map(|w| format!("xqstays {w}"));
     let texts = |word: &str| {
         let bodies = |p: &PathBuf| p.parent().is_some_and(|d| d.ends_with("bodies"));
         files_with(dir.path(), word)
@@ -15227,6 +15238,15 @@ async fn a_purge_erases_what_its_author_forgot_and_nothing_else() {
     let left = files_with(dir.path(), "xqgone");
     assert_eq!(left, Vec::<PathBuf>::new());
     assert_eq!(names().await, 0);
+    assert_eq!(
+        texts("xqline"),
+        0,
+        "a profile kept a forgotten note's words"
+    );
+    // Nor does one written back once the note's text is gone.
+    save(&profile(&paste, "xqline written back")).await;
+    now().purge_retracted_in(&ns).await.unwrap();
+    assert_eq!(texts("xqline"), 0, "a profile written back");
     for word in &stays {
         assert_eq!(texts(word), 1, "{word} went");
     }
@@ -15258,6 +15278,9 @@ async fn a_purge_erases_what_its_author_forgot_and_nothing_else() {
     };
     save(&paste).await;
     assert!(reads(&store, &paste).await && reads(&now(), &paste).await);
+    save(&profile(&paste, "xqstays again")).await;
+    now().purge_retracted_in(&ns).await.unwrap();
+    assert_eq!(texts("xqstays again"), 1, "a profile of a note saved again");
     forget(&paste).await;
     for e in [&note, &twin] {
         save(e).await;
