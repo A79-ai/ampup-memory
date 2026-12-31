@@ -44,7 +44,9 @@
 //! enough runs it hadn't seen are still unsorted after a pass (recorded while it learned).
 //!
 //! **Where it stands** ([`status`], the admin op `advice_status`): the scope's rewarded runs, how many the map has
-//! sorted and how many wait, its situations and notes, what the last learn did and skipped, the learn in progress,
+//! sorted and how many wait, its situations and notes, what the last learn did and skipped (each situation counted
+//! once, by what was done with it, so the counts add up to its situations: `unaccounted` is what doesn't), whether it
+//! picked up a learn that was interrupted, the learn in progress,
 //! the last error and the queued requests given up on. The learning server keeps the last four in a document of the
 //! scope (`advice-status`), so any server answers it, the one an admin reaches included. A learn whose server stopped
 //! (or lost the writer lease) before it could say how it ended is said to have been interrupted, as the last error,
@@ -634,6 +636,40 @@ pub async fn status(store: &Store, scope: &Scope, writer: bool) -> Result<Value>
         // The last pass decided every situation: what it skipped is what the map holds now.
         let end = passes.last().copied().cloned().unwrap_or(Value::Null);
         let n = |k: &str| end[k].as_u64().unwrap_or(0);
+        let cur = |k: &str| match &end["curation"][k] {
+            Value::Array(a) => a.len() as u64,
+            v => v.as_u64().unwrap_or(0),
+        };
+        // Where the last pass left each situation, each counted once: these and the notes it wrote or put on trial
+        // add up to its `situations`.
+        let skipped = json!({
+            "no_runs": n("no_runs"),
+            "too_few_runs": n("too_few"),
+            "too_few_people": n("few_people"),
+            "pinned_by_admin": n("pinned"),
+            "merged": n("merged"),
+            "held": n("held"),
+            "conversation": n("conversation"),
+            "withheld": n("withheld"),
+            "on_trial": n("trials_running"),
+            "replaced_by_trial": n("replaced_by_trial"),
+            "unchanged": n("unchanged") + cur("unchanged"),
+            "written_before_interrupted": n("written_before"),
+            "waiting_for_more_runs": n("waiting"),
+            "idle": n("idle"),
+            "refused": n("dropped") + n("malformed") + n("generic_notes") + cur("refused"),
+            "unbacked": n("unbacked"),
+        });
+        let accounted = skipped
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(_, v)| v.as_u64().unwrap_or(0))
+            .sum::<u64>()
+            + n("notes")
+            + n("trials_begun");
+        // The learn this one picked up, which stopped part way (`last_error` says it was interrupted).
+        let picked_up = passes.first().and_then(|p| p["resumed"].as_i64()).and_then(at);
         // Each note it wrote, as its last pass left it.
         let mut written: BTreeMap<String, Value> = BTreeMap::new();
         for w in passes
@@ -660,15 +696,10 @@ pub async fn status(store: &Store, scope: &Scope, writer: bool) -> Result<Value>
             "situations": n("situations"),
             "eligible": n("eligible"),
             "notes_written": written.len(),
-            "skipped": {
-                "too_few_runs": n("too_few"),
-                "too_few_people": n("few_people"),
-                "conversation": n("conversation"),
-                "waiting_for_more_runs": n("waiting"),
-                "idle": n("idle"),
-                "refused": n("dropped") + n("malformed"),
-                "unbacked": n("unbacked"),
-            },
+            "rewrites_on_trial": n("trials_begun"),
+            "skipped": skipped,
+            "unaccounted": n("situations").saturating_sub(accounted),
+            "picked_up_learn_begun_at": picked_up,
             "written": written.into_values().collect::<Vec<_>>(),
         })
     });
