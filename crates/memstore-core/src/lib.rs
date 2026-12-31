@@ -5255,11 +5255,17 @@ impl Vis {
     /// Every committed version of each document under `prefix`, whoever may read it, newest first, by document
     /// (sorted): what forgetting one version of a document must take with it, and what a reader no longer reads.
     pub fn document_versions(&self, prefix: &str) -> Vec<(&str, Vec<&str>)> {
+        self.document_versions_where(|k| k.starts_with(prefix))
+    }
+
+    /// [`Vis::document_versions`] of the documents `of` picks. Either goes over every document there is, so what is
+    /// asked of many is asked for together.
+    pub fn document_versions_where(&self, of: impl Fn(&str) -> bool) -> Vec<(&str, Vec<&str>)> {
         let mut out: Vec<(&str, Vec<&str>)> = self
             .documents
             .versions
             .iter()
-            .filter(|(k, _)| k.starts_with(prefix))
+            .filter(|(k, _)| of(k))
             .map(|(k, v)| (k.as_str(), v.iter().map(|(_, id)| id.as_str()).collect()))
             .collect();
         out.sort();
@@ -5278,6 +5284,13 @@ impl Vis {
                 Some((k.as_str(), at, id))
             })
             .collect()
+    }
+
+    /// Every committed version of `document` alone, whoever may read it, newest first: looked up by its key, not found
+    /// among every document there is ([`Vis::document_versions`]).
+    pub fn versions_of(&self, document: &str) -> impl Iterator<Item = &str> {
+        let versions = self.documents.versions.get(document);
+        versions.into_iter().flatten().map(|(_, id)| id.as_str())
     }
 
     /// When version `id` of `document` occurred, if it is one.
