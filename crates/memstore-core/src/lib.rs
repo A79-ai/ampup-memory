@@ -18959,7 +18959,8 @@ impl Ledger {
     /// ledgers with the same digest still hold the same rows, though the same rows reached another way may have
     /// another digest, which only checks a commit again.
     fn fingerprint(&self) -> [u8; 32] {
-        *self.print.get_or_init(|| Self::digest(self.rows.iter()))
+        let digest = || running::cpu(self.big(), || Self::digest(self.rows.iter()));
+        *self.print.get_or_init(digest)
     }
 
     /// The digest of the ledger `before` (its [`Ledger::fingerprint`]) with `added` appended.
