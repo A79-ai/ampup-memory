@@ -6528,23 +6528,46 @@ fn git_in(cwd: &str, args: &[&str]) -> Option<String> {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
-/// How many files of the checkout at `cwd` are uncommitted, its submodules not entered. None where the checkout's
-/// own settings name a filter program, which counting would run.
+/// How many files of the checkout at `cwd` are uncommitted, its submodules not entered. No filter program runs to
+/// count them: each one any setting names (the checkout's, the person's or the machine's, Git LFS among them) is
+/// switched off for the count, so a file a filter would have rewritten may count as changed. None where the
+/// settings can't be read.
 fn dirty_count(cwd: &str) -> Option<usize> {
-    // Every setting's name, read as bytes: no pattern of git's own decides, and a read that fails counts nothing.
-    let names = git_in(cwd, &["config", "--null", "--name-only", "--list"])?;
-    let runs = |name: &str| {
-        let n = name.trim().to_ascii_lowercase();
-        n.starts_with("filter.")
-            && [".clean", ".smudge", ".process"]
-                .iter()
-                .any(|e| n.ends_with(e))
-    };
-    if names.split('\0').any(runs) {
+    // Every setting's name, read as bytes: no pattern of git's own decides which is a filter's.
+    let listed = git_in(cwd, &["config", "--null", "--name-only", "--list"])?;
+    // A name that isn't text as git holds it can't be named back to git exactly: nothing is counted.
+    if listed.contains('\u{FFFD}') {
         return None;
     }
-    let status = git_in(cwd, &["status", "--porcelain", "--ignore-submodules=all"]);
-    Some(status.map_or(0, |s| s.lines().count()))
+    let mut off: Vec<String> = vec![];
+    for name in listed.split('\0') {
+        let lower = name.to_ascii_lowercase();
+        let Some(end) = [".clean", ".smudge", ".process", ".required"]
+            .iter()
+            .find(|e| lower.ends_with(**e))
+        else {
+            continue;
+        };
+        if !lower.starts_with("filter.") || name.len() < "filter.".len() + end.len() {
+            continue;
+        }
+        // A driver with no name, or one a command line can't hold (a line break, an `=`): nothing is counted.
+        let driver = &name["filter.".len()..name.len() - end.len()];
+        if driver.is_empty() || driver.contains(['\n', '\r', '=']) || driver != driver.trim() {
+            return None;
+        }
+        for (key, value) in [
+            ("clean", ""),
+            ("smudge", ""),
+            ("process", ""),
+            ("required", "false"),
+        ] {
+            off.extend(["-c".to_string(), format!("filter.{driver}.{key}={value}")]);
+        }
+    }
+    let mut args: Vec<&str> = off.iter().map(String::as_str).collect();
+    args.extend(["status", "--porcelain", "--ignore-submodules=all"]);
+    Some(git_in(cwd, &args).map_or(0, |s| s.lines().count()))
 }
 
 /// A remote as a checkpoint names it: its host and path, with nothing that signs in to it (a user, a token), no
@@ -6888,7 +6911,12 @@ pub async fn resume(ask: Resume<'_>) -> Result<()> {
             return Ok(());
         }
     };
-    println!("{}", v["text"].as_str().unwrap_or_default());
+    let Some(text) = v["text"].as_str() else {
+        bail!(
+            "this AmpUp Memory server doesn't resume sessions yet (it answered without a handoff): it needs a newer engine"
+        );
+    };
+    println!("{text}");
     // The session asking holds the chain from now on: its checkpoints say which session it took up.
     if let (Some(t), Some(from)) = (
         req["not_session_id"].as_str(),
