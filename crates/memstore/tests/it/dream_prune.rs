@@ -2766,3 +2766,59 @@ async fn a_forgotten_note_is_not_kept_or_given_back_by_a_suggestion_about_it() {
     assert!(!now.contains_key(&left) && now.contains_key(&hers));
     assert!(r.lists("carol", &hers).await);
 }
+
+/// Several servers may keep their files on one disk. What one of them left of a write when it stopped holds a note's text:
+/// it goes with the note's purge, whichever server runs it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_text_left_beside_a_shared_table_goes_with_its_notes_purge() {
+    if !crate::own_process(
+        "dream_prune::a_text_left_beside_a_shared_table_goes_with_its_notes_purge",
+    ) {
+        return;
+    }
+    use iceberg::CatalogBuilder;
+    use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
+    let dir = tempfile::tempdir().unwrap();
+    let files = dir.path().join("files");
+    let at = std::collections::HashMap::from([(
+        MEMORY_CATALOG_WAREHOUSE.to_string(),
+        format!("file://{}", files.display()),
+    )]);
+    let catalog = MemoryCatalogBuilder::default()
+        .with_storage_factory(platform::by_location())
+        .load("shared", at);
+    let store = Store::new(std::sync::Arc::new(catalog.await.unwrap()));
+    let acme = Scope::org("acme").unwrap();
+    store.ensure_scope(&acme).await.unwrap();
+    let note = Episode::new("note", b"beside zqsa", &["*"]);
+    let made = std::slice::from_ref(&note);
+
+    // Held once its text is written and not yet in place: what a server that stops there leaves.
+    let hold = dir.path().join("hold");
+    std::fs::write(&hold, "").unwrap();
+    tests_ask(&format!("pause_before_rename={}", hold.display()));
+    let left = async {
+        while files_with(&files, "zqsa").is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let [text] = &files_with(&files, "zqsa")[..] else {
+            panic!("one write is held");
+        };
+        std::fs::copy(text, text.with_file_name(uuid::Uuid::new_v4().to_string())).unwrap();
+        tests_ask("");
+        std::fs::remove_file(&hold).unwrap();
+    };
+    let (saved, ()) = tokio::join!(store.commit(&acme, "bob", made, &[]), left);
+    saved.unwrap();
+    assert_eq!(
+        files_with(&files, "zqsa").len(),
+        2,
+        "the note's and what was left"
+    );
+
+    let target = AclTarget::Episode(note.episode_id.clone());
+    store.retract_all(&acme, "bob", &[target]).await.unwrap();
+    crate::put_long_ago(&files);
+    store.purge_retracted_in(&acme.namespace()).await.unwrap();
+    assert_eq!(files_with(&files, "zqsa"), Vec::<PathBuf>::new());
+}

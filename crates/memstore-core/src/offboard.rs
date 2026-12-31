@@ -3363,6 +3363,7 @@ impl Store {
     /// ([`Store::purgeable_in`], an [`Erasure`]), with a grace and inside its compactions.
     pub async fn purge_retracted_in(&self, ns: &str) -> Result<Forgotten> {
         self.sweep_rewrites(ns).await?;
+        let unfinished = self.unfinished_in(ns).await?;
         let Picked {
             gone,
             sessions,
@@ -3380,6 +3381,7 @@ impl Store {
             .await?;
         let nothing = gone.is_empty() && facts.is_empty() && sessions.is_empty() && !unwritten;
         if nothing && forgot.is_empty() {
+            crate::platform::clear_unfinished(&unfinished)?;
             // An earlier purge's rows went and its indexes didn't.
             dropping::finish_one(self, ns).await.map_err(left)?;
             return Ok(waiting);
@@ -3988,6 +3990,7 @@ impl Store {
         let mut counts = Forgotten::default();
         let mut episodes = erasure.gone.len();
         let mut index_left = None;
+        let unfinished = self.unfinished_in(ns).await?;
         for pass in 1.. {
             for name in ERASED_TABLES {
                 let done = self
@@ -4044,8 +4047,30 @@ impl Store {
         if let Some(e) = index_left {
             return Err(Unfinished::and_left(e, counts.left_for_later));
         }
+        crate::platform::clear_unfinished(&unfinished)?;
         counts.episodes = episodes;
         Ok(counts)
+    }
+
+    /// The folders a write that never finished leaves its bytes in, beside the files of `ns`
+    /// ([`crate::platform::clear_unfinished`]). Asked before a purge looks at anything: it clears them last, and may read no
+    /// table after its last look for what was written again.
+    async fn unfinished_in(&self, ns: &str) -> Result<Vec<std::path::PathBuf>> {
+        let mut dirs = vec![];
+        // Held here: no more is asked of a catalog whose files are in an object store.
+        let ledger = self.table(SYSTEM_NS, LEDGER).await?;
+        if crate::platform::unfinished_beside(&ledger).is_none() {
+            return Ok(dirs);
+        }
+        for name in ERASED_TABLES {
+            let ident = TableIdent::new(NamespaceIdent::new(ns.into()), name.into());
+            if self.catalog().table_exists(&ident).await? {
+                dirs.extend(crate::platform::unfinished_beside(
+                    &self.table(ns, name).await?,
+                ));
+            }
+        }
+        Ok(dirs)
     }
 
     /// The rows of the episodes table of `ns` that `erasure` takes, by episode: the commits that wrote them.
