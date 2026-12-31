@@ -136,7 +136,10 @@ once, and 3 days later the client updates it in the background. `AMPUP_MEMORY_PL
   transcript: each prompt, each answer and each tool call with its input and result (whole up to 64 KB, else its
   first and last 32 KB), never thinking. It goes in parts as the session grows, at most 32 MB a session, and is never
   searched, extracted or read for the team. You search and read your own, turn by turn (the `search_sessions` tool,
-  [`/turns/search`](http-api.md#your-own-sessions)), and nobody else's. You read whole parts of your own, and so do
+  [`/turns/search`](http-api.md#your-own-sessions)), and nobody else's. It is sent after each turn (30 seconds apart
+  at least), so it is also a checkpoint: a session you began in one agent is picked up in another where it stopped
+  (`/ampup-memory:resume` in Claude Code, the `ampup-memory-resume` skill elsewhere, both the `resume_session` tool),
+  and `/ampup-memory:checkpoint` sends it at once. You read whole parts of your own, and so do
   your org's admins, through `/admin`
   (`transcripts`, `transcript`, and `conversation` with `full`), each of their reads in the org's audit naming whose
   it was; no other member does. An org stops its admins reading them with `transcripts_admins: false` (or `activity:

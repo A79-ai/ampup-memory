@@ -8702,12 +8702,12 @@ async fn handle(
     let turns_route = !internal
         && matches!(
             path.as_str(),
-            "/turns/search" | "/turns/sessions" | "/turns/read"
+            "/turns/search" | "/turns/sessions" | "/turns/read" | "/turns/resume"
         );
     if turns_route && req.method() != hyper::Method::POST {
         return Ok(reply(
             StatusCode::METHOD_NOT_ALLOWED,
-            json!({"error": "POST {query?, session_id?, app?, role?, since?, until?, limit?} to /turns/search, {app?, since?, limit?, offset?} to /turns/sessions, {session_id, app?, from_seq?, kind?, limit?} to /turns/read"}),
+            json!({"error": "POST {query?, session_id?, app?, role?, since?, until?, limit?} to /turns/search, {app?, since?, limit?, offset?} to /turns/sessions, {session_id, app?, from_seq?, kind?, limit?} to /turns/read, {repo?, not_app?, app?, session_id?, max_bytes?} to /turns/resume"}),
         ));
     }
     if sessions_route && req.method() != hyper::Method::POST {
@@ -11852,6 +11852,7 @@ async fn handle(
                 "/turns/sessions" => {
                     turns::sessions(&store, &session, reader.as_ref(), &args).await
                 }
+                "/turns/resume" => turns::resume(&store, &session, reader.as_ref(), &args).await,
                 _ => turns::read(&store, &session, reader.as_ref(), &args).await,
             }
         }
@@ -13373,6 +13374,7 @@ const PERSONAL_KEY_ROUTES: &[&str] = &[
     "/usage/local",
     "/turns/search",
     "/turns/read",
+    "/turns/resume",
     "/advice",
     "/runs",
     "/runs/reward",
@@ -14635,6 +14637,7 @@ const LOCAL_USER_ROUTES: &[&str] = &[
     "/turns/sessions",
     "/turns/search",
     "/turns/read",
+    "/turns/resume",
     "/advice",
     "/runs",
     "/runs/reward",
@@ -20307,6 +20310,7 @@ async fn mcp(
             }
             if turns::reader(state, session, who, via).is_some() {
                 tools.as_array_mut().unwrap().push(turns::tool());
+                tools.as_array_mut().unwrap().push(turns::resume_tool());
             }
             // Skills compiled from the scope's documents (`crate::compile`), and their AIP graphs, those learned from
             // runs (`crate::advice`: a note is `advice/<category>/<situation>`), and those the team's admins imported
@@ -20935,6 +20939,16 @@ async fn mcp(
                         }),
                     }
                 }
+                turns::RESUME => {
+                    let reader = turns::reader(state, session, who, via);
+                    match turns::resume(&store, session, reader.as_ref(), args).await {
+                        Ok(v) => Ok(v["text"].as_str().unwrap_or_default().to_string()),
+                        Err(e) => Err(match e.downcast::<BadRequest>() {
+                            Ok(b) => ToolError(b.0).into(),
+                            Err(e) => e,
+                        }),
+                    }
+                }
                 "query_memory" => run_query(reads, &store, who, &args["query"]).await,
                 // For the memory browser page (an artifact calls them by name): never in DEFAULT_TOOLS, and
                 // `tools/list` doesn't offer them, so an agent in a run isn't handed a way to page the whole
@@ -21357,7 +21371,7 @@ async fn mcp(
                 use crate::usage::Op;
                 let op = match name {
                     "search_memory" | "query_memory" | turns::TOOL => Some(Op::Search),
-                    "get_episode" | "get_entity" => Some(Op::Read),
+                    "get_episode" | "get_entity" | turns::RESUME => Some(Op::Read),
                     "remember_memory" => Some(Op::Turn),
                     "ask_memory" => Some(Op::Ask { byok: state.byok }),
                     _ => None,
@@ -21585,21 +21599,23 @@ fn article(word: &str) -> &'static str {
 /// and between them an agent looks up facts and their sources and remembers what it learns. Six tools leave an
 /// agent little to choose wrongly among; `record_run` stays callable for harnesses that record runs themselves.
 /// And `feedback_memory`, where the memory is written: whether a skill or a fact helped, which grades it.
-/// And `search_sessions`, for a person signed in as themselves: their own past sessions, word for word.
-const DEFAULT_TOOLS: [&str; 9] = [
+/// And `search_sessions`, for a person signed in as themselves: their own past sessions, word for word; and
+/// `resume_session`, which hands one of them on to the agent they open next.
+const DEFAULT_TOOLS: [&str; 10] = [
     "start_session",
     "get_advice",
     "end_session",
     "search_memory",
     "get_episode",
     turns::TOOL,
+    turns::RESUME,
     "remember_memory",
     "forget_memory",
     "feedback_memory",
 ];
 
 /// The routes that background loops step aside for ([`crate::priority`]), including all agent tools.
-const INTERACTIVE_ROUTES: [&str; 19] = [
+const INTERACTIVE_ROUTES: [&str; 20] = [
     "/mcp",
     "/mcp/hook",
     "/sessions",
@@ -21616,14 +21632,16 @@ const INTERACTIVE_ROUTES: [&str; 19] = [
     "/turns/sessions",
     "/turns/search",
     "/turns/read",
+    "/turns/resume",
     "/advice",
     "/search",
     "/episode",
 ];
 
 /// The mark each tool's call sets in a slow request's steps (`crate::phases`, which takes static names).
-const MCP_TOOL_MARKS: [(&str, &str); 19] = [
+const MCP_TOOL_MARKS: [(&str, &str); 20] = [
     (turns::TOOL, "tool search_sessions"),
+    (turns::RESUME, "tool resume_session"),
     ("search_memory", "tool search_memory"),
     ("get_episode", "tool get_episode"),
     ("query_memory", "tool query_memory"),

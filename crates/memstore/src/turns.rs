@@ -667,6 +667,257 @@ pub async fn read(
     Ok(answer(turns, None))
 }
 
+/// Most bytes of a handoff's turns where the caller names none, and the most it may ask for.
+const HANDOFF: usize = 24 << 10;
+const HANDOFF_MAX: usize = 96 << 10;
+/// Most characters a handoff keeps of what the person or the agent said in one turn, and of one tool call or result.
+const SAID: usize = 4_000;
+const RAN: usize = 600;
+/// Most characters of the first ask a handoff opens with.
+const ASKED: usize = 600;
+/// Sessions looked at, newest first, for one in the repo asked for.
+const CANDIDATES: usize = 40;
+/// How a handoff's text begins: what the hooks leave out of the transcript of the session it is handed to
+/// (`memstore_client::hook::without_memory`), so the session it came from stays the one copy.
+pub const HANDOFF_HEAD: &str = "Session resumed from AmpUp Memory (";
+
+/// What to resume: one session, or the newest of the reader's that fits.
+#[derive(Default)]
+pub struct Resume {
+    pub session: Option<String>,
+    /// Only a session of this app.
+    pub app: Option<String>,
+    /// No session of this app: the one asking, which resumes what another agent began.
+    pub not_app: Option<String>,
+    /// Only a session in this repository, as the hooks name it.
+    pub repo: Option<String>,
+    /// Not this session: the one asking.
+    pub not_session: Option<String>,
+    pub bytes: Option<usize>,
+}
+
+/// `text` within `max` characters: past it, its start and how much was cut.
+fn cut(text: &str, max: usize) -> String {
+    let n = text.chars().count();
+    match n > max {
+        true => format!(
+            "{}\n[… {} more characters: read the turn for the rest …]",
+            text.chars().take(max).collect::<String>().trim_end(),
+            n - max
+        ),
+        false => text.to_string(),
+    }
+}
+
+/// A repository's name as a part's source holds it (the hooks put `_` for what a source can't hold).
+fn repo_key(repo: &str) -> String {
+    repo.trim()
+        .chars()
+        .map(|c| match c {
+            ':' | '/' | '\\' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect()
+}
+
+/// A turn as a handoff shows it: who said it, then its text indented, cut to what a handoff keeps of one.
+fn shown(t: &Turn) -> String {
+    let (head, body) = match t.role.as_str() {
+        "user" => ("User".to_string(), cut(&t.text, SAID)),
+        "tool" => {
+            let (head, body) = t.text.split_once('\n').unwrap_or((&t.text, ""));
+            (head.to_string(), cut(body, RAN))
+        }
+        _ => ("Agent".to_string(), cut(&t.text, SAID)),
+    };
+    let body: Vec<String> = body.lines().map(|l| format!("  {l}")).collect();
+    match body.is_empty() {
+        true => format!("{head}:"),
+        false => format!("{head}:\n{}", body.join("\n")),
+    }
+}
+
+/// `POST /turns/resume`, and the `resume_session` tool: where one of the reader's sessions stands, to carry it on in
+/// another agent. The session named, else their newest that fits `ask` (in the repo, not of the app asking). Its
+/// handoff is what it first asked and its last turns, as many as fit `ask.bytes` (the last thing the person said
+/// always among them), each cut short: read from the parts kept of it ([`crate::transcripts`]), so it is as current
+/// as the hooks' last send, and holds nothing its author forgot. `session_id` is null where there is none to resume.
+pub async fn resume(
+    store: &Store,
+    pinned: &Session,
+    who: Option<&Reader>,
+    ask: &Resume,
+) -> Result<Value> {
+    let none = |why: &str| json!({"session_id": null, "text": why});
+    let nothing = "No session of yours to resume here: none is kept yet (the hooks keep a session after each turn, \
+                   where your org keeps transcripts), or none fits what was asked.";
+    let Some(who) = who else {
+        return Ok(none(nothing));
+    };
+    let filter = Filter {
+        app: ask.app.clone(),
+        session: ask.session.clone(),
+        ..Default::default()
+    };
+    let now = current(pinned, who, &filter);
+    let mut by: BTreeMap<(&str, &str), Vec<&Part>> = BTreeMap::new();
+    for p in now.values() {
+        let other_app = ask.not_app.as_deref().is_some_and(|a| a == p.app);
+        let asking = ask.not_session.as_deref().is_some_and(|s| s == p.session);
+        // A session named is read whatever app it is of.
+        if ask.session.is_none() && (other_app || asking) {
+            continue;
+        }
+        by.entry((p.app, p.session)).or_default().push(p);
+    }
+    let last = |parts: &[&Part]| parts.iter().map(|p| p.at).max().unwrap_or_default();
+    let mut all: Vec<Vec<&Part>> = by.into_values().collect();
+    all.sort_by_key(|p| std::cmp::Reverse(last(p)));
+    let want = ask.repo.as_deref().map(repo_key).filter(|r| !r.is_empty());
+    // The newest that is theirs, and in the repo asked for.
+    let mut found: Option<(Vec<&Part>, String)> = None;
+    for mut parts in all.into_iter().take(CANDIDATES) {
+        let ids = parts.iter().map(|p| p.id.to_string()).collect();
+        let repos = authored(store, pinned, who, ids).await?;
+        parts.retain(|p| repos.contains_key(p.id));
+        let Some(repo) = parts.first().map(|p| repos[p.id].clone()) else {
+            continue;
+        };
+        if ask.session.is_none() && want.as_deref().is_some_and(|w| w != repo) {
+            continue;
+        }
+        parts.sort_by_key(|p| p.from);
+        found = Some((parts, repo));
+        break;
+    }
+    let Some((parts, repo)) = found else {
+        return Ok(none(nothing));
+    };
+    let budget = ask.bytes.unwrap_or(HANDOFF).clamp(2 << 10, HANDOFF_MAX);
+    // From its last part back: the turns that fit, and on to the last thing the person said.
+    let (mut tail, mut size, mut read) = (Vec::<Turn>::new(), 0, Vec::<&str>::new());
+    let mut whole = true;
+    for (i, p) in parts.iter().enumerate().rev() {
+        let said = tail.iter().any(|t| t.role == "user");
+        if size >= budget && (said || read.len() >= 6) {
+            whole = false;
+            break;
+        }
+        let ids = vec![p.id.to_string()];
+        let mut bodies = Box::pin(store.episode_body_stream(pinned.scope(), ids, 1).await?);
+        let Some((_, Some(body))) = bodies.next().await else {
+            continue;
+        };
+        let mut turns = rows_of(p, &repo, &body).0;
+        size += turns.iter().map(|t| shown(t).len() + 2).sum::<usize>();
+        turns.append(&mut tail);
+        tail = turns;
+        read.push(p.id);
+        whole = i == 0;
+    }
+    if tail.is_empty() {
+        return Ok(none(nothing));
+    }
+    // How its first part opens: what it was asked first.
+    let first = parts[0];
+    let asked = match read.contains(&first.id) {
+        true => tail
+            .iter()
+            .find(|t| t.role == "user")
+            .map(|t| t.text.clone()),
+        false => {
+            let ids = vec![first.id.to_string()];
+            let mut bodies = Box::pin(store.episode_body_stream(pinned.scope(), ids, 1).await?);
+            match bodies.next().await {
+                Some((_, Some(body))) => rows_of(first, &repo, &body)
+                    .0
+                    .into_iter()
+                    .find(|t| t.role == "user")
+                    .map(|t| t.text),
+                _ => None,
+            }
+        }
+    };
+    // The turns shown: from the end back while they fit, and the last thing the person said if that left it out.
+    let (mut kept, mut used) = (Vec::<String>::new(), 0);
+    let mut from = tail.len();
+    for (i, t) in tail.iter().enumerate().rev() {
+        let s = shown(t);
+        if used + s.len() + 2 > budget && !kept.is_empty() {
+            break;
+        }
+        used += s.len() + 2;
+        kept.push(s);
+        from = i;
+    }
+    let said = tail[..from].iter().rposition(|t| t.role == "user");
+    let has_said = tail[from..].iter().any(|t| t.role == "user");
+    let mut shown_turns = kept.len();
+    // Whether what it first asked, which the handoff opens with, is the last thing the person said.
+    let opening = read.contains(&first.id) && tail.iter().position(|t| t.role == "user") == said;
+    let mut gap = false;
+    if let (false, Some(i)) = (has_said, said) {
+        gap = true;
+        kept.push(format!("[… {} turns between are left out …]", from - i - 1));
+        if !opening {
+            kept.push(shown(&tail[i]));
+            shown_turns += 1;
+        }
+        from = i;
+    }
+    kept.reverse();
+    let whole = whole && from == 0 && !gap;
+    let (app, session) = (first.app, first.session);
+    let at = last(&parts);
+    let first_seq = tail.get(from).map(|t| numbered(t.seq).1);
+    let document = format!("{PREFIX}{app}/{session}/");
+    let mut text = format!(
+        "{HANDOFF_HEAD}{app} session {session} in {repo}, last kept {}).",
+        crate::sessions::ago(crate::now_micros() - at)
+    );
+    text.push_str(
+        "\nThis is the person's own earlier session with another agent, as AmpUp Memory keeps it: carry it on from \
+         where it stops. Don't redo what it shows done, and look at the working tree before relying on what it says \
+         of files, which may have changed since.",
+    );
+    if let Some(a) = asked.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
+        text.push_str(&format!(
+            "\n\nIt began with:\n  {}",
+            cut(a, ASKED).replace('\n', "\n  ")
+        ));
+    }
+    text.push_str(&match whole {
+        true => "\n\nAll of its turns, oldest first:".to_string(),
+        false => format!(
+            "\n\nIts last {shown_turns} turns, oldest first (what came before is left out):"
+        ),
+    });
+    for k in &kept {
+        text.push_str("\n\n");
+        text.push_str(k);
+    }
+    text.push_str(&format!(
+        "\n\nThat is where it stopped. A turn cut short, or what came before: search_sessions with session_id \
+         {session}, or get_episode with document {document} (its parts read here: {})",
+        read.iter().rev().copied().collect::<Vec<_>>().join(", ")
+    ));
+    Ok(json!({
+        "session_id": session,
+        "app": app,
+        "repo": repo,
+        "title": asked.as_deref().and_then(|a| a.lines().find(|l| !l.trim().is_empty()))
+            .map(|l| l.trim().chars().take(TITLE).collect::<String>()),
+        "last_at": crate::audit::rfc3339(at),
+        "turns": shown_turns,
+        "from_seq": first_seq,
+        "whole": whole,
+        "document": document,
+        "episodes": read.iter().rev().collect::<Vec<_>>(),
+        "text": text,
+    }))
+}
+
 /// The parts each author's index was last found to hold, as a digest, by the index's place: one the memory still says
 /// the same of isn't opened again by this process. A number an author.
 static HELD: LazyLock<Mutex<HashMap<String, u64>>> = LazyLock::new(Default::default);

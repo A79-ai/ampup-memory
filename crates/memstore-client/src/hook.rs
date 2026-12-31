@@ -70,7 +70,7 @@
 
 use std::io::Read;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -253,6 +253,7 @@ pub async fn bridge(hooks: Option<&str>) -> Result<()> {
         }
         // A session cut where the conversation moved on to another task: the call goes to the task under way.
         to_successor(&mut msg);
+        resume_here(&mut msg, codex);
         // A notification (no id) is answered by nothing, whatever the server sends back for it; a batch is
         // answered when any of it is a request.
         let has_id = |m: &Value| m.get("id").is_some_and(|id| !id.is_null());
@@ -2678,6 +2679,10 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
     }
     // In Claude Code's names from here on, whatever the agent called them; a copy is handed the same.
     let input = claude_input(input, harness);
+    if matches!(event, "session-start" | "prompt" | "stop") && std::env::var_os(DETACHED).is_none()
+    {
+        keep_where(&input, harness);
+    }
     let raw = input.to_string();
     // Claude Code gives all SessionEnd hooks 1.5 s together and Codex 1 to 3 s, then cancels them.
     let ending = ["SessionEnd", "sessionEnd"]
@@ -6371,6 +6376,224 @@ pub async fn outcome(session: Option<&str>, args: &[String]) -> Result<()> {
     let line = rate_session(&client, named.as_deref(), &id, reward, &why.join(" ")).await?;
     println!("{line} ({id})");
     Ok(())
+}
+
+/// What a hook saw of its harness session (its transcript's path, where it runs and in which agent), kept for the
+/// commands that get no hook input ([`checkpoint`]).
+fn keep_where(input: &Value, harness: Harness) {
+    let Some(m) = marker("where", session_of(input)) else {
+        return;
+    };
+    // A session that isn't remembered leaves nothing a later command would send from.
+    if !crate::settings::CAPTURE.get() {
+        let _ = std::fs::remove_file(m);
+        return;
+    }
+    let Some(t) = transcript_of(input) else {
+        return;
+    };
+    let v = json!({"session_id": session_of(input), "transcript_path": t, "cwd": cwd_of(input),
+                   "harness": harness.name()});
+    let _ = std::fs::write(m, v.to_string());
+}
+
+/// `ampup-memory-client hook checkpoint` (`/ampup-memory:checkpoint`): sends the session's transcript to the memory
+/// now, so another agent resumes it from here ([`resume`]), and says in a line how far the memory has it. The hooks
+/// send it after each turn by themselves; this is for the middle of one, or to be sure. The command gets no hook
+/// input, so the session is the one named, else `CLAUDE_CODE_SESSION_ID`'s, else the one a hook last ran in in this directory. Nothing is
+/// sent where sessions aren't remembered (`AMPUP_MEMORY_CAPTURE=off`).
+pub async fn checkpoint(session: Option<&str>) -> Result<()> {
+    let named = session
+        .map(str::to_string)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("CLAUDE_CODE_SESSION_ID")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    if !crate::settings::CAPTURE.get() {
+        println!(
+            "AmpUp Memory: nothing checkpointed: sessions aren't remembered here (AMPUP_MEMORY_CAPTURE=off)."
+        );
+        return Ok(());
+    }
+    let read = |p: &Path| {
+        std::fs::read_to_string(p)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+    };
+    // With no session named, only one that ran in this directory: never another project's.
+    let here = std::env::current_dir().ok();
+    let saw = match &named {
+        Some(s) => marker("where", s.trim()).and_then(|m| read(&m)),
+        None => {
+            let dir = markers_dir().context("the hooks' directory isn't usable")?;
+            let mut newest: Option<(SystemTime, Value)> = None;
+            for e in std::fs::read_dir(&dir)?.flatten() {
+                if !e.file_name().to_string_lossy().starts_with("where-") {
+                    continue;
+                }
+                let (Some(v), Ok(when)) =
+                    (read(&e.path()), e.metadata().and_then(|m| m.modified()))
+                else {
+                    continue;
+                };
+                if here.as_deref() != v["cwd"].as_str().map(Path::new) {
+                    continue;
+                }
+                if newest.as_ref().is_none_or(|(t, _)| when > *t) {
+                    newest = Some((when, v));
+                }
+            }
+            newest.map(|(_, v)| v)
+        }
+    };
+    let Some(saw) = saw else {
+        println!(
+            "AmpUp Memory: no session to checkpoint here yet: its hooks haven't run in {} (is the plugin on in it?).",
+            named.as_deref().unwrap_or("any session")
+        );
+        return Ok(());
+    };
+    let harness = Harness::parse(saw["harness"].as_str().unwrap_or_default())?;
+    let client = Client::from_env(Duration::from_secs(30));
+    println!("{}", transcripts::checkpoint(&client, &saw, harness).await);
+    Ok(())
+}
+
+/// What `ampup-memory-client resume` asks for.
+pub struct Resume<'a> {
+    /// The agent asking: its own sessions are passed over, unless `from` names it.
+    pub harness: Harness,
+    /// Only a session of this agent.
+    pub from: Option<&'a str>,
+    /// One session, by its id.
+    pub session: Option<&'a str>,
+    /// The session asking, which is never the one resumed.
+    pub this: Option<&'a str>,
+    pub bytes: Option<u64>,
+}
+
+/// `ampup-memory-client resume` (`/ampup-memory:resume`): prints where the person's session in another agent stands,
+/// for the agent running this to carry on from: their newest session in this repository that another agent ran (or
+/// the one named), as the memory keeps it (`POST /turns/resume`: what it first asked and its last turns), then how
+/// this checkout stands now. What it prints begins as the memory's own text does ([`transcripts::RESUMED`]), so the
+/// transcript of the session it lands in keeps a reference to it, not a copy.
+pub async fn resume(ask: Resume<'_>) -> Result<()> {
+    let word = |s: Option<&str>| s.map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+    let cwd = std::env::current_dir()
+        .map(|d| d.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| ".".into());
+    let here = json!({"cwd": cwd});
+    let mut req = json!({});
+    match word(ask.session) {
+        Some(s) => req["session_id"] = json!(s),
+        None => {
+            req["repo"] = json!(repo_name(&here));
+            match word(ask.from) {
+                Some(app) => {
+                    req["app"] = json!(Harness::parse(&app).map_or(app, |h| h.name().into()))
+                }
+                None => req["not_app"] = json!(ask.harness.name()),
+            }
+        }
+    }
+    let this =
+        word(ask.this).or_else(|| word(std::env::var("CLAUDE_CODE_SESSION_ID").ok().as_deref()));
+    if let Some(t) = this {
+        req["not_session_id"] = json!(t);
+    }
+    if let Some(b) = ask.bytes {
+        req["max_bytes"] = json!(b);
+    }
+    let client = Client::from_env(Duration::from_secs(20));
+    if client.unsigned_remote() {
+        println!(
+            "AmpUp Memory: not signed in, so no session can be resumed. {}",
+            client.join_hint()
+        );
+        return Ok(());
+    }
+    let v = match client.post("/turns/resume", &req).await {
+        Ok(v) => v,
+        Err(e)
+            if [": 404", ": 405"]
+                .iter()
+                .any(|c| format!("{e:#}").contains(c)) =>
+        {
+            println!(
+                "AmpUp Memory: {} doesn't hand sessions on to another agent yet (it is older than this plugin).",
+                client.url
+            );
+            return Ok(());
+        }
+        Err(e) => {
+            println!("AmpUp Memory: no session could be resumed: {e:#}");
+            return Ok(());
+        }
+    };
+    println!("{}", v["text"].as_str().unwrap_or_default());
+    if v["session_id"].is_string() {
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(["-C", &cwd])
+                .args(args)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        };
+        if let (Some(branch), Some(head)) = (
+            git(&["rev-parse", "--abbrev-ref", "HEAD"]),
+            git(&["rev-parse", "--short", "HEAD"]),
+        ) {
+            let changed = git(&["status", "--porcelain"]).map_or(0, |s| s.lines().count());
+            println!(
+                "\nThis checkout now: branch {branch} at {head}, {changed} file{} with uncommitted changes.",
+                if changed == 1 { "" } else { "s" }
+            );
+        }
+    } else if req.get("repo").is_some() {
+        println!(
+            "Asked for: a session in {} that {}. Name one with --session <id> (search_sessions lists yours), or \
+             another agent with --from.",
+            req["repo"].as_str().unwrap_or_default(),
+            match req["app"].as_str() {
+                Some(a) => format!("{a} ran"),
+                None => format!("{} didn't run", ask.harness.label()),
+            }
+        );
+    }
+    Ok(())
+}
+
+/// `resume_session` as an agent calls it through the bridge, where it names no session: in the repository the agent
+/// runs in (the `cwd` it passed, else the bridge's own where that is a checkout), and passing Codex's own sessions
+/// over where Codex asks. The memory can't tell either: it sees a call, not where it came from.
+fn resume_here(msg: &mut Value, codex: bool) {
+    if msg["method"] != "tools/call" || msg["params"]["name"] != "resume_session" {
+        return;
+    }
+    if !msg["params"]["arguments"].is_object() {
+        msg["params"]["arguments"] = json!({});
+    }
+    let args = &mut msg["params"]["arguments"];
+    let said = |v: &Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
+    if said(&args["session_id"]) {
+        return;
+    }
+    if !said(&args["repo"]) {
+        let repo = match args["cwd"].as_str().filter(|c| !c.trim().is_empty()) {
+            Some(cwd) => Some(repo_name(&json!({"cwd": cwd}))),
+            None => git_repo(&json!({"cwd": "."})),
+        };
+        if let Some(repo) = repo {
+            args["repo"] = json!(repo);
+        }
+    }
+    if codex && !said(&args["not_app"]) && !said(&args["app"]) {
+        args["not_app"] = json!(Harness::Codex.name());
+    }
 }
 
 /// A verdict as `outcome` takes it: good (`+`, `+1`, `1`) is 1, bad (`-`, `-1`) is -1.

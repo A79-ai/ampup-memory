@@ -157,7 +157,8 @@ ampup-memory apikey revoke laptop
   (`transcripts`, `transcript`, `conversation` with `full`), each read audited with whose it was; an org turns that off
   with `transcripts_admins: false` (or `activity: false`). No search of the memory, extraction,
   profile or advice reads them. Their turns are searched by the person alone (`/turns/search`, `/turns/read`,
-  `search_sessions`), in an index of their own: the caller's sign-in says whose, never the request. An org
+  `search_sessions`), and handed on to the agent they open next by them alone (`/turns/resume`, `resume_session`),
+  in an index of their own: the caller's sign-in says whose, never the request. An org
   that opens its traces (below) opens none of that: each member still searches their own alone.
 - Whoever operates the server can read an org's transcripts too: AmpUp's staff on the service AmpUp hosts, your own
   operator on one you host. Reading or exporting the text of someone else's transcript through the server or its CLI

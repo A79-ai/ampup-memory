@@ -3795,7 +3795,8 @@ async fn appended_messages_are_their_authors(
     checked
 }
 
-/// The turns of a person's sessions (`/turns/search`, `/turns/read`, `search_sessions`) are theirs alone. Every other
+/// The turns of a person's sessions (`/turns/search`, `/turns/read`, `search_sessions`, and `/turns/resume` and
+/// `resume_session`, which hand one on to another agent) are theirs alone. Every other
 /// caller, their org's admin and every key among them, is answered about Carol's session word for word as about one
 /// nobody ever had, whatever the request says of whose it is; and Bob, whose session has the id one of hers has, finds
 /// his own turns there and none of hers. Before her parts are indexed and after, and also while the org opens its
@@ -3912,7 +3913,9 @@ async fn turns_reach_only_their_author(
                 ("/turns/search", json!({"session_id": session})),
                 ("/turns/search", whose.clone()),
                 ("/turns/read", json!({"session_id": session})),
-                ("/turns/read", whose),
+                ("/turns/read", whose.clone()),
+                ("/turns/resume", json!({"session_id": session})),
+                ("/turns/resume", whose),
             ]
         };
         // She finds and reads her own, hers and not Bob's, and so does he.
@@ -3954,6 +3957,24 @@ async fn turns_reach_only_their_author(
                 assert!(
                     !body.contains("xturncarol"),
                     "LEAK {who} {path}, traces opened: {opened}: {body}"
+                );
+                checked += 2;
+            }
+            // Nor is hers the session handed on to them, whatever they say of where or whose it was.
+            for any in [
+                json!({}),
+                json!({"repo": "launch"}),
+                json!({"repo": "launch", "not_app": "codex", "user": "carol@acme.com"}),
+            ] {
+                let (_, body) = ask(bearer, "/turns/resume", &any).await;
+                assert!(
+                    !body.contains("xturncarol") && !body.contains(hers),
+                    "LEAK {who} is handed her session: {any}: {body}"
+                );
+                let (_, raw) = mcp_call(s, "?org=acme", bearer, "resume_session", any).await;
+                assert!(
+                    !raw.contains("xturncarol") && !raw.contains(hers),
+                    "LEAK {who} is handed her session over MCP: {raw}"
                 );
                 checked += 2;
             }
@@ -4008,6 +4029,15 @@ async fn turns_reach_only_their_author(
                 );
                 checked += 2;
             }
+        }
+        for args in [json!({"session_id": hers}), json!({"repo": "launch"})] {
+            let (status, body) = acting("/mcp", &tool("resume_session", &args)).await;
+            assert!(
+                !body.contains("xturncarol")
+                    && body.contains("is not a tool a recorder key may call for a member"),
+                "LEAK acting for her, handed her session: {args}: {status} {body}"
+            );
+            checked += 1;
         }
         // The memory's own search holds no turn, for her either.
         for who in [carol, &bob, &alice] {

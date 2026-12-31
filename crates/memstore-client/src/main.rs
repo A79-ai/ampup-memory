@@ -77,8 +77,34 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Pick up, in this agent, a session you ran in another (Claude Code, Codex, ...): prints what it first asked and
+    /// its last turns, as the memory keeps them after each turn, for the agent to carry on from. Your newest session in
+    /// this repository that another agent ran, unless you name one
+    Resume {
+        /// The agent asking, whose own sessions are passed over: claude-code, codex, gemini, ...
+        #[arg(long, default_value = "claude-code")]
+        harness: String,
+        /// Only a session this agent ran (this one's own too: a session from another machine)
+        #[arg(long)]
+        from: Option<String>,
+        /// One session, by its id (`search_sessions` lists yours)
+        #[arg(long)]
+        session: Option<String>,
+        /// The session asking, never the one resumed (else CLAUDE_CODE_SESSION_ID)
+        #[arg(long)]
+        this_session: Option<String>,
+        /// How much of its end to print, in bytes: 24000 unless said, at most 96000
+        #[arg(long)]
+        bytes: Option<u64>,
+        /// Read from stdin what a person typed after the command: an agent's name, or a session's id
+        #[arg(long)]
+        stdin: bool,
+        /// An agent's name (as --from), or a session's id (as --session)
+        words: Vec<String>,
+    },
     /// A coding agent's hook: session-start, prompt, stop, session-end or status, reading the hook's JSON on stdin;
-    /// `outcome good|bad [why]` rates the session's run. Never fails the session: errors go to stderr and it exits 0
+    /// `outcome good|bad [why]` rates the session's run, and `checkpoint` sends its transcript now, for `resume`.
+    /// Never fails the session: errors go to stderr and it exits 0
     Hook {
         event: String,
         /// outcome: good or bad, then why
@@ -87,7 +113,8 @@ enum Cmd {
         /// devin, cline, opencode, amp, kilo or openhands
         #[arg(long, default_value = "claude-code")]
         harness: String,
-        /// outcome: the session to rate (else CLAUDE_CODE_SESSION_ID, else the one last active in this repo)
+        /// outcome: the session to rate (else CLAUDE_CODE_SESSION_ID, else the one last active in this repo);
+        /// checkpoint: the session to send
         #[arg(long)]
         session: Option<String>,
     },
@@ -477,6 +504,7 @@ async fn run() -> Result<()> {
             }
             let r = match hook::Harness::parse(&harness) {
                 Ok(_) if event == "outcome" => hook::outcome(session.as_deref(), &args).await,
+                Ok(_) if event == "checkpoint" => hook::checkpoint(session.as_deref()).await,
                 Ok(h) => hook::run_in(&event, h).await,
                 Err(e) => Err(e),
             };
@@ -499,6 +527,39 @@ async fn run() -> Result<()> {
             org.as_deref(),
             dry_run,
         ),
+        Cmd::Resume {
+            harness,
+            mut from,
+            mut session,
+            this_session,
+            bytes,
+            stdin,
+            mut words,
+        } => {
+            if stdin {
+                let mut typed = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut typed)?;
+                words.extend(typed.split_whitespace().map(String::from));
+            }
+            // What was typed bare: an agent's name, else a session's id. `--from codex` typed after the command too.
+            let mut words = words.into_iter();
+            while let Some(w) = words.next() {
+                match w.as_str() {
+                    "--from" => from = words.next().or(from),
+                    "--session" => session = words.next().or(session),
+                    w if hook::Harness::parse(w).is_ok() => from = Some(w.into()),
+                    w => session = Some(w.into()),
+                }
+            }
+            hook::resume(hook::Resume {
+                harness: hook::Harness::parse(&harness)?,
+                from: from.as_deref(),
+                session: session.as_deref(),
+                this: this_session.as_deref(),
+                bytes,
+            })
+            .await
+        }
         Cmd::Mcp { hooks } => {
             // Codex starts this at its own start, which runs where its hooks don't: the update they'd start, and
             // (Windows) hooks an older install wrote that its shell won't run.
