@@ -366,9 +366,7 @@ pub async fn rest(name: &str, props: HashMap<String, String>) -> Result<Arc<dyn 
         cloud_build_needed(w)?;
     }
     let catalog = RestCatalogBuilder::default()
-        .with_storage_factory(Arc::new(BoundedStorageFactory(
-            OpenDalResolvingStorageFactory::new(),
-        )))
+        .with_storage_factory(by_location())
         .load(name, props)
         .await?;
     Ok(Arc::new(catalog))
@@ -575,6 +573,11 @@ fn by_count(counts: &HashMap<&'static str, usize>) -> String {
             .collect::<Vec<_>>()
             .join(", "),
     }
+}
+
+/// The storage of a catalog whose tables say where they are: one per table location, behind [`BoundedStorage`].
+pub fn by_location() -> Arc<dyn StorageFactory> {
+    Arc::new(BoundedStorageFactory(OpenDalResolvingStorageFactory::new()))
 }
 
 /// Builds the inner factory's storage behind [`BoundedStorage`].
@@ -789,8 +792,79 @@ mod manifests {
     }
 }
 
+/// The file `path` names, where it is on a disk (`file://`, or a plain path), as the resolving storage finds it.
+fn on_disk(path: &str) -> Option<std::path::PathBuf> {
+    let rest = match path.split_once(":/") {
+        Some((scheme, rest)) => scheme.eq_ignore_ascii_case("file").then_some(rest)?,
+        None => path,
+    };
+    Some(std::path::Path::new("/").join(rest.trim_start_matches('/')))
+}
+
+/// Where the bytes of a table's file (`<table>/<folder>/<name>`) on a disk that several servers may write to are written
+/// before they take its name: `<table>/.writing`, in the table's folder, so a delete of the table takes it, and in none of
+/// the folders its files are listed in.
+fn beside(file: &std::path::Path) -> Option<std::path::PathBuf> {
+    Some(file.parent()?.parent()?.join(".writing"))
+}
+
+/// Has what a server that stopped halfway left beside `path`, a table's file on a disk, deleted once it is old enough
+/// ([`crate::whole_files::clear_later`]): asked the first time this process reaches a file of the table.
+fn clear_beside(path: &str) {
+    static SEEN: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
+    > = std::sync::LazyLock::new(Default::default);
+    if let Some(writing) = on_disk(path).as_deref().and_then(beside)
+        && SEEN.lock().unwrap().insert(writing.clone())
+    {
+        tokio::task::spawn_blocking(move || crate::whole_files::clear_later(writing));
+    }
+}
+
+/// The folder the files of `table` are written in before they take their names ([`beside`]), where it is on a disk.
+pub(crate) fn unfinished_beside(table: &iceberg::table::Table) -> Option<std::path::PathBuf> {
+    let at = located(
+        table.metadata().location(),
+        table.file_io().config().props(),
+    );
+    Some(on_disk(&at)?.join(".writing"))
+}
+
+/// Deletes what is in `dirs` ([`unfinished_beside`]): a text among it, which a purge may not leave. A write under way on
+/// another server then fails, and leaves the file it was to replace as it was.
+pub(crate) fn clear_unfinished(dirs: &[std::path::PathBuf]) -> Result<()> {
+    for dir in dirs {
+        crate::whole_files::clear_all(dir)
+            .with_context(|| format!("delete the unfinished files in {}", dir.display()))?;
+    }
+    Ok(())
+}
+
+/// Puts `bs` at `to` (`path`) whole, by way of `writing` ([`crate::whole_files::replace`]).
+async fn put_whole(
+    writing: std::path::PathBuf,
+    to: std::path::PathBuf,
+    path: &str,
+    bs: Bytes,
+) -> iceberg::Result<()> {
+    // One step that no caller can leave halfway: a future dropped meanwhile doesn't stop it.
+    let done = tokio::task::spawn_blocking(move || {
+        crate::whole_files::replace(&writing, &to, &bs, false, || {
+            #[cfg(debug_assertions)]
+            tokio::runtime::Handle::current()
+                .block_on(crate::pause_here("pause_before_rename"))
+                .map_err(std::io::Error::other)?;
+            Ok(())
+        })
+    })
+    .await;
+    done.unwrap_or_else(|e| Err(std::io::Error::other(e)))
+        .map_err(|e| io_error(format!("write {path}"), e))
+}
+
 /// A storage whose every request waits for a [`STORAGE_REQUESTS`] permit. Readers, writers and the input and
-/// output files it hands out go through it too.
+/// output files it hands out go through it too. On a disk it replaces a file in one step ([`beside`]), as an object store
+/// does.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct BoundedStorage(Arc<dyn Storage>);
 
@@ -811,6 +885,7 @@ impl Storage for BoundedStorage {
         if let Some(held) = manifests::get(path) {
             return Ok(held);
         }
+        clear_beside(path);
         let _turn = turn().await;
         let read = self.0.read(path).await;
         crate::loads::read(path, read.as_ref().map_or(0, |b| b.len()));
@@ -821,6 +896,7 @@ impl Storage for BoundedStorage {
     }
 
     async fn reader(&self, path: &str) -> iceberg::Result<Box<dyn FileRead>> {
+        clear_beside(path);
         let _turn = turn().await;
         Ok(Box::new(BoundedRead {
             inner: self.0.reader(path).await?,
@@ -831,9 +907,16 @@ impl Storage for BoundedStorage {
 
     async fn write(&self, path: &str, bs: Bytes) -> iceberg::Result<()> {
         let _turn = turn().await;
-        self.0.write(path, bs).await
+        let Some((to, writing)) = on_disk(path).and_then(|to| beside(&to).map(|w| (to, w))) else {
+            return self.0.write(path, bs).await;
+        };
+        let done = put_whole(writing.clone(), to, path, bs).await;
+        // What another server left there since: it may be the only one that reached this table before.
+        tokio::task::spawn_blocking(move || crate::whole_files::clear_later(writing));
+        done
     }
 
+    // In parts, for a table's new files: each has a name of its own, which no reader knows until the table names it.
     async fn writer(&self, path: &str) -> iceberg::Result<Box<dyn FileWrite>> {
         let _turn = turn().await;
         Ok(Box::new(BoundedWrite(self.0.writer(path).await?)))
@@ -1345,20 +1428,7 @@ impl Storage for MovedStorage {
     async fn write(&self, path: &str, bs: Bytes) -> iceberg::Result<()> {
         let path = self.moved.reach(path)?;
         let to = std::path::PathBuf::from(path.trim_start_matches("file://"));
-        let writing = self.moved.writing();
-        // One step that no caller can leave halfway: a future dropped meanwhile doesn't stop it.
-        let done = tokio::task::spawn_blocking(move || {
-            crate::whole_files::replace(&writing, &to, &bs, false, || {
-                #[cfg(debug_assertions)]
-                tokio::runtime::Handle::current()
-                    .block_on(crate::pause_here("pause_before_rename"))
-                    .map_err(std::io::Error::other)?;
-                Ok(())
-            })
-        })
-        .await;
-        done.unwrap_or_else(|e| Err(std::io::Error::other(e)))
-            .map_err(|e| io_error(format!("write {path}"), e))
+        put_whole(self.moved.writing(), to, &path, bs).await
     }
 
     // In parts, for a table's new files: each has a name of its own, which no reader knows until the table names it.

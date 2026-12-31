@@ -133,7 +133,7 @@ fn clear_old(writing: &Path) -> std::io::Result<Option<Duration>> {
 static WAITING: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
 
 /// Clears `writing` of what is old enough, and has it cleared again where something is left.
-fn clear_now(writing: PathBuf) {
+pub(crate) fn clear_later(writing: PathBuf) {
     match clear_old(&writing) {
         Ok(None) => {}
         Ok(Some(wait)) => clear_after(writing, wait),
@@ -201,7 +201,7 @@ impl Folder {
     pub fn open(location: &str) -> Result<Folder> {
         let (op, dir) = crate::search::embed_cache::operator(location)?;
         if let Some(writing) = dir.as_deref().map(beside) {
-            clear_now(writing);
+            clear_later(writing);
         }
         Ok(Folder { op, dir })
     }
@@ -261,7 +261,7 @@ impl Folder {
     /// it may still be another process's.
     pub async fn clear(&self) {
         if let Some(writing) = self.dir.as_deref().map(beside) {
-            let _ = tokio::task::spawn_blocking(move || clear_now(writing)).await;
+            let _ = tokio::task::spawn_blocking(move || clear_later(writing)).await;
         }
     }
 }

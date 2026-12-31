@@ -20,6 +20,11 @@ an adapter only supplies the address, auth and storage properties.
 
 Storage is resolved per table location: `gs://`, `s3://`, `abfss://` (Azure Data Lake Storage Gen2) and `file://`.
 
+On a `file://` disk a server replaces a table's file by writing the new one in the table's `.writing` folder and renaming
+it, so that no server finds it half written. That holds once every server that shares the disk does so (after v0.2.56):
+update them together. What a server that stopped leaves in that folder is deleted by the next purge, or by the next server
+to use the table once it is 10 minutes old.
+
 On `aws` each scope's namespace is a Glue database named `memory_<scope>` (`memory_system`, `memory_org`,
 `memory_user_<id>`), a table's files are under `<warehouse>/<database>.db/<table>`, and a commit is Glue's
 `UpdateTable` with the `VersionId` the commit was checked against, which Glue refuses when the table changed since.
