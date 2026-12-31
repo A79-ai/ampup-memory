@@ -1120,16 +1120,17 @@ function Source({
 }) {
   const from = yoursToRead(d).filter((u) => ids?.includes(u.id));
   if (!from.length) return null;
+  const said = from.map(conversation);
   return (
     <details className="rs-source rs-small">
       <summary>Source</summary>
       <ul>
-        {from.map((u) => (
+        {from.map((u, i) => (
           <li key={u.id}>
             <button type="button" className="link" onClick={() => onTrace(u.id)}>
-              {conversation(u)}
+              {said[i]}
               {/* Two of one person's on one day are told apart by their time. */}
-              {from.some((o) => o !== u && conversation(o) === conversation(u)) &&
+              {said.filter((s) => s === said[i]).length > 1 &&
                 `, ${new Date(u.at / 1000).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}`}
             </button>
           </li>
