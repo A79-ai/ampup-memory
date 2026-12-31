@@ -962,18 +962,9 @@ async fn tidy_manifest(uri: &str) {
 /// one or two behind, which nothing reads again. Called before the write that replaces the newest version, which is
 /// always kept: a reader part way through it still finds its files.
 async fn drop_log_versions(ds: &Dataset) {
-    static LAST: std::sync::LazyLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> =
-        std::sync::LazyLock::new(Default::default);
     let keep = keep_versions_secs();
-    {
-        let mut last = LAST.lock().unwrap();
-        if last
-            .get(ds.uri())
-            .is_some_and(|t| t.elapsed().as_secs() < keep)
-        {
-            return;
-        }
-        last.insert(ds.uri().to_string(), std::time::Instant::now());
+    if !look_at_versions(ds.uri(), keep) {
+        return;
     }
     let policy = lance::dataset::cleanup::CleanupPolicy {
         before_timestamp: Some(chrono::Utc::now() - chrono::Duration::seconds(keep as i64)),
@@ -3448,7 +3439,31 @@ pub(crate) async fn drop_duplicates(ds: &mut Dataset, key: &[&str]) -> Result<us
 /// record of the last hour names, or the one before them did, is kept, with every version made since the oldest of
 /// them. A snapshot's versions are tagged (`tag_versions`) and kept whatever their age. A reader that still meets a
 /// dropped file opens the index again ([`reload_if_missing`]).
+///
+/// At most once in a third of that time per part ([`look_at_versions`]): to know which files go, Lance reads every
+/// version there is, those it keeps too, so an index updated every few minutes read an hour's versions each time to
+/// drop a few.
 pub(crate) async fn drop_old_versions(ds: &Dataset, dir: &str, part: &str) {
+    if look_at_versions(ds.uri(), keep_versions_secs() / 3) {
+        drop_versions(ds, dir, part).await;
+    }
+}
+
+/// Whether to look at the old versions of the dataset at `uri`: this process last did `every` seconds ago or longer,
+/// or never. If so, this look counts from now.
+fn look_at_versions(uri: &str, every: u64) -> bool {
+    static LAST: std::sync::LazyLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> =
+        std::sync::LazyLock::new(Default::default);
+    let mut last = LAST.lock().unwrap();
+    if last.get(uri).is_some_and(|t| t.elapsed().as_secs() < every) {
+        return false;
+    }
+    last.insert(uri.to_string(), std::time::Instant::now());
+    true
+}
+
+/// [`drop_old_versions`], now.
+async fn drop_versions(ds: &Dataset, dir: &str, part: &str) {
     let keep = chrono::Duration::seconds(keep_versions_secs() as i64);
     let cutoff = (chrono::Utc::now() - keep).timestamp_micros();
     let records = match coverage(dir).await {
@@ -3496,17 +3511,9 @@ pub(crate) async fn drop_old_versions(ds: &Dataset, dir: &str, part: &str) {
 /// production facts index: 942 versions, 94 GB), and listing a part's files every round costs as much as an idle
 /// update.
 pub(crate) async fn drop_old_versions_idle(ds: &Dataset, dir: &str, part: &str) {
-    static LAST: std::sync::LazyLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> =
-        std::sync::LazyLock::new(Default::default);
-    let every = std::time::Duration::from_secs(keep_versions_secs());
-    {
-        let mut last = LAST.lock().unwrap();
-        if last.get(ds.uri()).is_some_and(|t| t.elapsed() < every) {
-            return;
-        }
-        last.insert(ds.uri().to_string(), std::time::Instant::now());
+    if look_at_versions(ds.uri(), keep_versions_secs()) {
+        drop_versions(ds, dir, part).await;
     }
-    drop_old_versions(ds, dir, part).await;
 }
 
 async fn append_part(
