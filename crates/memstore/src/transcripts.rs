@@ -800,12 +800,10 @@ async fn page(store: &Store, scope: &Scope, k: &Kept, from: u64) -> Result<Read>
                 text.push_str("\n\n");
             }
             // Without the line that says how far it goes ([`ending`]), which is for the store alone.
-            let starts = text.len();
             text.push_str(ended(&String::from_utf8_lossy(b), p.0).0);
-            parts.push(json!({
-                "from": p.0, "episode_id": p.1, "sent_at": at(p.2), "bytes": b.len(),
-                "text_from": starts, "text_to": text.len(),
-            }));
+            parts.push(
+                json!({"from": p.0, "episode_id": p.1, "sent_at": at(p.2), "bytes": b.len()}),
+            );
             episodes.push(p.1.clone());
         }
     }

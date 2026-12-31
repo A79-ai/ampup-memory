@@ -16215,7 +16215,13 @@ async fn directory_change(
                 "conversation: {} read their own {id} in {scope}",
                 who.user()
             );
-            session_reads::audit_conversation(state, &dir, who, via, org, &scope, &log, id);
+            // Asked for its chain alone: where its work went, and none of the session's own record.
+            let chain_only = req["chain"] == true && req["full"] != true;
+            if chain_only {
+                v = json!({"id": id});
+            } else {
+                session_reads::audit_conversation(state, &dir, who, via, org, &scope, &log, id);
+            }
             if req["full"] == true || req["chain"] == true {
                 let from = req["from"].as_u64().unwrap_or(0);
                 full_transcript(
@@ -16229,6 +16235,7 @@ async fn directory_change(
                     &log,
                     id,
                     (req["full"] == true).then_some(from),
+                    req["chain"] == true,
                     &req["member"],
                     &mut v,
                 )
@@ -16300,7 +16307,13 @@ async fn directory_change(
                 return Err(Refused(format!("no entry {id:?} in {scope}'s answer log")).into());
             };
             eprintln!("conversation: {} read {id} in {scope}", who.user());
-            session_reads::audit_conversation(state, &dir, who, via, org, &scope, &log, id);
+            // Asked for its chain alone: where its work went, and none of the session's own record.
+            let chain_only = req["chain"] == true && req["full"] != true;
+            if chain_only {
+                v = json!({"id": id});
+            } else {
+                session_reads::audit_conversation(state, &dir, who, via, org, &scope, &log, id);
+            }
             if req["full"] == true || req["chain"] == true {
                 let from = req["from"].as_u64().unwrap_or(0);
                 let dir = Directory::load(&store).await?;
@@ -16315,6 +16328,7 @@ async fn directory_change(
                     &log,
                     id,
                     (req["full"] == true).then_some(from),
+                    req["chain"] == true,
                     &req["member"],
                     &mut v,
                 )
@@ -18871,6 +18885,7 @@ async fn full_transcript(
     log: &[Arc<crate::qa_log::Logged>],
     id: &str,
     from: Option<u64>,
+    with_chain: bool,
     member: &Value,
     v: &mut Value,
 ) -> Result<()> {
@@ -18894,8 +18909,12 @@ async fn full_transcript(
     // The chain its work was carried along, where it was (`chain`): the same reader, the same author's sessions
     // alone, and no text; asked for alone with `chain` (no `from`). `member` reads another session of that chain in
     // place of this one, and no other.
-    let chain = crate::transcripts::chain(store, scope, log, &l.asker, harness, session).await?;
     let asked = (member["app"].as_str(), member["session_id"].as_str());
+    // Followed only where asked for: a plain read of the session's own transcript reads nothing more.
+    let chain = match with_chain || asked.0.is_some() {
+        true => crate::transcripts::chain(store, scope, log, &l.asker, harness, session).await?,
+        false => None,
+    };
     let (harness, session) = match asked {
         (Some(app), Some(sid)) => {
             let of_it = chain
@@ -18911,7 +18930,7 @@ async fn full_transcript(
         }
         _ => (harness, session),
     };
-    if let Some(c) = chain {
+    if let Some(c) = chain.filter(|_| with_chain) {
         let route = crate::audit::TRANSCRIPT_READS[1];
         audit_transcripts(state, dir, who, via, org, scope, route, &c);
         v["chain"] = c.value;
