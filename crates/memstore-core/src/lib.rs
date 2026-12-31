@@ -7647,6 +7647,30 @@ async fn timed<F: std::future::Future<Output = Result<()>>>(
 /// A group commit this slow, or a commit queued this long for one, is logged ([`CommitTimes::say`]).
 const SLOW_COMMIT: Duration = Duration::from_secs(2);
 
+/// The appends under way ([`Store::append_own`]): how many, and those of each commit's rows.
+type Appends = Arc<Mutex<(usize, HashMap<String, usize>)>>;
+
+/// Held by an append under way ([`Store::append_begins`]).
+struct UnderWay {
+    all: Appends,
+    ids: HashSet<String>,
+}
+
+impl Drop for UnderWay {
+    fn drop(&mut self) {
+        let mut all = self.all.lock().unwrap();
+        all.0 -= 1;
+        for id in &self.ids {
+            if let Some(n) = all.1.get_mut(id) {
+                *n -= 1;
+                if *n == 0 {
+                    all.1.remove(id);
+                }
+            }
+        }
+    }
+}
+
 /// The group-commit leader's hold on the queue. The leader runs in a task of its own, so a caller that
 /// goes away (an HTTP client that disconnects) cancels neither its commit nor the ones queued with it, but for a
 /// bulk write still waiting its turn ([`Store::commit_shared`]), dropped when the leader takes it. Disarmed when the leader stops with the queue empty; a leader that stops otherwise (a panic) drops
@@ -7731,6 +7755,8 @@ pub struct Store {
     chunking: (usize, usize),
     /// Shared by this store's clones: one group commit per store, whichever clone writes.
     group: Arc<Mutex<Group>>,
+    /// Shared by this store's clones too.
+    appends: Appends,
     /// The directory as last folded, and its writes. Shared by the stores a server makes in turn
     /// ([`Store::sharing_directory`]), so a new store neither re-reads the log nor races its own server.
     dir: Arc<DirState>,
@@ -7876,6 +7902,7 @@ impl Store {
             index_base: search::default_index_base(),
             chunking: search::passages::default_chunking(),
             group: Arc::default(),
+            appends: Arc::default(),
             dir: Arc::default(),
             fence: None,
             turns: vec![],
@@ -7908,7 +7935,7 @@ impl Store {
     /// Wait until no group commit is in flight on this store's group (the caller bounds the wait): a server
     /// stopping its background writing lets what is already being written land before it hands over.
     pub async fn commits_settled(&self) {
-        while self.group.lock().unwrap().leading {
+        while self.group.lock().unwrap().leading || self.appends.lock().unwrap().0 > 0 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
@@ -8736,9 +8763,67 @@ impl Store {
         on_conflict: OnConflict,
     ) -> Result<()> {
         let before = self.generation(ns, name);
-        let after = appended(&*self.catalog(), table, columns, on_conflict).await?;
-        self.wrote(ns, name, after, before).await;
-        Ok(())
+        if on_conflict == OnConflict::Fail {
+            let after = appended(&*self.catalog(), table, columns, on_conflict).await?;
+            self.wrote(ns, name, after, before).await;
+            return Ok(());
+        }
+        let commits = columns.iter().find(|(n, _)| *n == "commit_id");
+        let under_way = self.append_begins(commits.map(|(_, c)| c));
+        let noted = ns;
+        let (store, ns, name, table) = (
+            self.clone(),
+            ns.to_string(),
+            name.to_string(),
+            table.clone(),
+        );
+        let columns: Vec<(String, ArrayRef)> = columns
+            .into_iter()
+            .map(|(n, c)| (n.to_string(), c))
+            .collect();
+        // Given up between its files and its commit, it would leave files nothing names, which no delete reaches.
+        let whole = async move {
+            let _under_way = under_way;
+            let columns = columns.iter().map(|(n, c)| (n.as_str(), c.clone()));
+            let columns = columns.collect();
+            let after = appended(&*store.catalog(), &table, columns, on_conflict).await?;
+            store.wrote(&ns, &name, after, before).await;
+            anyhow::Ok(())
+        };
+        let whole = loops::carry(phases::carry("", running::carry(loads::carry(whole))));
+        let done = tokio::spawn(log_org::on(log_org::current().as_deref(), whole)).await;
+        // Noted for this request, which the task isn't part of: that it wrote, and why it couldn't.
+        request_wrote(noted);
+        done.map_err(crate::crash::stopped)?.map_err(retry::heard)
+    }
+
+    /// An append of rows of `commits` is under way, until what this answers is dropped ([`Store::appends_ended`]).
+    fn append_begins(&self, commits: Option<&ArrayRef>) -> UnderWay {
+        let ids = commits.and_then(|c| c.as_any().downcast_ref::<StringArray>());
+        let ids: HashSet<String> = ids
+            .map(|c| c.iter().flatten().map(str::to_string).collect())
+            .unwrap_or_default();
+        let mut all = self.appends.lock().unwrap();
+        all.0 += 1;
+        for id in &ids {
+            *all.1.entry(id.clone()).or_default() += 1;
+        }
+        UnderWay {
+            all: self.appends.clone(),
+            ids,
+        }
+    }
+
+    /// Waits until no append of `commits`' rows is under way: one whose save was given up goes on to its end
+    /// ([`Store::append_own`]), so what is to be taken back may come later than that.
+    pub(crate) async fn appends_ended(&self, commits: &[&str]) {
+        let going = || {
+            let all = self.appends.lock().unwrap();
+            commits.iter().any(|c| all.1.contains_key(*c))
+        };
+        while going() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     /// A side table just created here: no longer taken for missing ([`Store::side_rows`]).
@@ -11276,12 +11361,14 @@ impl Store {
                     self.write_episodes(ns, &eps).await
                 };
                 let write = async {
-                    tokio::try_join!(
+                    // Each to its end, though another fails: none lands once their sender has heard.
+                    let (episodes, facts, extractions, closures) = tokio::join!(
                         timed(slowest, 0, episodes),
                         timed(slowest, 1, self.write_facts(ns, fs)),
                         timed(slowest, 2, self.write_extractions(ns, xs)),
                         timed(slowest, 3, self.write_closure_rows(ns, cs))
-                    )
+                    );
+                    episodes.and(facts).and(extractions).and(closures)
                 };
                 self.with_texts(ns, eps, write).await?;
                 Ok::<_, anyhow::Error>(out)
@@ -12115,9 +12202,12 @@ impl Store {
         let ns = scope.namespace();
         let eps: Vec<(&str, &Episode)> = episodes.iter().map(|e| (commit_id.as_str(), e)).collect();
         let fs: Vec<(&str, &Fact)> = facts.iter().map(|f| (commit_id.as_str(), f)).collect();
-        // Episodes and facts are independent until the ledger row, so write them concurrently.
-        let write =
-            async { tokio::try_join!(self.write_episodes(&ns, &eps), self.write_facts(&ns, &fs)) };
+        // Episodes and facts are independent until the ledger row, so write them concurrently, each to its end.
+        let write = async {
+            let (episodes, facts) =
+                tokio::join!(self.write_episodes(&ns, &eps), self.write_facts(&ns, &fs));
+            episodes.and(facts)
+        };
         self.with_texts(&ns, &eps, write).await?;
         Ok(commit_id)
     }
