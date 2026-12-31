@@ -1266,14 +1266,14 @@
     color: var(--muted);
   }
   .rs-source ul {
+    display: grid;
+    gap: var(--s1);
     margin: var(--s1) 0 0;
-    padding: 0;
+    padding-left: var(--s4);
     list-style: none;
   }
-  .rs-source li {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0 var(--s2);
+  .rs-source .link {
+    text-align: left;
   }
   .rs-num {
     flex-shrink: 0;
