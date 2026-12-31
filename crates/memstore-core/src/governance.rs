@@ -892,16 +892,16 @@ impl Store {
             .collect::<Result<_>>()?;
         // What each proposal's base reaches: walked once a base, by number ([`Ledger::reach`]) for a read that only
         // shows governance. A publication check keeps the walk of the ledger.
-        enum Before {
+        enum Before<'a> {
             Numbered(Reach),
-            Named(HashSet<String>),
+            Named(HashSet<&'a str>),
         }
         let held = HELD.try_with(|_| ()).is_ok();
         let mut bases: HashMap<&[String], Before> = HashMap::new();
         for p in &open {
             bases.entry(&p.base).or_insert_with(|| match held {
                 true => Before::Numbered(reach_of(ledger, &p.base)),
-                false => Before::Named(ledger.reachable(&p.base)),
+                false => Before::Named(ledger.reached(&p.base)),
             });
         }
         // Whether main made `commit` since the base of proposal `n`.

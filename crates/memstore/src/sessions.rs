@@ -3091,7 +3091,7 @@ async fn commit_checked(records: &[&HeldTranscript]) -> Result<Unwritten> {
                 if deletes.get(&t.ep.source).copied() > t.deleted {
                     u.deleted.insert(id());
                 }
-                if taken_there(vis, &t.ep) {
+                if taken_there(vis, &said, &t.ep) {
                     u.taken.insert(id());
                 }
             }
@@ -5932,7 +5932,7 @@ async fn taken(
         true => Some(store.lagging_visibility(scope, MAIN).await?),
         false => None,
     };
-    let over_gone = |e: &Episode| vis.as_ref().is_some_and(|vis| over_forgotten(vis, e));
+    let over_gone = |e: &Episode| vis.as_ref().is_some_and(|vis| over_forgotten(vis, None, e));
     let whole = |e: &Episode| of_forgotten(&view.vis, e);
     let taken: std::collections::HashSet<String> = episodes
         .iter()
@@ -5948,9 +5948,10 @@ async fn taken(
     Ok(taken)
 }
 
-/// [`taken`] of one record, by the state `vis`, which holds every commit there is.
-fn taken_there(vis: &crate::Vis, e: &Episode) -> bool {
-    vis.is_taken(&e.episode_id) || over_forgotten(vis, e) || of_forgotten(vis, e)
+/// [`taken`] of one record, by the state `vis`, which holds every commit there is, and what it has of the
+/// conversations asked for, `said`.
+fn taken_there(vis: &crate::Vis, said: &Said, e: &Episode) -> bool {
+    vis.is_taken(&e.episode_id) || over_forgotten(vis, Some(said), e) || of_forgotten(vis, e)
 }
 
 /// Whether `e` is of a conversation its author forgot whole.
@@ -5963,10 +5964,16 @@ fn of_forgotten(vis: &crate::Vis, e: &Episode) -> bool {
 }
 
 /// Whether `e` is a part of a session's conversation holding some of one its person forgot since ([`placed`]).
-fn over_forgotten(vis: &crate::Vis, e: &Episode) -> bool {
+/// Its parts are those `said` found, where it was asked for that conversation; else they are looked for.
+fn over_forgotten(vis: &crate::Vis, said: Option<&Said>, e: &Episode) -> bool {
     let Some((session, p)) = e.document.as_deref().and_then(session_part) else {
         return false;
     };
+    if let Some(found) = said.and_then(|s| s.0.get(&conversation_key(session))) {
+        return found.iter().any(|(part, versions)| {
+            part.is_some_and(|k| k.overlaps(&p)) && versions.iter().all(|v| vis.is_gone(v))
+        });
+    }
     let parts = parts_in(vis, session);
     parts.iter().any(|k| k.gone && k.part.overlaps(&p))
 }
@@ -6991,10 +6998,17 @@ fn past_cut<'a>(said: &'a str, had: &[String]) -> Option<&'a str> {
 /// a whole text tells which entries it holds. They go with it in the same commit. [`is_theirs`] says which are the
 /// person's own.
 pub fn overlapping(vis: &crate::Vis, id: &str, person: &str) -> Vec<String> {
+    let session = session_of(vis, id);
+    let said = Said::of(vis, session.iter().map(|s| (&**s, person)));
+    overlapping_in(vis, &said, id, person)
+}
+
+/// [`overlapping`], by what `said` found of the conversations asked for, `id`'s among them.
+fn overlapping_in(vis: &crate::Vis, said: &Said, id: &str, person: &str) -> Vec<String> {
     let Some((session, of)) = vis.document_of(id).and_then(conversation_in) else {
         return vec![];
     };
-    said_in(vis, session, person)
+    said.of_session(session, person)
         .into_iter()
         .filter(|(part, _)| match (of, part) {
             (Some(of), Some(p)) => p.overlaps(&of),
@@ -7183,14 +7197,21 @@ pub async fn finish_forgets(
     if all > 0 {
         unnamed.rotate_left(now_micros() as usize % all);
     }
-    for (l, of) in unnamed.into_iter().take(FINISHED_AT_ONCE) {
+    unnamed.truncate(FINISHED_AT_ONCE);
+    // Their conversations are found together ([`Said`]).
+    let sessions: Vec<(String, &str)> = (unnamed.iter())
+        .flat_map(|(l, of)| of.iter().map(|id| (id, &*l.asker)))
+        .filter_map(|(id, asker)| Some((session_of(&vis, id)?, asker)))
+        .collect();
+    let said = Said::of(&vis, sessions.iter().map(|(id, asker)| (&**id, *asker)));
+    for (l, of) in &unnamed {
         let finish = async {
             // The session's row last: it says that all this is done.
             unlog_session(scope, &l.answer_id, &l.asker).await;
-            for id in &of {
+            for id in of {
                 crate::profile::forgotten(store, scope, &l.asker, one_caller, id).await?;
             }
-            let more = |id: &&String| !overlapping(&vis, id, &l.asker).is_empty();
+            let more = |id: &&String| !overlapping_in(&vis, &said, id, &l.asker).is_empty();
             for id in of.iter().filter(more).chain(of.first()) {
                 rest_of(store, scope, id, &l.asker, true).await?;
             }
