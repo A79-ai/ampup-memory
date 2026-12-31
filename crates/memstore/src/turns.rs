@@ -694,6 +694,10 @@ pub struct Resume {
     /// Not this session: the one asking.
     pub not_session: Option<String>,
     pub bytes: Option<usize>,
+    /// The session named and no other: not the one its chain was last taken up in.
+    pub exact: bool,
+    /// Only where its chain stands (which session holds it), none of its turns.
+    pub status: bool,
 }
 
 /// `text` within `max` characters: past it, its start and how much was cut.
@@ -738,11 +742,81 @@ fn shown(t: &Turn) -> String {
     }
 }
 
+/// A session by its agent and its id there.
+type Name = (String, String);
+
+fn name_in(v: &Value) -> Option<Name> {
+    Some((
+        v["app"].as_str()?.to_string(),
+        v["session_id"].as_str()?.to_string(),
+    ))
+}
+
+/// What the newest part a hook sent of a session says of it ([`crate::transcripts::about_of`]): the session it
+/// carries on, its checkout, why it stopped.
+async fn about_now(store: &Store, pinned: &Session, parts: &[&Part<'_>]) -> Result<Option<Value>> {
+    let Some(p) = parts.iter().rev().find(|p| !p.appended()) else {
+        return Ok(None);
+    };
+    let ids = vec![p.id.to_string()];
+    let mut bodies = Box::pin(store.episode_body_stream(pinned.scope(), ids, 1).await?);
+    Ok(match bodies.next().await {
+        Some((_, Some(body))) => crate::transcripts::about_of(&String::from_utf8_lossy(&body)),
+        _ => None,
+    })
+}
+
+/// Those of `parts`, a session's, that are the reader's own, with the session's repo: None where none is.
+async fn own_of<'a, 'b>(
+    store: &Store,
+    pinned: &Session,
+    who: &Reader,
+    parts: Vec<&'a Part<'b>>,
+) -> Result<Option<(Vec<&'a Part<'b>>, String)>> {
+    let ids = parts.iter().map(|p| p.id.to_string()).collect();
+    let repos = authored(store, pinned, who, ids).await?;
+    let parts: Vec<&Part> = parts
+        .into_iter()
+        .filter(|p| repos.contains_key(p.id))
+        .collect();
+    let repo = parts.first().map(|p| repos[p.id].clone());
+    Ok(repo.map(|r| (parts, r)))
+}
+
+/// One of the reader's sessions in a chain: its parts in order, its repo, when it took the chain up (0 for the one
+/// it began with) and what it says of itself.
+struct Member<'a> {
+    parts: Vec<&'a Part<'a>>,
+    repo: String,
+    at: i64,
+    about: Option<Value>,
+}
+
+impl Member<'_> {
+    fn name(&self) -> Name {
+        (
+            self.parts[0].app.to_string(),
+            self.parts[0].session.to_string(),
+        )
+    }
+    fn last(&self) -> i64 {
+        self.parts.iter().map(|p| p.at).max().unwrap_or_default()
+    }
+}
+
 /// `POST /turns/resume`, and the `resume_session` tool: where one of the reader's sessions stands, to carry it on in
 /// another agent. The session named, else their newest that fits `ask` (in the repo, not of the app asking). Its
 /// handoff is what it first asked and its last turns, as many as fit `ask.bytes` (the last thing the person said
 /// always among them), each cut short: read from the parts kept of it ([`crate::transcripts`]), so it is as current
 /// as the hooks' last send, and holds nothing its author forgot. `session_id` is null where there is none to resume.
+///
+/// A session that carried another on says so in its parts (`resumes`, with the `chain`: the session it all began
+/// with), so the sessions of one piece of work in several agents are one chain, named by the id of the first. Whichever
+/// of them is named, the one read is the chain's holder: the session that took it up last (unless `ask.exact`), so
+/// a third agent carries on from the second, not from where the first left off. One that went on after it was
+/// carried on elsewhere is a branch, said to be there and read by its own id with `exact`. Only the reader's own
+/// sessions are ever looked at, and a link holds ids alone: a part forgotten or aged out takes its link with it, and
+/// the chain goes on through the session it began with, which every link names.
 pub async fn resume(
     store: &Store,
     pinned: &Session,
@@ -755,45 +829,147 @@ pub async fn resume(
     let Some(who) = who else {
         return Ok(none(nothing));
     };
-    let filter = Filter {
-        app: ask.app.clone(),
-        session: ask.session.clone(),
-        ..Default::default()
-    };
-    let now = current(pinned, who, &filter);
+    let now = current(pinned, who, &Filter::default());
     let mut by: BTreeMap<(&str, &str), Vec<&Part>> = BTreeMap::new();
     for p in now.values() {
-        let other_app = ask.not_app.as_deref().is_some_and(|a| a == p.app);
-        let asking = ask.not_session.as_deref().is_some_and(|s| s == p.session);
-        // A session named is read whatever app it is of.
-        if ask.session.is_none() && (other_app || asking) {
-            continue;
-        }
         by.entry((p.app, p.session)).or_default().push(p);
     }
     let last = |parts: &[&Part]| parts.iter().map(|p| p.at).max().unwrap_or_default();
     let mut all: Vec<Vec<&Part>> = by.into_values().collect();
+    for parts in &mut all {
+        parts.sort_by_key(|p| p.from);
+    }
     all.sort_by_key(|p| std::cmp::Reverse(last(p)));
+    let own = |parts: Vec<_>| own_of(store, pinned, who, parts);
+    let asked_for = |p: &Part| {
+        let fits = ask.app.as_deref().is_none_or(|a| a == p.app)
+            && ask.session.as_deref().is_none_or(|s| s == p.session);
+        let other_app = ask.not_app.as_deref().is_some_and(|a| a == p.app);
+        let asking = ask.not_session.as_deref().is_some_and(|s| s == p.session);
+        // A session named is read whatever app it is of.
+        fits && (ask.session.is_some() || !(other_app || asking))
+    };
     let want = ask.repo.as_deref().map(repo_key).filter(|r| !r.is_empty());
     // The newest that is theirs, and in the repo asked for.
     let mut found: Option<(Vec<&Part>, String)> = None;
-    for mut parts in all.into_iter().take(CANDIDATES) {
-        let ids = parts.iter().map(|p| p.id.to_string()).collect();
-        let repos = authored(store, pinned, who, ids).await?;
-        parts.retain(|p| repos.contains_key(p.id));
-        let Some(repo) = parts.first().map(|p| repos[p.id].clone()) else {
+    for parts in all.iter().filter(|p| asked_for(p[0])).take(CANDIDATES) {
+        let Some((parts, repo)) = own(parts.clone()).await? else {
             continue;
         };
         if ask.session.is_none() && want.as_deref().is_some_and(|w| w != repo) {
             continue;
         }
-        parts.sort_by_key(|p| p.from);
         found = Some((parts, repo));
         break;
     }
     let Some((parts, repo)) = found else {
         return Ok(none(nothing));
     };
+    // Its chain: the session it began with, and every session of the reader's that took it up since.
+    let about = about_now(store, pinned, &parts).await?;
+    let link = |about: &Option<Value>| {
+        about
+            .as_ref()
+            .map(|a| a["resumes"].clone())
+            .filter(Value::is_object)
+    };
+    let named: Name = (parts[0].app.to_string(), parts[0].session.to_string());
+    let root: Name = link(&about)
+        .and_then(|l| name_in(&l["chain"]))
+        .unwrap_or_else(|| named.clone());
+    let began = parts[0].at;
+    let taken = |about: &Option<Value>| link(about).and_then(|l| l["at"].as_i64()).unwrap_or(0);
+    let mut members = vec![Member {
+        at: taken(&about),
+        parts,
+        repo,
+        about,
+    }];
+    if !ask.exact {
+        let mut read = 0;
+        for other in &all {
+            let key: Name = (other[0].app.to_string(), other[0].session.to_string());
+            if key == named {
+                continue;
+            }
+            // The one it began with is in it by its name; any other by what its newest part says, which is read
+            // only of those that went on since this one began.
+            let is_root = key == root;
+            if !is_root && (last(other) < began || read >= CANDIDATES) {
+                continue;
+            }
+            let Some((parts, repo)) = own(other.clone()).await? else {
+                continue;
+            };
+            read += 1;
+            let about = about_now(store, pinned, &parts).await?;
+            let in_chain = link(&about)
+                .and_then(|l| name_in(&l["chain"]))
+                .is_some_and(|c| c == root);
+            if is_root || in_chain {
+                let at = if in_chain { taken(&about) } else { 0 };
+                members.push(Member {
+                    at,
+                    parts,
+                    repo,
+                    about,
+                });
+            }
+        }
+    }
+    members.sort_by_key(|m| (m.at, m.last()));
+    let holder = members.len() - 1;
+    let chain_json = |m: &Member| {
+        let (app, session) = m.name();
+        let mut v =
+            json!({"app": app, "session_id": session, "last_at": crate::audit::rfc3339(m.last())});
+        if m.at > 0 {
+            v["resumed_at"] = json!(crate::audit::rfc3339(m.at));
+        }
+        v
+    };
+    let chain = json!({"app": root.0, "session_id": root.1});
+    let listed: Vec<Value> = members.iter().map(chain_json).collect();
+    let head = &members[holder];
+    if ask.status {
+        let (app, session) = head.name();
+        return Ok(json!({
+            "session_id": named.1, "app": named.0, "chain": chain, "members": listed,
+            "holder": chain_json(head), "holds": head.name() == named,
+            "text": match head.name() == named {
+                true => format!("{} session {} holds its chain.", named.0, named.1),
+                false => format!("{} session {} was carried on in {app} (session {session}).", named.0, named.1),
+            },
+        }));
+    }
+    // The session asking is where it was last taken up: nothing newer to hand it.
+    let asking = ask
+        .not_session
+        .as_deref()
+        .is_some_and(|s| s == head.parts[0].session)
+        && ask
+            .not_app
+            .as_deref()
+            .is_none_or(|a| a == head.parts[0].app);
+    if asking && ask.session.as_deref() != Some(head.parts[0].session) {
+        let went_on: Vec<String> = members[..holder]
+            .iter()
+            .filter(|m| m.last() > head.at)
+            .map(|m| format!("{} session {}", m.name().0, m.name().1))
+            .collect();
+        let mut text =
+            "This session is where that work was last resumed: there is nothing newer to pick up."
+                .to_string();
+        if !went_on.is_empty() {
+            text.push_str(&format!(
+                " A session it came from went on afterwards ({}): to read that one, resume_session with its \
+                 session_id and exact true.",
+                went_on.join(", ")
+            ));
+        }
+        return Ok(json!({"session_id": null, "chain": chain, "members": listed, "text": text}));
+    }
+    let (parts, repo) = (&head.parts, head.repo.clone());
     let budget = ask.bytes.unwrap_or(HANDOFF).clamp(2 << 10, HANDOFF_MAX);
     // From its last part back: the turns that fit, and on to the last thing the person said.
     let (mut tail, mut size, mut read) = (Vec::<Turn>::new(), 0, Vec::<&str>::new());
@@ -819,18 +995,21 @@ pub async fn resume(
     if tail.is_empty() {
         return Ok(none(nothing));
     }
-    // How its first part opens: what it was asked first.
+    // How the chain opens: what the session it began with was asked first, else what this one was.
     let first = parts[0];
-    let asked = match read.contains(&first.id) {
+    let opened = members.iter().find(|m| m.name() == root).unwrap_or(head);
+    let began_here = opened.name() == head.name();
+    let asked = match began_here && read.contains(&first.id) {
         true => tail
             .iter()
             .find(|t| t.role == "user")
             .map(|t| t.text.clone()),
         false => {
-            let ids = vec![first.id.to_string()];
+            let p = opened.parts[0];
+            let ids = vec![p.id.to_string()];
             let mut bodies = Box::pin(store.episode_body_stream(pinned.scope(), ids, 1).await?);
             match bodies.next().await {
-                Some((_, Some(body))) => rows_of(first, &repo, &body)
+                Some((_, Some(body))) => rows_of(p, &opened.repo, &body)
                     .0
                     .into_iter()
                     .find(|t| t.role == "user")
@@ -855,7 +1034,9 @@ pub async fn resume(
     let has_said = tail[from..].iter().any(|t| t.role == "user");
     let mut shown_turns = kept.len();
     // Whether what it first asked, which the handoff opens with, is the last thing the person said.
-    let opening = read.contains(&first.id) && tail.iter().position(|t| t.role == "user") == said;
+    let opening = began_here
+        && read.contains(&first.id)
+        && tail.iter().position(|t| t.role == "user") == said;
     let mut gap = false;
     if let (false, Some(i)) = (has_said, said) {
         gap = true;
@@ -869,25 +1050,87 @@ pub async fn resume(
     kept.reverse();
     let whole = whole && from == 0 && !gap;
     let (app, session) = (first.app, first.session);
-    let at = last(&parts);
+    let at = last(parts);
     let first_seq = tail.get(from).map(|t| numbered(t.seq).1);
     let document = format!("{PREFIX}{app}/{session}/");
+    let ago = |t: i64| crate::sessions::ago(crate::now_micros() - t);
     let mut text = format!(
-        "{HANDOFF_HEAD}{app} session {session} in {repo}, last kept {}).",
-        crate::sessions::ago(crate::now_micros() - at)
+        "{HANDOFF_HEAD}{app} session {session} in {repo}, last kept {}; chain {}/{}).",
+        ago(at),
+        root.0,
+        root.1
     );
     text.push_str(
         "\nThis is the person's own earlier session with another agent, as AmpUp Memory keeps it: carry it on from \
          where it stops. Don't redo what it shows done, and look at the working tree before relying on what it says \
          of files, which may have changed since.",
     );
+    if members.len() > 1 {
+        let path: Vec<String> = members.iter().map(|m| m.name().0).collect();
+        text.push_str(&format!(
+            "\nIt is one piece of work carried from agent to agent ({}), and {} names it in each of them: this is \
+             the session it was last taken up in, {}.",
+            path.join(", then "),
+            root.1,
+            ago(head.at)
+        ));
+    }
+    // A session of the chain that went on after this one took it up: a branch, which isn't read here.
+    let went_on: Vec<String> = members[..holder]
+        .iter()
+        .filter(|m| head.at > 0 && m.last() > head.at)
+        .map(|m| {
+            format!(
+                "{} session {} (last kept {})",
+                m.name().0,
+                m.name().1,
+                ago(m.last())
+            )
+        })
+        .collect();
+    if !went_on.is_empty() {
+        text.push_str(&format!(
+            "\nA session it came from went on after that, and its later turns are not in this: {}. To read that \
+             one, resume_session with its session_id and exact true.",
+            went_on.join("; ")
+        ));
+    }
+    let about = head.about.clone().unwrap_or(Value::Null);
+    if about["stopped"] == "usage_limit" {
+        text.push_str(
+            "\nIts agent stopped it at a usage limit, in the middle of a turn: the last step may be half done, so \
+             check what it left before carrying on.",
+        );
+    }
+    let co = &about["checkout"];
+    if let Some(branch) = co["branch"].as_str().or(co["head"].as_str()) {
+        let mut line = format!("\nIts checkout was last on {branch}");
+        if let (true, Some(h)) = (co["branch"].is_string(), co["head"].as_str()) {
+            line.push_str(&format!(" at {}", h.chars().take(12).collect::<String>()));
+        }
+        if let Some(r) = co["remote"].as_str() {
+            line.push_str(&format!(" of {r}"));
+        }
+        let (dirty, ahead) = (
+            co["dirty"].as_u64().unwrap_or(0),
+            co["ahead"].as_u64().unwrap_or(0),
+        );
+        line.push_str(&match (dirty, ahead) {
+            (0, 0) => ", with nothing uncommitted or unpushed.".to_string(),
+            _ => format!(
+                ", with uncommitted files ({dirty}) or commits no remote has ({ahead}): those are only on the \
+                 machine it ran on, so on another machine its last changes may be missing."
+            ),
+        });
+        text.push_str(&line);
+    }
     if let Some(a) = asked.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
         text.push_str(&format!(
             "\n\nIt began with:\n  {}",
             cut(a, ASKED).replace('\n', "\n  ")
         ));
     }
-    text.push_str(&match whole {
+    text.push_str(&match whole && began_here {
         true => "\n\nAll of its turns, oldest first:".to_string(),
         false => format!(
             "\n\nIts last {shown_turns} turns, oldest first (what came before is left out):"
@@ -911,9 +1154,13 @@ pub async fn resume(
         "last_at": crate::audit::rfc3339(at),
         "turns": shown_turns,
         "from_seq": first_seq,
-        "whole": whole,
+        "whole": whole && began_here,
         "document": document,
         "episodes": read.iter().rev().collect::<Vec<_>>(),
+        "chain": chain,
+        "members": listed,
+        "checkout": about["checkout"],
+        "stopped": about["stopped"],
         "text": text,
     }))
 }

@@ -60,6 +60,8 @@ const CHECK_OVER: usize = 256 << 10;
 /// resumes from (`resume`): a turn that ends sooner than this after the last send goes this long after it
 /// ([`send_trailing`]).
 const SEND_EVERY: Duration = Duration::from_secs(30);
+/// A session sent from again after this long asks the memory whether another agent took its work up meanwhile.
+const CAME_BACK: Duration = Duration::from_secs(600);
 /// Most episodes, or facts, a reference to what memstore said names.
 const NAMED_MAX: usize = 40;
 
@@ -1079,10 +1081,31 @@ pub(super) async fn send(client: &Client, input: &Value, harness: Harness, due: 
     }
     let who = harness.speaker();
     let calls = calls_of(&entries);
+    // A handoff among them: this session took another up, which its parts say from here on.
+    let mut took_up: Option<Value> = None;
     let rendered: Vec<Vec<String>> = entries[from..]
         .iter()
-        .map(|v| fitted(left_out(turns(v, harness, who, &calls)), ENTRY_MAX))
+        .map(|v| {
+            let turns = turns(v, harness, who, &calls);
+            if let Some(from) = turns.iter().find_map(|t| super::handed_over(t)) {
+                took_up = Some(from);
+            }
+            // Codex's rollout says which of its usage limits a turn reached.
+            let limits = &v["payload"]["rate_limits"];
+            if harness == Harness::Codex
+                && ["rate_limit_reached_type", "limit_reached_type"]
+                    .iter()
+                    .any(|k| limits[*k].as_str().is_some_and(|t| !t.is_empty()))
+            {
+                super::limit_reached(input, harness);
+            }
+            fitted(left_out(turns), ENTRY_MAX)
+        })
         .collect();
+    if let Some(from) = &took_up {
+        super::note_resumed(session, harness, from);
+    }
+    let about = super::about_session(input, session);
     if rendered.iter().all(Vec::is_empty) {
         // Nothing to send (lines that aren't turns): past them.
         if !unasked {
@@ -1163,8 +1186,14 @@ pub(super) async fn send(client: &Client, input: &Value, harness: Harness, due: 
         }
     }
     let body = |p: &Part| {
-        json!({"harness": harness.name(), "repo": repo, "session_id": session, "from": from + p.start,
-               "to": from + p.end, "text": p.text})
+        let mut v = json!({"harness": harness.name(), "repo": repo, "session_id": session, "from": from + p.start,
+               "to": from + p.end, "text": p.text});
+        for k in ["resumes", "checkout", "stopped"] {
+            if !about[k].is_null() {
+                v[k] = about[k].clone();
+            }
+        }
+        v
     };
     let queued_as = |p: &Part| format!("{key}-{:08}", from + p.start);
     // Unreached: every part not yet kept waits in the outbox, each under its own name, unless one as long does.
@@ -1196,6 +1225,8 @@ pub(super) async fn send(client: &Client, input: &Value, harness: Harness, due: 
             Err(e) => return Err(e),
         }
     }
+    // A session gone back to after a while may have been carried on in another agent meanwhile.
+    let came_back = from > 0 && !fresh(&sent_marker, CAME_BACK);
     for (i, p) in parts.iter().enumerate() {
         lock.renew();
         match client.post("/transcripts", &body(p)).await {
@@ -1245,6 +1276,15 @@ pub(super) async fn send(client: &Client, input: &Value, harness: Harness, due: 
                 sent["entries"] = json!(from + p.end);
                 let _ = std::fs::write(&sent_marker, sent.to_string());
             }
+        }
+    }
+    // Asked here, where nobody waits: the session's next prompt says so from this machine ([`super::carried_on`]).
+    if came_back {
+        let ask = json!({"status": true, "session_id": session, "app": harness.name()});
+        if let Ok(v) = client.post("/turns/resume", &ask).await
+            && v["holds"] == false
+        {
+            super::note_carried_on(session, &v["holder"]);
         }
     }
     Ok(())
