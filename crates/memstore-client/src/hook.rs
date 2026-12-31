@@ -6531,15 +6531,16 @@ fn git_in(cwd: &str, args: &[&str]) -> Option<String> {
 /// How many files of the checkout at `cwd` are uncommitted, its submodules not entered. None where the checkout's
 /// own settings name a filter program, which counting would run.
 fn dirty_count(cwd: &str) -> Option<usize> {
-    let filters = git_in(
-        cwd,
-        &[
-            "config",
-            "--get-regexp",
-            r"^filter\..*\.(clean|smudge|process)$",
-        ],
-    );
-    if filters.is_some_and(|f| !f.trim().is_empty()) {
+    // Every setting's name, read as bytes: no pattern of git's own decides, and a read that fails counts nothing.
+    let names = git_in(cwd, &["config", "--null", "--name-only", "--list"])?;
+    let runs = |name: &str| {
+        let n = name.trim().to_ascii_lowercase();
+        n.starts_with("filter.")
+            && [".clean", ".smudge", ".process"]
+                .iter()
+                .any(|e| n.ends_with(e))
+    };
+    if names.split('\0').any(runs) {
         return None;
     }
     let status = git_in(cwd, &["status", "--porcelain", "--ignore-submodules=all"]);
