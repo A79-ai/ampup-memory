@@ -1783,12 +1783,7 @@ pub async fn retire(
 
 /// Every version of document `key` (exactly that key), as targets.
 fn versions_of(vis: &crate::Vis, key: &str) -> Vec<crate::AclTarget> {
-    vis.document_versions(key)
-        .into_iter()
-        .filter(|(k, _)| *k == key)
-        .flat_map(|(_, ids)| {
-            ids.into_iter()
-                .map(|id| crate::AclTarget::Episode(id.to_string()))
-        })
+    let ids = vis.versions_of(key);
+    ids.map(|id| crate::AclTarget::Episode(id.to_string()))
         .collect()
 }

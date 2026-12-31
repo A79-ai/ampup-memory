@@ -1508,20 +1508,29 @@ impl Ledger {
 
     pub(crate) fn reachable(&self, from: &[String]) -> HashSet<String> {
         running::cpu(self.big(), || {
+            let reached = self.reached(from);
+            reached.into_iter().map(String::from).collect()
+        })
+    }
+
+    /// [`Ledger::reachable`], its ids borrowed from the ledger's rows: for a reader that keeps none of them.
+    pub(crate) fn reached<'a>(&'a self, from: &'a [String]) -> HashSet<&'a str> {
+        running::cpu(self.big(), || {
             let parents: HashMap<&str, &[String]> = self
                 .rows
                 .iter()
                 .map(|r| (r.commit_id.as_str(), r.parents.as_slice()))
                 .collect();
             let mut seen = HashSet::new();
-            let mut stack: Vec<String> = from.to_vec();
+            let mut stack: Vec<&str> = from.iter().map(String::as_str).collect();
             while let Some(c) = stack.pop() {
                 // Merges make diamonds; visiting a commit twice would make this exponential.
-                if !seen.insert(c.clone()) {
+                if !seen.insert(c) {
                     continue;
                 }
-                if let Some(ps) = parents.get(c.as_str()) {
-                    stack.extend(ps.iter().filter(|p| !seen.contains(*p)).cloned());
+                if let Some(ps) = parents.get(c) {
+                    let ps = ps.iter().map(String::as_str);
+                    stack.extend(ps.filter(|p| !seen.contains(p)));
                 }
             }
             seen
@@ -17971,10 +17980,18 @@ impl Store {
     /// it knows of none.
     pub async fn newest_commit_at(&self, scope: &Scope) -> Result<Option<i64>> {
         let ledger = self.rows(SYSTEM_NS, LEDGER).await?;
-        let ledger = self.ledger_at(&scope.namespace(), &ledger.rows).await;
-        let main = ledger.visible(MAIN);
-        let on_main = ledger.rows.iter().filter(|r| main.contains(&r.commit_id));
-        Ok(on_main.map(|r| r.recorded_at).max())
+        let ns = scope.namespace();
+        let ledger = self.ledger_at(&ns, &ledger.rows).await;
+        // Kept with the ledger and carried to the next: a sweep asks this of every session it reads.
+        let main = self.main_visible_held(&ns, &ledger).await;
+        // From the newest rows on: only one later than those seen is looked up.
+        let mut newest = None;
+        for r in ledger.rows.iter().rev() {
+            if newest < Some(r.recorded_at) && main.contains(&r.commit_id) {
+                newest = Some(r.recorded_at);
+            }
+        }
+        Ok(newest)
     }
 
     /// The [`Arrival`] of what comes now under the sources `of` names, for [`Store::commit_arrived`]. To be made as it
