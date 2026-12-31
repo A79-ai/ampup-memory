@@ -23344,11 +23344,21 @@ async fn scan_tasks(
     columns: Option<&[&str]>,
     filter: Option<iceberg::expr::Predicate>,
 ) -> Result<Vec<FileScanTask>> {
-    if table.metadata().current_snapshot().is_none() {
+    let Some(snapshot) = table.metadata().current_snapshot() else {
         return Ok(vec![]);
-    }
+    };
+    // A scan reads by the schema of the table's last write, which lacks the columns added since: a table an older
+    // version wrote, that nothing was written to since, has them in its current schema alone, and selecting one fails.
+    // Such a column has no value in any row: it is left out, as from a table that never had it.
+    let (current, written) = (
+        table.metadata().current_schema(),
+        snapshot.schema(table.metadata())?,
+    );
+    let added = |c: &str| {
+        written.field_by_name(c).is_none() && current.field_by_name(c).is_some_and(|f| !f.required)
+    };
     let scan = || match columns {
-        Some(c) => table.scan().select(c.iter().copied()),
+        Some(c) => table.scan().select(c.iter().copied().filter(|c| !added(c))),
         None => table.scan().select_all(),
     };
     match filter {

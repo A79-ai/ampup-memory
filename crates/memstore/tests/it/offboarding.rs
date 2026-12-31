@@ -996,6 +996,30 @@ async fn made_by_an_older_server(catalog: &Arc<dyn Catalog>, scope: &Scope) {
     }
 }
 
+/// The table `name` of `scope`, as an older version made and last wrote it: `column`, which that version didn't know,
+/// was added since, and nothing written to the table after that.
+async fn last_written_without(catalog: &Arc<dyn Catalog>, scope: &Scope, name: &str, column: &str) {
+    let ident = TableIdent::new(NamespaceIdent::new(scope.namespace()), name.into());
+    let table = catalog.load_table(&ident).await.unwrap();
+    let mut m = serde_json::to_value(table.metadata()).unwrap();
+    let now = m["schemas"][0].clone();
+    assert_eq!(m["schemas"].as_array().unwrap().len(), 1);
+    let fields = m["schemas"][0]["fields"].as_array_mut().unwrap();
+    fields.retain(|f| f["name"] != column);
+    let mut later = now;
+    later["schema-id"] = json!(1);
+    m["schemas"].as_array_mut().unwrap().push(later);
+    m["current-schema-id"] = json!(1);
+    let at = format!(
+        "{}/metadata/00099-{}.metadata.json",
+        table.metadata().location(),
+        uuid::Uuid::new_v4()
+    );
+    std::fs::write(at.trim_start_matches("file://"), m.to_string()).unwrap();
+    catalog.drop_table(&ident).await.unwrap();
+    catalog.register_table(&ident, at).await.unwrap();
+}
+
 /// A fact extracted from episodes already committed (as extraction would): entity and value carry `tag`.
 async fn extract(store: &Store, scope: &Scope, tag: &str, from: &[&str]) {
     let mut f = Fact::new(&format!("deal:{tag}"), "owner", tag);
@@ -15123,6 +15147,13 @@ async fn a_purge_erases_what_its_author_forgot_and_nothing_else() {
     let fact = Fact::new("deal:one", "says", "xqgone fact").from_episodes(&[&note]);
     let one = std::slice::from_ref(&fact);
     store.commit(&acme, "extractor", &[], one).await.unwrap();
+    // An answer that cites it, in a log that an older version wrote last.
+    let me = memstore::Principal::from_parts(carol.into(), vec![]);
+    let cited = json!({"question": "xqgone question", "cited": [fact.fact_id]});
+    let logged = memstore::qa_log::log(&store, &acme, &me, &cited).await;
+    logged.unwrap();
+    last_written_without(&store.catalog(), &acme, memstore::QA_LOG, "replaces").await;
+    let store = Store::new(store.catalog()).with_index_base(store.index_base().to_string());
     for e in gone {
         forget(e).await;
     }
