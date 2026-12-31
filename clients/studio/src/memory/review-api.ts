@@ -212,6 +212,8 @@ export interface NewFact {
  * filed under two spellings of its id into one, pruned older versions of session notes a newer version holds whole,
  * or (the server's own) shared with the team what several people said. */
 export type DreamKind = "end" | "link" | "name" | "merge" | "share" | "prune" | "own" | "task";
+/** The kinds about facts and sharing: Review's Dream tab. `own` and `task`, edits to advice, are To decide's. */
+export const FACT_KINDS: DreamKind[] = ["end", "link", "name", "merge", "share", "prune"];
 /** `applied`: in force; `waiting`: the dream was unsure and waits for a builder; `undone` / `dismissed`: a builder
  * took it back (the dream won't make it again); `released`: the dream let it go (what it rested on is gone). */
 export type DreamStatus = "applied" | "waiting" | "undone" | "dismissed" | "released";
@@ -294,7 +296,14 @@ export interface DreamList {
   total?: number;
   /** The scope's decisions in all, whatever the filters; `applied_week` those applied in the last seven days (a
    * server before it answers none). */
-  counts: { waiting: number; applied: number; applied_week?: number; history: number };
+  counts: {
+    waiting: number;
+    /** Of those waiting, the edits to advice (`own`, `task`); a server before it answers none. */
+    waiting_advice?: number;
+    applied: number;
+    applied_week?: number;
+    history: number;
+  };
   /** The newest pass that decided something. */
   last_pass: DreamPass | null;
   /** When a pass last ran at all, a change or not (its last commit), whichever process ran it, and the pass it was
@@ -434,7 +443,7 @@ export const review = {
     opts: {
       view?: DreamView;
       status?: DreamStatus | DreamStatus[];
-      kind?: DreamKind;
+      kind?: DreamKind | DreamKind[];
       entity?: string;
       since?: number;
       limit?: number;

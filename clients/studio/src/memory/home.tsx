@@ -713,9 +713,18 @@ export function Home({
       short: ["dream decision", "dream decisions"],
       // An admin's: the whole org's, as Review's Dream tab lists them under Everyone. A member's: their own.
       href: href({ kind: "review" }, admin ? { tab: "dream", who: "all" } : { tab: "dream" }),
-      n: dream.counts.waiting,
+      // The decisions about facts: the edits to advice among them are To decide's, their own row below.
+      n: dream.counts.waiting - (dream.counts.waiting_advice ?? 0),
       one: admin ? "dream decision waits for the org's review" : "dream decision waits for you",
       many: admin ? "dream decisions wait for the org's review" : "dream decisions wait for you",
+    },
+    dream !== undefined && {
+      key: "advice-edits",
+      short: ["advice edit", "advice edits"],
+      href: href({ kind: "review" }, { tab: "decide" }),
+      n: dream.counts.waiting_advice ?? 0,
+      one: admin ? "edit to advice waits for the org's review" : "edit to your advice waits for you",
+      many: admin ? "edits to advice wait for the org's review" : "edits to your advice wait for you",
     },
     revisions !== undefined && {
       key: "revisions",
