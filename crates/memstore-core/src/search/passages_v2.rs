@@ -677,14 +677,11 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
         running.step(format!(
             "deduplicated passage index of {scope}: old versions"
         ));
+        let now = clear_unlisted(store, scope).await?;
         record_coverage(store, scope, heads).await?;
-        for (part, name) in [
-            (&t_uri, "texts"),
-            (&o_uri, "occurrences"),
-            (&f_uri, "files"),
-        ] {
-            if let Some(ds) = open(part).await? {
-                search::drop_old_versions_idle(&ds, &dir, name).await;
+        for (ds, name) in now.iter().zip(["texts", "occurrences", "files"]) {
+            if let Some(ds) = ds {
+                search::drop_old_versions_idle(ds, &dir, name).await;
             }
         }
         return Ok((0, 0, 0));
@@ -955,15 +952,12 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
         super::clear_keys(&f_uri, true, replaced).await?;
     }
     progress.clear().await?;
+    let now = clear_unlisted(store, scope).await?;
     super::supersede(store, scope);
     record_coverage(store, scope, heads).await?;
-    for (part, name) in [
-        (&t_uri, "texts"),
-        (&o_uri, "occurrences"),
-        (&f_uri, "files"),
-    ] {
-        if let Some(ds) = open(part).await? {
-            search::drop_old_versions(&ds, &dir, name).await;
+    for (ds, name) in now.iter().zip(["texts", "occurrences", "files"]) {
+        if let Some(ds) = ds {
+            search::drop_old_versions(ds, &dir, name).await;
         }
     }
     eprintln!(
@@ -974,6 +968,28 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
         started.elapsed().as_secs()
     );
     Ok((n_out, fresh.len(), n_embedded))
+}
+
+/// Delete the occurrences of data files the table doesn't have ([`search::unlisted`]), and the texts only they named. A
+/// text no occurrence ever named goes with the nightly tidy ([`drop_all_orphans`]). Returns the parts as they are then:
+/// `texts`, `occurrences` and `files`.
+async fn clear_unlisted(store: &Store, scope: &Scope) -> Result<[Option<Dataset>; 3]> {
+    let [texts, rows, marks] =
+        ["texts", "occurrences", "files"].map(|part| uri(store, scope, part));
+    let now = async || anyhow::Ok([open(&texts).await?, open(&rows).await?, open(&marks).await?]);
+    let parts = now().await?;
+    let at = (&*dir_uri(store, scope), &parts[2]);
+    let found =
+        search::unlisted::find(store, scope, at, &[(&rows, &parts[1])], crate::EPISODES).await?;
+    let (Some(occurrences), false) = (&parts[1], found.is_empty()) else {
+        return Ok(parts);
+    };
+    for u in found {
+        let gone = keys_of_files(occurrences, &u.files).await?;
+        super::clear_keys(&u.uri, false, &u.files).await?;
+        drop_orphans(&texts, &rows, gone).await?;
+    }
+    now().await
 }
 
 /// Take every occurrence of `ids` out of the scope's index of this layout now, and each text no occurrence names

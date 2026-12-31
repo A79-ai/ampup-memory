@@ -20,7 +20,8 @@
 //! org's audit says how much went; what is younger stays, and so does everything of an org that didn't turn it on.
 //!
 //! And a purge whose search index can't be deleted: it says so, its rows and bodies are gone and nothing is read from
-//! what is left of the index, and the server deletes that at its next index round, asked by no one.
+//! what is left of the index, and the server deletes that at its next index round, asked by no one. And an index update
+//! deletes index rows of files the table doesn't have.
 
 use crate::local_serve::bound;
 use std::path::{Path, PathBuf};
@@ -31,7 +32,7 @@ use http_body_util::Full;
 use hyper::body::Bytes;
 use memstore::auth::{self, OidcConfig, TokenAuth};
 use memstore::server::{Options, serve_with};
-use memstore::{AclTarget, Episode, Fact, Scope, Store, platform};
+use memstore::{AclTarget, Episode, Fact, Principal, Scope, Store, platform};
 use serde_json::{Value, json};
 use sha2::Digest;
 
@@ -2745,4 +2746,83 @@ async fn an_index_a_purge_could_not_delete_is_deleted_by_the_next_index_round() 
     for root in [&warehouse, &index_dir] {
         assert_eq!(files_with(root, "xqorgstays"), Vec::<PathBuf>::new());
     }
+}
+
+/// Rows of a purged note put back in the indexes under its old data files: the next update deletes them from disk, with
+/// nothing else to do, and leaves the other notes' rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_index_update_deletes_rows_of_files_the_table_does_not_have() {
+    if !crate::own_process(
+        "retention::an_index_update_deletes_rows_of_files_the_table_does_not_have",
+    ) {
+        return;
+    }
+    // SAFETY: this test runs alone in its process (`own_process`).
+    unsafe {
+        std::env::set_var("AMPUP_MEMORY_PASSAGE_DEDUPE", "on");
+        std::env::set_var("AMPUP_MEMORY_TEST", "index_keep_versions_secs=0");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::local_store(dir.path()).await;
+    let scope = Scope::Team("t".into());
+    let index = dir.path().join("index");
+    let update = async || {
+        memstore::search::update(&store, &scope).await.unwrap();
+        memstore::search::passages::update(&store, &scope)
+            .await
+            .unwrap();
+    };
+    let part = |name: &str| {
+        let ns = index.join(scope.namespace());
+        let dirs = std::fs::read_dir(ns).unwrap().flatten();
+        let uri = dirs.map(|d| d.path().join(name)).find(|p| p.exists());
+        uri.unwrap_or_else(|| panic!("no {name}"))
+            .display()
+            .to_string()
+    };
+    seed(&store, &scope, "wiki:kept", "zqkept", 0).await;
+    seed(&store, &scope, "wiki:gone", "zqgone", 0).await;
+    update().await;
+
+    // The note's rows, to put back once it is purged.
+    let mut late = vec![];
+    for (name, tagged) in [
+        ("open.lance", "`value` = 'zqgone'"),
+        ("passages.lance", "`text` LIKE 'zqgone%'"),
+        ("texts.lance", "`text` LIKE 'zqgone%'"),
+        ("occurrences.lance", "`source` = 'wiki:gone'"),
+    ] {
+        let ds = lance::Dataset::open(&part(name)).await.unwrap();
+        let mut scan = ds.scan();
+        scan.filter(tagged).unwrap();
+        let rows = scan.try_into_batch().await.unwrap();
+        assert_eq!(rows.num_rows(), 1, "{name}");
+        late.push((name, rows));
+    }
+
+    let source = AclTarget::Source("wiki:gone".into());
+    store
+        .retract_episodes(&scope, "connector", &source)
+        .await
+        .unwrap();
+    let ns = scope.namespace();
+    assert_eq!(store.purge_retracted_in(&ns).await.unwrap().episodes, 1);
+    update().await;
+    assert_eq!(files_with(&index, "zqgone"), Vec::<PathBuf>::new());
+
+    for (name, rows) in late {
+        let schema = rows.schema();
+        let rows = arrow_array::RecordBatchIterator::new([Ok(rows)], schema);
+        let mut ds = lance::Dataset::open(&part(name)).await.unwrap();
+        ds.append(rows, None).await.unwrap();
+    }
+    assert!(files_with(&index, "zqgone").len() >= 3);
+    update().await;
+    assert_eq!(files_with(&index, "zqgone"), Vec::<PathBuf>::new());
+
+    let who = Principal::new("alice", &["all"]);
+    let hits = memstore::search::search(&store, &scope, memstore::MAIN, &who, "zqkept", 5, None)
+        .await
+        .unwrap();
+    assert!(hits.iter().any(|h| h.fact.value == "zqkept"));
 }

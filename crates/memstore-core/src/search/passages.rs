@@ -683,7 +683,7 @@ async fn clear_files(rows: &str, marks: Option<&str>, files: &[String]) -> Resul
 }
 
 /// Delete the rows of the part `u`, the index's `marks` or rows of texts, under the data files `files`.
-async fn clear_keys(u: &str, marks: bool, files: &[String]) -> Result<()> {
+pub(super) async fn clear_keys(u: &str, marks: bool, files: &[String]) -> Result<()> {
     if files.is_empty() {
         return Ok(());
     }
@@ -1354,10 +1354,11 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
         }
     }
     if fresh.is_empty() && stale == 0 {
+        let now = clear_unlisted(store, scope).await?;
         record_coverage(store, scope, heads).await?;
-        for (part, name) in [(&p_uri, "passages"), (&f_uri, "files")] {
-            if let Some(ds) = open(part).await? {
-                search::drop_old_versions_idle(&ds, &dir_uri(store, scope), name).await;
+        for (ds, name) in now.iter().zip(["passages", "files"]) {
+            if let Some(ds) = ds {
+                search::drop_old_versions_idle(ds, &dir_uri(store, scope), name).await;
             }
         }
         return Ok((0, 0, 0));
@@ -1538,14 +1539,32 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
         clear_keys(&f_uri, true, replaced).await?;
     }
     progress.clear().await?;
+    let now = clear_unlisted(store, scope).await?;
     supersede(store, scope);
     record_coverage(store, scope, heads).await?;
-    for (part, name) in [(&p_uri, "passages"), (&f_uri, "files")] {
-        if let Some(ds) = open(part).await? {
-            search::drop_old_versions(&ds, &dir_uri(store, scope), name).await;
+    for (ds, name) in now.iter().zip(["passages", "files"]) {
+        if let Some(ds) = ds {
+            search::drop_old_versions(ds, &dir_uri(store, scope), name).await;
         }
     }
     Ok((n_out, fresh.len(), n_missing))
+}
+
+/// Delete the rows of data files the table doesn't have ([`search::unlisted`]). Returns the parts as they are then:
+/// `passages` and `files`.
+async fn clear_unlisted(store: &Store, scope: &Scope) -> Result<[Option<Dataset>; 2]> {
+    let (rows, marks) = (uri(store, scope, "passages"), uri(store, scope, "files"));
+    let parts = [open(&rows).await?, open(&marks).await?];
+    let at = (&*dir_uri(store, scope), &parts[1]);
+    let found =
+        search::unlisted::find(store, scope, at, &[(&rows, &parts[0])], crate::EPISODES).await?;
+    if found.is_empty() {
+        return Ok(parts);
+    }
+    for u in found {
+        clear_keys(&u.uri, false, &u.files).await?;
+    }
+    Ok([open(&rows).await?, open(&marks).await?])
 }
 
 /// Index the rows a part's files hold that its indexes don't yet: keyword, vector (once there are enough rows) and
