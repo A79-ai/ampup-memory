@@ -1679,6 +1679,7 @@ pub async fn serve_with(
                 let store = st.writing_store();
                 let scopes = walk.next(&st, &store).await;
                 let dir = round_directory("extract", &store).await;
+                let scopes = walk.written_first(&store, scopes, |s| s);
                 let (ex, store, dir, settled, lease) = (&ex, &store, &dir, &settled, &st.writer);
                 // A few scopes at a time, each with its own budget of episodes per round: an org with a
                 // backlog holds one slot while the others go on in the rest.
@@ -1821,6 +1822,7 @@ pub async fn serve_with(
                     let store = cst.writing_store();
                     let scopes = walk.next(&cst, &store).await;
                     let dir = round_directory("extract calls", &store).await;
+                    let scopes = walk.written_first(&store, scopes, |s| s);
                     let (ex, store, dir, lease) = (&ex, &store, &dir, &cst.writer);
                     use futures::StreamExt;
                     // Each scope's round: whether it found nothing to read, and when a call there settles.
@@ -1932,7 +1934,7 @@ pub async fn serve_with(
                     .filter(|(_, sources)| !sources.is_empty())
                     .collect();
                 let (mut read, mut down) = (0, 0);
-                for (scope, sources) in scopes {
+                for (scope, sources) in walk.written_first(&store, scopes, |(s, _)| s) {
                     if !st.writer.holds() {
                         break;
                     }
@@ -6995,6 +6997,25 @@ impl ScopeWalk {
         self.rotated(scopes)
     }
 
+    /// `scopes`, handed out by the last [`ScopeWalk::next`], where one written to since is gone over sooner
+    /// ([`WrittenFirst`]). `of` says which scope each is of.
+    fn written_first<T>(
+        &self,
+        store: &Store,
+        scopes: Vec<T>,
+        of: fn(&T) -> &Scope,
+    ) -> WrittenFirst<T> {
+        WrittenFirst {
+            store: store.clone(),
+            began: (self.seen.iter())
+                .map(|(s, (v, _))| (s.namespace(), (v.0, v.1)))
+                .collect(),
+            left: scopes.into(),
+            of,
+            moved: false,
+        }
+    }
+
     /// Each round starts one scope further along, so no org is always last.
     fn rotated(&mut self, mut scopes: Vec<Scope>) -> Vec<Scope> {
         if !scopes.is_empty() {
@@ -7023,6 +7044,41 @@ async fn loops_watched(state: Arc<State>) {
             eprintln!("background work is stuck: this worker ends itself");
             state.ending.notify_one();
         }
+    }
+}
+
+/// A round's scopes, each once: a round over many takes a while, so one written to since it began goes ahead of those
+/// that weren't, the one whose last write is oldest first. At most every other place is given that way, so the rest go
+/// on in their order meanwhile. What was written is told from the ledger as this server holds it: nothing is read for
+/// it.
+struct WrittenFirst<T> {
+    store: Store,
+    /// Each scope's rows in the ledger when the round began ([`Store::scope_versions`]).
+    began: HashMap<String, (u64, i64)>,
+    left: std::collections::VecDeque<T>,
+    of: fn(&T) -> &Scope,
+    /// The last one handed out was moved ahead.
+    moved: bool,
+}
+
+impl<T> Iterator for WrittenFirst<T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        let written = match self.moved || self.left.len() < 2 {
+            true => None,
+            false => self.store.scope_versions_held().and_then(|now| {
+                (self.left.iter().enumerate())
+                    .filter_map(|(i, t)| {
+                        let ns = (self.of)(t).namespace();
+                        let v = now.get(&ns)?;
+                        (self.began.get(&ns) != Some(v)).then_some((v.1, i))
+                    })
+                    .min()
+            }),
+        };
+        self.moved = written.is_some();
+        self.left.remove(written.map_or(0, |(_, i)| i))
     }
 }
 
