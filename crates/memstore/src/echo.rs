@@ -145,11 +145,7 @@ pub async fn served(store: &Store, scope: &Scope, ep: &Episode) -> Result<HashSe
 /// [`is_theirs`] says which are the author's to forget.
 pub fn versions(vis: &crate::Vis, id: &str) -> Vec<String> {
     let key = format!("{PREFIX}{id}");
-    vis.document_versions(&key)
-        .into_iter()
-        .filter(|(k, _)| *k == key)
-        .flat_map(|(_, v)| v.into_iter().map(String::from))
-        .collect()
+    vis.versions_of(&key).map(String::from).collect()
 }
 
 /// Whether `source` is that of a record ([`record`]) `author` wrote.

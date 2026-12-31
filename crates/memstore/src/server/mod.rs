@@ -7457,24 +7457,29 @@ async fn ingest_traces(
             });
         }
         let readers: HashSet<&String> = meta.readers.iter().collect();
-        // Each session's episodes under its prefix, oldest first, still read by exactly these readers.
-        let candidates: Vec<(String, Vec<String>)> = decoded
-            .sessions()
+        // Each session's episodes under its prefix, oldest first, still read by exactly these readers: the documents
+        // under any of the prefixes are found in one pass over the memory's.
+        let under: Vec<(String, String)> = (decoded.sessions().into_iter())
+            .map(|s| (crate::otel::session_documents(namespace, &writer, &s), s))
+            .collect();
+        let found = match under.is_empty() {
+            true => vec![],
+            false => vis.document_versions_where(|k| under.iter().any(|(p, _)| k.starts_with(p))),
+        };
+        let candidates: Vec<(String, Vec<String>)> = under
             .into_iter()
-            .map(|session| {
-                let prefix = crate::otel::session_documents(namespace, &writer, &session);
-                let ids =
-                    vis.document_versions(&prefix)
-                        .into_iter()
-                        .flat_map(|(_, versions)| versions)
-                        .filter(|id| {
-                            !vis.is_gone(id)
-                                && vis.acls.get(*id).is_some_and(|acl| {
-                                    acl.iter().collect::<HashSet<_>>() == readers
-                                })
-                        })
-                        .map(str::to_string)
-                        .collect();
+            .map(|(prefix, session)| {
+                let ids = (found.iter().filter(|(k, _)| k.starts_with(&prefix)))
+                    .flat_map(|(_, versions)| versions.iter().copied())
+                    .filter(|id| {
+                        !vis.is_gone(id)
+                            && vis
+                                .acls
+                                .get(*id)
+                                .is_some_and(|acl| acl.iter().collect::<HashSet<_>>() == readers)
+                    })
+                    .map(str::to_string)
+                    .collect();
                 (session, ids)
             })
             .collect();

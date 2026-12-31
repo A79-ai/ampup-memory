@@ -120,11 +120,7 @@ async fn theirs(
 
 /// Every version of document `key` there is, whoever may read it, newest first.
 fn versions<'a>(vis: &'a crate::Vis, key: &str) -> Vec<&'a str> {
-    vis.document_versions(key)
-        .into_iter()
-        .filter(|(k, _)| *k == key)
-        .flat_map(|(_, v)| v)
-        .collect()
+    vis.versions_of(key).collect()
 }
 
 /// When `author` forgets episode `id` (`forget_memory`): where it is a version of a part of one of their sessions'
