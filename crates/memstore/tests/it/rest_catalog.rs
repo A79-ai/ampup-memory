@@ -2418,8 +2418,9 @@ async fn a_home_worked_out_at_start_is_answered_only_to_its_own_reader() {
 
 /// On an org's own cell, where a server works out its latest readers' Homes as soon as it is ready: whoever lost what
 /// they read between being written down and the start (Gina her group, Fay disabled, Dave forgotten) isn't answered it,
-/// nor whoever loses it between their Home being made and their first ask (Hal his group, Ivy her note, taken back).
-/// Bob's first Home, answered from the one kept with his own note, shows they were made.
+/// nor whoever loses it between their Home being made and their first ask (Hal his group, Ivy her note,
+/// taken back by an admin, and Jo one she wrote and forgets herself). Bob's first Home, answered from the one kept with
+/// his own note, shows they were made.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn homes_made_right_after_ready_hold_only_what_their_readers_still_read() {
     let Some(rest) =
@@ -2436,7 +2437,7 @@ async fn homes_made_right_after_ready_hold_only_what_their_readers_still_read() 
     let env = [
         (
             "AMPUP_MEMORY_TEST",
-            "home_readers_secs=1;latest_homes=6;hard_staleness_ms=2000",
+            "home_readers_secs=1;latest_homes=7;hard_staleness_ms=2000",
         ),
         ("AMPUP_MEMORY_CELL", org.as_str()),
         ("AMPUP_MEMORY_CELL_MAP", map.as_str()),
@@ -2456,7 +2457,7 @@ async fn homes_made_right_after_ready_hold_only_what_their_readers_still_read() 
     let a = sa.url.as_str();
     // Disabled and forgotten for good in a catalog later runs share: users of this run's alone.
     let id = |name: &str| format!("{name}.{org}@acme.com");
-    let names = ["bob", "gina", "fay", "dave", "hal", "ivy"];
+    let names = ["bob", "gina", "fay", "dave", "hal", "ivy", "jo"];
     admin(
         a,
         json!({"op": "create_org", "org": org, "admin": id("alice")}),
@@ -2478,7 +2479,7 @@ async fn homes_made_right_after_ready_hold_only_what_their_readers_still_read() 
     for (n, club) in [("gina", &gina_club), ("hal", &hal_club)] {
         closure(a.to_string(), json!({"user": id(n), "add": [club]})).await;
     }
-    let notes: Vec<Episode> = names
+    let notes: Vec<Episode> = names[..6]
         .iter()
         .map(|n| {
             let acl = match *n {
@@ -2493,6 +2494,17 @@ async fn homes_made_right_after_ready_hold_only_what_their_readers_still_read() 
         .collect();
     store.commit(&scope, "test", &notes, &[]).await.unwrap();
     let bearer = |n: &str| id_token(&issuer, &id(n));
+    // Jo's is one she wrote herself, so hers to forget: for her alone, and filed under what wrote it down.
+    let note = json!({"source": "note:jo", "body": format!("a note for jo in {run}"), "for": "me"});
+    let (status, text) = post(&format!("{a}/remember{sel}"), &bearer("jo"), &note).await;
+    assert_eq!(status, 200, "jo's note not written: {text}");
+    let jos = serde_json::from_str::<Value>(&text).unwrap()["episode_id"].clone();
+    assert!(jos.is_string(), "jo's note has no id: {text}");
+    // Whether `text` shows `n`'s note: by its source, which Jo alone reads one of.
+    let shows = |text: &str, n: &str| match n {
+        "jo" => text.contains(r#""name":"mcp""#),
+        n => text.contains(&tag(n)),
+    };
     // Once A reads each one's note: a Home asked for before it does is kept without it, and answered for a while.
     for n in names {
         let token = bearer(n);
@@ -2501,14 +2513,14 @@ async fn homes_made_right_after_ready_hold_only_what_their_readers_still_read() 
         let (l, ok) = wait_until(
             Duration::from_secs(30),
             || post(&url, &token, &ls),
-            |(_, l)| l.contains(&tag(n)),
+            |(_, l)| shows(l, n),
         )
         .await;
         assert!(ok, "A never read {n}'s note: {l:?}");
         let (h, ok) = wait_until(
             Duration::from_secs(60),
             || home(a, &sel, &token),
-            |h| h.contains(&tag(n)),
+            |h| shows(h, n),
         )
         .await;
         assert!(ok, "{n}'s Home on A never showed their note: {h}");
@@ -2519,7 +2531,7 @@ async fn homes_made_right_after_ready_hold_only_what_their_readers_still_read() 
         |l| names.iter().all(|n| l.iter().any(|r| r.user == id(n))),
     )
     .await;
-    assert!(ok, "A never wrote down all six: {written:?}");
+    assert!(ok, "A never wrote down all seven: {written:?}");
     // Lost before B starts, through A, which goes on answering.
     closure(
         a.to_string(),
@@ -2532,38 +2544,39 @@ async fn homes_made_right_after_ready_hold_only_what_their_readers_still_read() 
         json!({"op": "forget_user", "org": org, "user": id("dave")}),
     )
     .await;
-    // As they were written down, whoever A took out since.
-    store.put_recent_readers(&scope, written).await.unwrap();
-
     // Serving alone, as an org's cell does: with every role on loopback it would be a personal server, which has no
     // agents' first calls to wait for and works out everyone's Homes at once.
     let env_b = [&env[..], &[("AMPUP_MEMORY_ROLE", "serve")]].concat();
-    let sb = serve_env(&rest, &rest.uri, dir.path(), &issuer, &env_b).await;
-    ready(&sb).await;
+    // A server started with the readers as they were written down, whoever A took out since, once their Homes are made:
+    // Bob's, Gina's, Hal's, Ivy's and Jo's, and neither Fay's nor Dave's.
+    let started = async || {
+        store
+            .put_recent_readers(&scope, written.clone())
+            .await
+            .unwrap();
+        let s = serve_env(&rest, &rest.uri, dir.path(), &issuer, &env_b).await;
+        ready(&s).await;
+        let (log, _) = wait_until(
+            Duration::from_secs(60),
+            || async { std::fs::read_to_string(&s.log).unwrap_or_default() },
+            |l| l.contains("Homes in") && l.contains("right after readiness"),
+        )
+        .await;
+        let made = log
+            .split("warm-up: worked out ")
+            .nth(1)
+            .and_then(|l| l.split(' ').next()?.parse::<usize>().ok());
+        assert_eq!(made, Some(5), "Homes made right after it was ready: {log}");
+        s
+    };
+    let sb = started().await;
     let b = sb.url.clone();
-    let (log, _) = wait_until(
-        Duration::from_secs(60),
-        || async { std::fs::read_to_string(&sb.log).unwrap_or_default() },
-        |l| l.contains("Homes in") && l.contains("right after readiness"),
-    )
-    .await;
-    let made = log
-        .split("warm-up: worked out ")
-        .nth(1)
-        .and_then(|l| l.split(' ').next()?.parse::<usize>().ok());
-    // Bob's, Gina's, Hal's and Ivy's; Dave's too where a forgotten person may still sign in, as he reads now.
-    assert!(
-        matches!(made, Some(4 | 5)),
-        "B made {made:?} Homes right after it was ready: {log}"
-    );
     // Asked before anything is taken back through B, which would drop every Home it keeps.
     let ask = json!({"op": "home"});
     let (status, his) = post(&format!("{b}/browse{sel}"), &bearer("bob"), &ask).await;
     assert_eq!(status, 200, "{his}");
     assert!(
-        kept(&his)
-            && his.contains(&tag("bob"))
-            && names[1..].iter().all(|n| !his.contains(&tag(n))),
+        kept(&his) && shows(&his, "bob") && names[1..].iter().all(|n| !shows(&his, n)),
         "bob's first Home on B isn't the one kept, his alone: {his}"
     );
     // Each one's first ask of B, then again for every part. Hal's and Ivy's losses come once their Homes are made.
@@ -2593,4 +2606,26 @@ async fn homes_made_right_after_ready_hold_only_what_their_readers_still_read() 
             );
         }
     }
+    drop(sb);
+    // On a server of her own: a note forgotten drops every Home its server keeps, so Ivy's would have been gone.
+    let sc = started().await;
+    let c = sc.url.as_str();
+    let (status, text) = post(
+        &format!("{c}/forget{sel}"),
+        &bearer("jo"),
+        &json!({"episode_id": jos}),
+    )
+    .await;
+    assert_eq!(status, 200, "jo's note not forgotten: {text}");
+    let (status, first) = post(&format!("{c}/browse{sel}"), &bearer("jo"), &ask).await;
+    assert_eq!(status, 200, "{first}");
+    assert!(
+        !shows(&first, "jo"),
+        "jo's first Home on C holds the note she forgot: {first}"
+    );
+    let again = home(c, &sel, &bearer("jo")).await;
+    assert!(
+        !shows(&again, "jo"),
+        "jo's Home on C holds the note she forgot: {again}"
+    );
 }
