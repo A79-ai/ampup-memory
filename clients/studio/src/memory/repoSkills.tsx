@@ -1367,6 +1367,92 @@ function ReviewModal({
   );
 }
 
+/**
+ * A skill's revision as Review opens it, over Review itself: read, then the review modal the skill's page opens, decided
+ * the same way. `onClose` says whether anything was decided, so the list behind it is read again.
+ */
+export function SkillRevisionModal({
+  sel,
+  skill,
+  onClose,
+  onTrace,
+}: {
+  sel: Selection;
+  skill: string;
+  onClose: (decided: boolean) => void;
+  onTrace: (id: string) => void;
+}) {
+  const [d, setD] = useState<Detail | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [ask, askDialog] = useConfirm();
+  // The revision as first read: a decision answers with it changed.
+  const first = useRef<Detail["proposal"] | undefined>(undefined);
+  useEffect(() => {
+    let live = true;
+    call<Detail>(sel, "skills", { op: "get", skill }).then(
+      (v) => {
+        if (!live) return;
+        first.current = v.proposal;
+        setD(v);
+      },
+      (e: Error) => live && setError(e.message),
+    );
+    return () => {
+      live = false;
+    };
+  }, [sel.org, sel.team, sel.branch, skill]);
+  const decided = () => !!d && first.current !== undefined && d.proposal !== first.current;
+  const { approve, decide, reject, opening } = useRevisionDecisions({
+    sel,
+    skill,
+    d,
+    setD,
+    setError,
+    ask,
+    onRejected: () => onClose(true),
+  });
+  const close = async (unsaved: boolean) => {
+    if (askDialog) return;
+    if (
+      !unsaved ||
+      (await ask({
+        title: "Discard your edit?",
+        body: "What you changed isn't saved.",
+        action: "Discard",
+        danger: true,
+      }))
+    )
+      onClose(decided());
+  };
+  return (
+    <>
+      {d?.proposal?.skill_md ? (
+        <ReviewModal
+          d={d}
+          onClose={(unsaved) => void close(unsaved)}
+          approve={approve}
+          edit={(text) => decide({ op: "edit", text })}
+          reject={() => void reject()}
+          opening={opening}
+          error={error}
+          onTrace={onTrace}
+        />
+      ) : (
+        <Modal title={<><span className="rs-kicker">Skill revision</span>{d?.name ?? "Reading…"}</>} onClose={() => onClose(false)}>
+          {error ? (
+            <p className="rs-error">{error}</p>
+          ) : d ? (
+            <p className="muted">This skill has no revision waiting any more.</p>
+          ) : (
+            <p className="muted">Reading the revision…</p>
+          )}
+        </Modal>
+      )}
+      {askDialog}
+    </>
+  );
+}
+
 function Files({
   d,
   onReview,
@@ -1475,46 +1561,28 @@ function Sessions({ d, onTrace }: { d: Detail; onTrace: (id: string) => void }) 
 }
 
 
-function SkillPage({
+/**
+ * Deciding on a skill's revision: approve it (a pull request for a repository's, live for an imported one), save an
+ * edit of its text, or reject all of it, each answered into `setD`. The skill's page and Review's modal both decide
+ * through it. `ask` confirms a rejection; `onRejected` follows one.
+ */
+function useRevisionDecisions({
   sel,
   skill,
-  me,
-  onBack,
-  onClose,
-  onTrace,
-  onDeleted,
+  d,
+  setD,
+  setError,
+  ask,
+  onRejected,
 }: {
   sel: Selection;
   skill: string;
-  /** Who reads the memory, as a skill's readers name them. */
-  me?: string;
-  /** Deleted: the list read again, the skill closed. */
-  onDeleted: () => void;
-  /** Narrow, back to the list. */
-  onBack: () => void;
-  /** Closes the skill, back to the list alone. */
-  onClose: () => void;
-  /** Opens a session's trace. */
-  onTrace: (id: string) => void;
+  d: Detail | null;
+  setD: React.Dispatch<React.SetStateAction<Detail | null>>;
+  setError: (e: string | null) => void;
+  ask: ReturnType<typeof useConfirm>[0];
+  onRejected: () => void;
 }) {
-  const [d, setD] = useState<Detail | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [reviewing, setReviewing] = useState(false);
-  const [tab, setTab] = useState<"overview" | "files" | "sessions">("overview");
-  const [showReview, setShowReview] = useState(false);
-  const load = () =>
-    call<Detail>(sel, "skills", { op: "get", skill })
-      .then((v) => {
-        setD(v);
-        setError(null);
-      })
-      .catch((e: Error) => setError(e.message));
-  useEffect(() => {
-    setD(null);
-    load();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sel.org, sel.team, sel.branch, skill]);
-
   const [opening, setOpening] = useState(false);
   // Approving asks the host's connector to open (or update) the pull request; it says on the proposal once it has.
   const approve = () => {
@@ -1572,8 +1640,61 @@ function SkillPage({
         danger: true,
       })
     )
-      void decide({ op: "reject" }).then((ok) => ok && setShowReview(false));
+      void decide({ op: "reject" }).then((ok) => ok && onRejected());
   };
+  return { approve, decide, reject, opening };
+}
+
+function SkillPage({
+  sel,
+  skill,
+  me,
+  onBack,
+  onClose,
+  onTrace,
+  onDeleted,
+}: {
+  sel: Selection;
+  skill: string;
+  /** Who reads the memory, as a skill's readers name them. */
+  me?: string;
+  /** Deleted: the list read again, the skill closed. */
+  onDeleted: () => void;
+  /** Narrow, back to the list. */
+  onBack: () => void;
+  /** Closes the skill, back to the list alone. */
+  onClose: () => void;
+  /** Opens a session's trace. */
+  onTrace: (id: string) => void;
+}) {
+  const [d, setD] = useState<Detail | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [reviewing, setReviewing] = useState(false);
+  const [tab, setTab] = useState<"overview" | "files" | "sessions">("overview");
+  const [showReview, setShowReview] = useState(false);
+  const load = () =>
+    call<Detail>(sel, "skills", { op: "get", skill })
+      .then((v) => {
+        setD(v);
+        setError(null);
+      })
+      .catch((e: Error) => setError(e.message));
+  useEffect(() => {
+    setD(null);
+    load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sel.org, sel.team, sel.branch, skill]);
+
+  const [ask, askDialog] = useConfirm();
+  const { approve, decide, reject, opening } = useRevisionDecisions({
+    sel,
+    skill,
+    d,
+    setD,
+    setError,
+    ask,
+    onRejected: () => setShowReview(false),
+  });
   const closeReview = async (unsaved: boolean) => {
     // Escape answers the question over it first.
     if (askDialog) return;
@@ -1611,7 +1732,6 @@ function SkillPage({
   };
   // Who reads it changed (imported again for other readers, with the same text): every version of it, from then on.
   const [sharing, setSharing] = useState(false);
-  const [ask, askDialog] = useConfirm();
   const reshare = async (share: string) => {
     if (!d || share === d.share) return;
     const others = Math.max(d.graded.people - 1, 0);

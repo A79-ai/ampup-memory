@@ -1396,10 +1396,31 @@ fn view(
         })),
         "undo_until": d.pruned["until"],
         "prune_class": d.pruned["class"],
+        "detail": detail(d),
         "can_undo": can(Action::Undo),
         "can_apply": can(Action::Apply),
         "can_dismiss": can(Action::Dismiss),
     })
+}
+
+/// An advice decision's parts, for Review to show each on its own: the notes a merge or rewrite of a person's own
+/// takes (`texts`) and what it leaves (`text`), or the steps a team task note loses (`items`, each with the line it
+/// repeats or the team rule it goes against) and which note (`key`). The same text its summary quotes, unclipped; none
+/// for any other kind.
+fn detail(d: &Decision) -> Value {
+    let b = &d.pruned;
+    match d.kind {
+        "own" => json!({
+            "change": b["change"], "texts": b["texts"], "text": b["text"], "by_text": b["by_text"],
+        }),
+        "task" => json!({
+            "key": b["key"],
+            "items": b["items"].as_array().into_iter().flatten().map(|x| json!({
+                "kind": x["kind"], "text": x["text"], "with": x["with"], "why": x["why"],
+            })).collect::<Vec<_>>(),
+        }),
+        _ => Value::Null,
+    }
 }
 
 /// The decisions `reader` reads, as `req` filters them; with `only`, that member's alone ([`theirs`]),

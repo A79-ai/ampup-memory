@@ -638,7 +638,7 @@ export function DreamDecisions({
       <div className="h-section">
         <Icon name="moon" size={14} /> What the dream decided{" "}
         <span className="count">{list.total}</span>
-        <a className="link en-head-link" href="#/review?tab=done">
+        <a className="link en-head-link" href="#/review?tab=dream&dream=applied">
           {list.total > list.decisions.length ? `All ${list.total} in Review` : "Open in Review"}
         </a>
       </div>

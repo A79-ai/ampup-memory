@@ -262,6 +262,19 @@ export interface DreamDecision {
   /** A prune's class: `superseded_version` (older versions retired), or `copied_passage` or `repeated_passage`
    * (copies of what another source, or the same one, holds, taken out of search). */
   prune_class?: string | null;
+  /** An advice decision's parts (a server before it answers none): for `own`, the notes it takes (`texts`) and what
+   * it leaves (`text`), or for an ending, the newer note (`by_text`); for `task`, which note (`key`) and the steps it
+   * takes out of it, each with the line it repeats, clashes with or the team rule it goes against (`with`). */
+  detail?: DreamDetail | null;
+}
+
+export interface DreamDetail {
+  change?: "merge" | "rewrite" | "end" | string | null;
+  texts?: string[] | null;
+  text?: string | null;
+  by_text?: string | null;
+  key?: string | null;
+  items?: { kind?: "rule" | "clash" | "repeat" | string | null; text?: string | null; with?: string | null; why?: string | null }[];
 }
 
 export interface DreamPass {

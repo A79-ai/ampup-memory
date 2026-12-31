@@ -601,8 +601,8 @@ export function Home({
     review.dream(sel, { view: admin ? "org" : "mine", status: "applied", since, limit: 1 }),
   );
   const dream = !can.review ? undefined : one ? (one.dream ?? undefined) : dreamGot.data;
-  // The skills as the Skills page counts them, and those the dream revised that wait on an admin, which Org review
-  // counts beside the dream's decisions. Its own read, not a Home part; an engine before the skills list's paging
+  // The skills as the Skills page counts them, and those the dream revised that wait on an admin, which Review's To
+  // decide counts beside the advice waiting. Its own read, not a Home part; an engine before the skills list's paging
   // answers no count: the root's stands in, and the revisions' row is left out.
   const skillsGot = useGot(
     key,
@@ -711,8 +711,8 @@ export function Home({
     dream !== undefined && {
       key: "dream",
       short: ["dream decision", "dream decisions"],
-      // An admin's: the whole org's, as Org review lists them. A member's: their own, under Needs you.
-      href: href({ kind: "review" }, { tab: admin ? "org" : "needs" }),
+      // An admin's: the whole org's, as Review's Dream tab lists them under Everyone. A member's: their own.
+      href: href({ kind: "review" }, admin ? { tab: "dream", who: "all" } : { tab: "dream" }),
       n: dream.counts.waiting,
       one: admin ? "dream decision waits for the org's review" : "dream decision waits for you",
       many: admin ? "dream decisions wait for the org's review" : "dream decisions wait for you",
@@ -720,8 +720,8 @@ export function Home({
     revisions !== undefined && {
       key: "revisions",
       short: ["skill revision", "skill revisions"],
-      // Org review lists them beside the dream's decisions, each with a way to its review on the Skills page.
-      href: href({ kind: "review" }, { tab: "org" }),
+      // Review's To decide lists them, each opening its review there.
+      href: href({ kind: "review" }, { tab: "decide" }),
       n: revisions,
       one: "skill revision waits for the org's review",
       many: "skill revisions wait for the org's review",
@@ -738,8 +738,8 @@ export function Home({
       !!served && {
         key: "advice",
         short: ["advice to ratify", "advice to ratify"],
-        // Advice's Needs review, over the same week the count is.
-        href: href({ kind: "advice" }, { filter: "review", days: "7" }),
+        // Review's To decide lists them, over the same week the count is.
+        href: href({ kind: "review" }, { tab: "decide" }),
         n: served.waiting,
         one: "piece of team advice served this week waits for ratifying",
         many: "pieces of team advice served this week wait for ratifying",
