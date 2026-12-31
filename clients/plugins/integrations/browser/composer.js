@@ -119,19 +119,30 @@
     }
   }
 
+  const CONTEXT_HEADER = "Context from my memory (AmpUp Memory):";
+
   function draftOf(el) {
     return (el.tagName === "TEXTAREA" ? el.value : el.innerText || "").trim();
+  }
+
+  /** Strips previously inserted memory blocks so repeated searches only use the user's question. */
+  function queryOf(draft) {
+    const idx = draft.indexOf(CONTEXT_HEADER);
+    return (idx >= 0 ? draft.slice(0, idx) : draft).trim();
   }
 
   // Source text first, then the facts linked to it, as the search ranks them.
   const linesOf = (found) => [...found.passages, ...found.facts];
 
-  function block(found) {
-    const quoted = linesOf(found).slice(0, MAX_LINES).map((l) => {
+  function quotedLines(found) {
+    return linesOf(found).slice(0, MAX_LINES).map((l) => {
       const text = String(l.text).replace(/\s+/g, " ").trim();
       return `> ${text}${l.date ? ` (${l.date})` : ""}`;
     });
-    return ["Context from my memory (AmpUp Memory):", ...quoted].join("\n");
+  }
+
+  function block(lines) {
+    return [CONTEXT_HEADER, ...lines].join("\n");
   }
 
   function caretToEnd(el) {
@@ -189,14 +200,15 @@
     const at = find();
     if (!at) return place();
     const draft = draftOf(at.composer);
-    if (!draft) {
+    const query = queryOf(draft);
+    if (!query) {
       say("Type what you'll ask first: Add memory searches your memory with it.");
       return;
     }
     busy = true;
     button.setAttribute("aria-busy", "true");
     try {
-      const found = await chrome.runtime.sendMessage({ type: "search", query: draft, k: 8 });
+      const found = await chrome.runtime.sendMessage({ type: "search", query, k: 8 });
       if (!found || !found.ok) {
         say(`${(found && found.error) || "The search failed."} ${(found && found.hint) || ""}`.trim(), true);
         return;
@@ -207,9 +219,14 @@
       }
       const now = find();
       if (!now) return place();
-      const n = Math.min(MAX_LINES, linesOf(found).length);
-      if (insert(now.composer, block(found))) {
-        say(`Added ${n} from your memory. Read it over before you send.`);
+      const existing = draftOf(now.composer);
+      const freshLines = quotedLines(found).filter((line) => !existing.includes(line));
+      if (!freshLines.length) {
+        say("All matching notes from your memory are already in this composer.");
+        return;
+      }
+      if (insert(now.composer, block(freshLines))) {
+        say(`Added ${freshLines.length} from your memory. Read it over before you send.`);
       } else {
         say("Couldn't add it to this composer. Search from the toolbar button and copy it instead.", true);
       }
