@@ -211,7 +211,9 @@ Rules that matter:
   passes, once runs recorded while it learned reach `AMPUP_MEMORY_ADVICE_MIN_NEW` (fewer wait for the timer).
 - **Where it stands.** `/admin {"op": "advice_status", "org", "team"?}` (the org's admins): rewarded runs, how many
   are sorted and how many wait, situations and notes, the learn queued or under way (since when, which pass), what
-  the last one did and skipped (too few runs, too few people, waiting for more runs, idle), and the last error (a
+  the last one did and skipped (each situation counted once, by why: no runs, too few runs, too few people, written
+  by an admin, held, withheld, on trial, unchanged, waiting for more runs, idle, refused...; `unaccounted` is what
+  doesn't add up, and `picked_up_learn_begun_at` says it picked up a learn that was interrupted), and the last error (a
   learn whose server stopped before it finished is said to be interrupted, once the next server doing the
   background writing looks). A queued request the writer gave up on (the model refused it, or it kept failing a few
   tries apart) is under `failed_requests`, by its id, with why. `timer.team` says when the timer learns the team's
