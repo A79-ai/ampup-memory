@@ -7,14 +7,19 @@
 // The client runs it (crates/memstore-client/src/usage.rs) under Node's permission model with no `--allow-net`, no
 // child processes and one folder it may write: it can't send anything itself.
 //
-//   collector.mjs <first day, YYYY-MM-DD (UTC)>
+//   collector.mjs <first day, YYYY-MM-DD (UTC)> [<last day>]
+//
+// The parser holds every log it reads in memory until it is done, so the client asks for a long stretch a few days at a
+// time, each in a process of its own, and a run reads only the logs that overlap its days: not one last written to
+// before them, nor one that begins after them (begins.ts).
 import "./sandbox.js";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { readUntil } from "./begins.js";
 import { folderNameOriginKey, originRepoName, projectOriginKey } from "codeburn/src/git-origin.js";
 import { billableOutputTokens } from "codeburn/src/models.js";
-import { parseAllSessions } from "codeburn/src/parser.js";
+import { FIRST_PAINT_MTIME_MARGIN_MS, parseAllSessions, withColdFirstPaintFloor } from "codeburn/src/parser.js";
 
 type Use = {
   agent: string;
@@ -59,21 +64,28 @@ function skill(d: Day, agent: string, name: string) {
   return s;
 }
 
-async function days(first: string) {
+async function days(first: string, last?: string) {
   const start = new Date(`${first}T00:00:00Z`);
+  const stop = last ? new Date(Date.parse(`${last}T00:00:00Z`) + 86_400_000) : undefined;
   // Read from the day before, which isn't printed: the parser cuts a turn at the start it is given, so one that went
   // on past midnight would otherwise count again as a turn of its first printed day.
+  // To the day after for the same reason: a turn's skills are counted on the day it began.
   const from = new Date(start.getTime() - 86_400_000);
+  const to = stop ? new Date(stop.getTime() + 86_400_000) : new Date();
   const out = new Map<string, Day>();
   const day = (at: string): Day | undefined => {
     const t = new Date(at);
-    if (Number.isNaN(t.getTime()) || t < start) return undefined;
+    if (Number.isNaN(t.getTime()) || t < start || (stop && t >= stop)) return undefined;
     const key = t.toISOString().slice(0, 10);
     let d = out.get(key);
     if (!d) out.set(key, (d = { use: new Map(), work: new Map(), skills: new Map() }));
     return d;
   };
-  for (const project of await parseAllSessions({ start: from, end: new Date() })) {
+  if (stop) readUntil(to);
+  // The parser allows two days more for a clock that was wrong; the day before is enough.
+  const written = new Date(from.getTime() + FIRST_PAINT_MTIME_MARGIN_MS);
+  const { result } = await withColdFirstPaintFloor(written, () => parseAllSessions({ start: from, end: to }));
+  for (const project of result) {
     const repo = repoOf(project.projectPath);
     for (const session of project.sessions) {
       for (const turn of session.turns) {
@@ -215,10 +227,10 @@ function claude(): Plan | undefined {
   return plan ? { agent: "claude-code", plan, windows: [], at: Date.now() * 1000 } : undefined;
 }
 
-const first = process.argv[2] ?? "";
-if (!/^\d{4}-\d{2}-\d{2}$/.test(first)) {
-  console.error("usage: collector.mjs <first day, YYYY-MM-DD>");
+const [first = "", lastDay] = process.argv.slice(2);
+if (![first, lastDay ?? first].every((d) => /^\d{4}-\d{2}-\d{2}$/.test(d))) {
+  console.error("usage: collector.mjs <first day, YYYY-MM-DD> [<last day>]");
   process.exit(2);
 }
 const plans = [codex(), claude()].filter((p) => p != null);
-process.stdout.write(JSON.stringify({ days: await days(first), plans }));
+process.stdout.write(JSON.stringify({ days: await days(first, lastDay), plans }));

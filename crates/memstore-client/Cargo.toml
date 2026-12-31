@@ -36,5 +36,9 @@ uuid.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
+# assets/libatomic.c, for the Linux client. Already here as ring's.
+[build-dependencies]
+cc.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true

@@ -1,11 +1,13 @@
 //! Embeds the plugins `ampup-memory-client hooks install` writes into OpenCode's, Kilo Code's and Amp's plugin
 //! directories (`clients/plugins/integrations/<agent>/ampup-memory.ts`), where the checkout has them: a build
-//! without one says so when asked to install it. Also names the versions `--version` says ([`versions`]).
+//! without one says so when asked to install it. Also names the versions `--version` says ([`versions`]), and builds
+//! the Linux client's stand-in for a missing libatomic ([`libatomic`]).
 
 use std::path::Path;
 
 fn main() {
     versions();
+    libatomic();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../clients/plugins");
     let integrations = root.join("integrations");
     // Only paths that exist: cargo takes a missing one as changed, and would build the client again every time.
@@ -32,6 +34,34 @@ fn main() {
     }
     let dest = Path::new(&std::env::var("OUT_DIR").unwrap()).join("plugins.rs");
     std::fs::write(dest, out).unwrap();
+}
+
+/// `assets/libatomic.c` as a shared library at `OUT_DIR/libatomic.so.1`, which src/usage.rs carries on Linux.
+fn libatomic() {
+    let env = |k: &str| std::env::var(k).unwrap_or_default();
+    println!("cargo:rerun-if-changed=assets/libatomic.c");
+    println!("cargo:rerun-if-changed=assets/libatomic.map");
+    if env("CARGO_CFG_TARGET_OS") != "linux" {
+        return;
+    }
+    let mut c = cc::Build::new();
+    c.opt_level(2).debug(false).pic(true);
+    if env("CARGO_CFG_TARGET_ARCH") == "aarch64" {
+        // Else GCC calls helpers of its own library, which this isn't linked with.
+        c.flag("-mno-outline-atomics");
+    }
+    let built = (c.get_compiler().to_command())
+        .args(["-shared", "-nostdlib", "-fno-stack-protector"])
+        .args([
+            "-Wl,-soname,libatomic.so.1",
+            "-Wl,--version-script=assets/libatomic.map",
+            "-o",
+        ])
+        .arg(Path::new(&env("OUT_DIR")).join("libatomic.so.1"))
+        .arg("assets/libatomic.c")
+        .status()
+        .expect("a C compiler");
+    assert!(built.success(), "assets/libatomic.c: {built}");
 }
 
 /// What `ampup-memory --version` and `ampup-memory-client --version` say, as `AMPUP_MEMORY_SERVER_VERSION` and
