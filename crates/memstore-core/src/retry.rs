@@ -134,6 +134,21 @@ pub(crate) const NAMES_FORGOTTEN: &str = "nothing was saved: someone this is fro
 pub(crate) const NOT_CHECKED: &str =
     "nothing was saved: who is in this org couldn't be read just now. Send it again";
 
+/// What a request is told that failed because the catalog or the object store did ([`is_transient`]): nothing it asked
+/// was wrong, and the same request can go through later. Never the error's own words, which name a table.
+pub const NOT_ANSWERING: &str = "the storage isn't answering just now. Send it again";
+
+/// What an error's `text` says of the storage and nothing else of it: that it failed ([`is_transient`]) or is throttled
+/// ([`is_throttled`]), with the wait it named ([`crate::wait_hint`]). None for any other error.
+pub(crate) fn kind_of(text: &str) -> Option<String> {
+    let status = match is_throttled_text(text) {
+        true => 429,
+        false => is_transient(&anyhow::anyhow!(text.to_string())).then_some(503)?,
+    };
+    let wait = retry_after(text).map(|w| format!(", \"retry-after\": \"{}\"", w.as_secs().max(1)));
+    Some(format!("status: {status}{}", wait.unwrap_or_default()))
+}
+
 /// The seconds a sender is told to wait before it sends again ([`send_again`]).
 pub const SEND_AGAIN_SECS: u64 = 5;
 

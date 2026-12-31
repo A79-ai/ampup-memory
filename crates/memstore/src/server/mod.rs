@@ -3286,6 +3286,57 @@ fn send_again_reply(why: &str) -> Response<Full<Bytes>> {
     in_a_while(why, crate::retry::SEND_AGAIN_SECS)
 }
 
+/// The answer to a request that failed because the storage did ([`crate::retry::is_transient`]), or None: 503 with when
+/// to send it again, never a 400, which says the request is wrong, and which the hook client's outbox drops a write for.
+/// For an MCP call that isn't a hook's (`call`, its body) the tool's own error, as [`hooks_busy`].
+fn not_answering(e: &anyhow::Error, call: Option<&[u8]>) -> Option<Response<Full<Bytes>>> {
+    if !crate::retry::is_transient(e) {
+        return None;
+    }
+    Some(send_later(not_answering_secs(e), call))
+}
+
+/// [`not_answering`]'s answer, to be sent again in `secs`.
+fn send_later(secs: u64, call: Option<&[u8]>) -> Response<Full<Bytes>> {
+    let call = call
+        .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+        .filter(|v| v["method"] == "tools/call");
+    match call {
+        None => in_a_while(crate::retry::NOT_ANSWERING, secs),
+        Some(v) => json_reply(
+            StatusCode::OK,
+            json!({"jsonrpc": "2.0", "id": v["id"], "result": {
+                "content": [{"type": "text", "text": crate::retry::NOT_ANSWERING}], "isError": true,
+                "_meta": {"retry_after_secs": secs, "send_again": true}}}),
+        ),
+    }
+}
+
+/// Whether the memory of `scope` isn't there, as the catalog says now; None when it can't be asked in five seconds.
+async fn is_gone(store: &Store, scope: &Scope) -> Option<bool> {
+    let ns = iceberg::NamespaceIdent::new(scope.namespace());
+    let asked = store.catalog();
+    let there = tokio::time::timeout(Duration::from_secs(5), asked.namespace_exists(&ns)).await;
+    Some(!there.ok()?.ok()?)
+}
+
+/// `e` of an `/admin` operation as a refusal that says why; as it is where the storage failed, which refuses no one and is
+/// answered as one to send again.
+fn refusal(e: anyhow::Error) -> anyhow::Error {
+    match crate::retry::is_transient(&e) || crate::retry::send_again(&e).is_some() {
+        true => e,
+        false => crate::people::directory::Refused(format!("{e:#}")).into(),
+    }
+}
+
+/// When to send again what the storage failed with `e`: what a rate limit said, else soon.
+fn not_answering_secs(e: &anyhow::Error) -> u64 {
+    match crate::retry::is_throttled(e) {
+        true => memstore_core::wait_hint(e).as_secs().max(1),
+        false => crate::retry::SEND_AGAIN_SECS,
+    }
+}
+
 /// 503 saying `why`, to be sent again in `secs`.
 fn in_a_while(why: &str, secs: u64) -> Response<Full<Bytes>> {
     Response::builder()
@@ -9601,6 +9652,10 @@ async fn handle(
                         {
                             in_a_while(&b.0, 60)
                         }
+                        // A save only sending it again settles, whose words may be a storage failure's too.
+                        None if let Some(why) = crate::retry::send_again(&e) => {
+                            send_again_reply(why)
+                        }
                         None if memstore_core::is_transient(&e) => {
                             let message = match e.downcast_ref::<crate::people::directory::Busy>() {
                                 Some(b) => b.0.clone(),
@@ -9939,8 +9994,12 @@ async fn handle(
         let store = state.store.read().unwrap().clone();
         match store.directory_behind().await {
             Ok(f) => via.read_only = f.dir.reads_only(w.user(), &via, &scope),
-            // The catalog throttled or failed: a moment to wait, as for the scope itself, never a refusal.
-            Err(e) if upstream_failure(&e) => {
+            // The catalog or the object store failed: a moment to wait, as for the scope itself, never a refusal.
+            Err(e)
+                if upstream_failure(&e)
+                    || storage_failed(&e)
+                    || crate::retry::send_again(&e).is_some() =>
+            {
                 eprintln!("{path} for {}: directory unavailable: {e:#}", w.user());
                 let mut r = reply(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -10892,6 +10951,12 @@ async fn handle(
         let args = match args {
             Ok(a) => a,
             Err(e) => {
+                if e.downcast_ref::<ToolError>().is_none() {
+                    eprintln!("remember failed: {e:#}");
+                    if let Some(r) = not_answering(&e, None) {
+                        return Ok(r);
+                    }
+                }
                 return Ok(reply(
                     StatusCode::BAD_REQUEST,
                     json!({"error": e.to_string()}),
@@ -11074,6 +11139,20 @@ async fn handle(
             // A past state named by the caller may be gone for good: that isn't one to send again.
             if view.at.is_none() && crate::retry::is_swept(&e) {
                 return Ok(send_again_reply(crate::retry::unreadable(&e)));
+            }
+            let call = (path == "/mcp" && !hook_traffic).then_some(&body[..]);
+            if let Some(r) = not_answering(&e, call) {
+                return Ok(r);
+            }
+            // Main as it is now, which every request may ask for: whatever failed, it wasn't what was asked, and it is
+            // sent again. But a memory that is gone (deleted since it was looked up) won't be back.
+            if view.branch.is_none() && view.at.is_none() {
+                let code = match is_gone(&store, &scope).await {
+                    None => return Ok(send_later(crate::retry::SEND_AGAIN_SECS, call)),
+                    Some(true) => StatusCode::BAD_REQUEST,
+                    Some(false) => StatusCode::INTERNAL_SERVER_ERROR,
+                };
+                return Ok(reply(code, json!({"error": "the memory couldn't be read"})));
             }
             let why = match storage_failed(&e) {
                 true => "the memory asked for can't be read".to_string(),
@@ -11274,6 +11353,10 @@ async fn handle(
             {
                 Ok(s) => s,
                 Err(e) => {
+                    if let Some(r) = not_answering(&e, None) {
+                        eprintln!("{path} failed: {e:#}");
+                        return Ok(r);
+                    }
                     return Ok(reply(
                         StatusCode::BAD_REQUEST,
                         json!({"error": e.to_string()}),
@@ -11494,7 +11577,13 @@ async fn handle(
                 Ok(v) => reply(StatusCode::OK, v),
                 Err(e) => match e.downcast_ref::<crate::people::directory::Refused>() {
                     Some(r) => reply(StatusCode::FORBIDDEN, json!({"error": r.0.clone()})),
-                    None => reply(StatusCode::BAD_REQUEST, json!({"error": format!("{e:#}")})),
+                    None => match not_answering(&e, None) {
+                        Some(r) => {
+                            eprintln!("{path} failed: {e:#}");
+                            r
+                        }
+                        None => reply(StatusCode::BAD_REQUEST, json!({"error": format!("{e:#}")})),
+                    },
                 },
             },
         );
@@ -12753,10 +12842,12 @@ async fn handle(
             Err(e) => {
                 // Details stay in the service log; callers get a generic message.
                 eprintln!("search failed for {user}: {e:#}");
-                reply(
-                    StatusCode::BAD_REQUEST,
-                    json!({"error": "bad request or search failed"}),
-                )
+                not_answering(&e, None).unwrap_or_else(|| {
+                    reply(
+                        StatusCode::BAD_REQUEST,
+                        json!({"error": "bad request or search failed"}),
+                    )
+                })
             }
         },
     )
@@ -15354,7 +15445,7 @@ async fn directory_change(
             .await
             .map_err(|e| match e.is::<Invalid>() {
                 true => e,
-                false => Refused(format!("{e:#}")).into(),
+                false => refusal(e),
             });
     }
     if matches!(
@@ -15382,7 +15473,7 @@ async fn directory_change(
             .await
             .map_err(|e| match e.is::<Invalid>() {
                 true => e,
-                false => Refused(format!("{e:#}")).into(),
+                false => refusal(e),
             });
     }
     if req["op"] == "set_schema" {
@@ -15510,7 +15601,7 @@ async fn directory_change(
             store
                 .set_schema(&scope, MAIN, who.user(), &schema, false)
                 .await
-                .map_err(|e| Refused(format!("{e:#}")))?;
+                .map_err(refusal)?;
         }
         let mut change = format!(
             "{org} memory uses schema {} v{}",
@@ -16480,10 +16571,7 @@ async fn directory_change(
             return Err(Invalid("branch must name a branch other than main".into()).into());
         }
         if req["op"] == "branch_diff" {
-            let d = store
-                .branch_diff(&scope, branch)
-                .await
-                .map_err(|e| Refused(format!("{e:#}")))?;
+            let d = store.branch_diff(&scope, branch).await.map_err(refusal)?;
             // Each conflict's values on both sides, those the admin may read: what the key's owner decides between.
             let values: Vec<Value> = store
                 .conflict_values(&scope, branch, &as_member(who, org))
@@ -16519,7 +16607,7 @@ async fn directory_change(
         let commit = store
             .merge_resolving(&scope, branch, who.user(), &keep)
             .await
-            .map_err(|e| Refused(format!("{e:#}")))?;
+            .map_err(refusal)?;
         eprintln!(
             "merge: {} merged {branch:?} into main of {scope}, resolving {} conflict(s)",
             who.user(),
@@ -17090,7 +17178,7 @@ async fn directory_change(
             .await
             .map_err(|e| match crate::limits::LimitReached::of(&e) {
                 Some(_) => e,
-                None => Refused(format!("{e:#}")).into(),
+                None => refusal(e),
             });
     }
     if req["op"] == "learn_advice" {
@@ -20430,6 +20518,12 @@ async fn mcp(
                                 on_branch = Reads::alone(s);
                                 (&on_branch, &on_branch)
                             }
+                            Err(e) if crate::retry::is_transient(&e) => {
+                                eprintln!("mcp tool failed: {e:#}");
+                                let mut answer = text(crate::retry::NOT_ANSWERING.into(), true);
+                                answer["_meta"] = json!({"retry_after_secs": not_answering_secs(&e), "send_again": true});
+                                return ok(answer);
+                            }
                             Err(e) => return ok(text(format!("{e:#}"), true)),
                         },
                         _ => (reads, session),
@@ -21258,6 +21352,20 @@ async fn mcp(
                 Err(e) if let Some(why) = crate::retry::refused_for_good(&e) => {
                     eprintln!("mcp tool failed: {e:#}");
                     ok(text(why.into(), true))
+                }
+                // Neither a mistake of the caller's nor a limit: the storage failed. It says when to send it again, or the
+                // hooks drop the write.
+                Err(e)
+                    if e.downcast_ref::<ToolError>().is_none()
+                        && e.downcast_ref::<crate::workspace::CapReached>().is_none()
+                        && crate::limits::LimitReached::of(&e).is_none()
+                        && crate::retry::is_transient(&e) =>
+                {
+                    eprintln!("mcp tool failed: {e:#}");
+                    let mut answer = text(crate::retry::NOT_ANSWERING.into(), true);
+                    answer["_meta"] =
+                        json!({"retry_after_secs": not_answering_secs(&e), "send_again": true});
+                    ok(answer)
                 }
                 Err(e) => {
                     eprintln!("mcp tool failed: {e:#}");
@@ -24748,7 +24856,12 @@ async fn session_fire(
             answer,
         ))
         .await
-        .map_err(|e| crate::runs::Refused(format!("{e:#}")))?;
+        .map_err(
+            |e| match crate::retry::is_transient(&e) || storage_failed(&e) {
+                true => e,
+                false => crate::runs::Refused(format!("{e:#}")).into(),
+            },
+        )?;
         crate::phases::mark("answered");
         if !team.is_empty() {
             let runs = held_out || crate::sessions::holdout_runs(store, session.scope()).await;
