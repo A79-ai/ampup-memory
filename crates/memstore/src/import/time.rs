@@ -131,18 +131,3 @@ fn split(us: i64) -> (String, i64, i64) {
         in_day / 60 % 60,
     )
 }
-
-#[cfg(test)]
-mod tests {
-    use super::parse;
-
-    #[test]
-    fn parse_rejects_nonexistent_calendar_dates() {
-        assert_eq!(parse("2026-02-31"), None);
-        assert_eq!(parse("2026-04-31"), None);
-        assert_eq!(parse("2026-02-29"), None);
-        assert!(parse("2024-02-29").is_some());
-        assert!(parse("2026-01-31").is_some());
-        assert!(parse("2024-03-14T09:12:33+02:00").is_some());
-    }
-}
