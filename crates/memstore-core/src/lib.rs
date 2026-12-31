@@ -18669,31 +18669,17 @@ impl Store {
     /// commit there, on any branch, and when its rows are removed (an org deleted): how a background loop tells a
     /// scope with something new from one it already went over, without reading the scope. Worked out once per
     /// copy of the ledger.
-    pub async fn scope_versions(&self) -> Result<Arc<HashMap<String, (u64, i64)>>> {
-        type Versions = Arc<HashMap<String, (u64, i64)>>;
-        static LAST: Mutex<Option<(Arc<Vec<RecordBatch>>, Versions)>> = Mutex::new(None);
-        let snap = self.rows(SYSTEM_NS, LEDGER).await?;
-        if let Some((rows, v)) = LAST.lock().unwrap().as_ref()
-            && Arc::ptr_eq(rows, &snap.rows)
-        {
-            return Ok(v.clone());
-        }
-        let v: Versions = running::cpu(many(&snap.rows), || {
-            let mut by: HashMap<&str, (u64, i64)> = HashMap::new();
-            let cols: Vec<_> = (snap.rows.iter())
-                .map(|b| text(b, "scope").expect("scope"))
-                .collect();
-            for (b, sc) in snap.rows.iter().zip(&cols) {
-                for (i, at) in timestamps(b, "recorded_at").into_iter().enumerate() {
-                    let e = by.entry(sc.value(i)).or_default();
-                    e.0 += 1;
-                    e.1 = e.1.max(at.unwrap_or_default());
-                }
-            }
-            Arc::new(by.into_iter().map(|(s, v)| (s.to_string(), v)).collect())
-        });
-        *LAST.lock().unwrap() = Some((snap.rows.clone(), v.clone()));
-        Ok(v)
+    pub async fn scope_versions(&self) -> Result<ScopeVersions> {
+        Ok(versions_in(&self.rows(SYSTEM_NS, LEDGER).await?.rows))
+    }
+
+    /// [`Store::scope_versions`] of the ledger as this store holds it, whatever its age: it reads nothing and starts no
+    /// refresh. None while none is held.
+    pub fn scope_versions_held(&self) -> Option<ScopeVersions> {
+        let entries = self.cache.entries.lock().unwrap();
+        let rows = (entries.get(&format!("{SYSTEM_NS}.{LEDGER}"))?.snap.rows).clone();
+        drop(entries);
+        Some(versions_in(&rows))
     }
 
     /// The ledger rows for one scope's namespace, as held ([`Store::ledger_held`]).
@@ -22836,6 +22822,35 @@ fn after_model(id: &str) -> Option<&str> {
                 && i > 0)
                 .then(|| &id[i..])
         })
+}
+
+/// [`Store::scope_versions`]: per namespace, how many rows the ledger has of it and the newest one's time (µs).
+pub type ScopeVersions = Arc<HashMap<String, (u64, i64)>>;
+
+/// The [`ScopeVersions`] of the ledger's `rows`, worked out once per copy of it.
+fn versions_in(rows: &Arc<Vec<RecordBatch>>) -> ScopeVersions {
+    static LAST: Mutex<Option<(Arc<Vec<RecordBatch>>, ScopeVersions)>> = Mutex::new(None);
+    if let Some((of, v)) = LAST.lock().unwrap().as_ref()
+        && Arc::ptr_eq(of, rows)
+    {
+        return v.clone();
+    }
+    let v: ScopeVersions = running::cpu(many(rows), || {
+        let mut by: HashMap<&str, (u64, i64)> = HashMap::new();
+        let cols: Vec<_> = (rows.iter())
+            .map(|b| text(b, "scope").expect("scope"))
+            .collect();
+        for (b, sc) in rows.iter().zip(&cols) {
+            for (i, at) in timestamps(b, "recorded_at").into_iter().enumerate() {
+                let e = by.entry(sc.value(i)).or_default();
+                e.0 += 1;
+                e.1 = e.1.max(at.unwrap_or_default());
+            }
+        }
+        Arc::new(by.into_iter().map(|(s, v)| (s.to_string(), v)).collect())
+    });
+    *LAST.lock().unwrap() = Some((rows.clone(), v.clone()));
+    v
 }
 
 /// Whether `rows` are enough for a pass over them to be kept off the async workers ([`running::cpu`]).
