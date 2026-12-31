@@ -3,7 +3,7 @@
 // into one), the team notes served to everyone that no person has ratified yet, and what the dream applied to advice on
 // its own in the last 7 days. Each row opens its review over this page, so deciding never leaves Review.
 import { useState } from "react";
-import { call, refused } from "./api";
+import { ApiError, call } from "./api";
 import { ago, humanize, when } from "./format";
 import { Modal } from "./modal";
 import { SkillRevisionModal } from "./repoSkills";
@@ -41,8 +41,10 @@ function adviceDecisions(
       : review.dream(sel, { view: kind === "task" ? "org" : view, status, kind, since, limit: PAGE })
     ).then(
       (r) => ({ ds: r.decisions, total: r.total ?? r.decisions.length }),
+      // Not the reader's to read (a member's view): none. Any other refusal, such as a request a proxy doesn't
+      // accept, is an error to show, never an empty list.
       (e: unknown) => {
-        if (refused(e)) return { ds: [], total: 0 };
+        if (e instanceof ApiError && (e.status === 403 || e.status === 404)) return { ds: [], total: 0 };
         throw e;
       },
     );
@@ -369,7 +371,7 @@ function Section({
         <button type="button" aria-expanded={!shut} aria-controls={body} onClick={onToggle}>
           <Icon name={icon} size={17} />
           <span className="dc-head-title">{title}</span>
-          <span className="dc-head-n">{read.data === undefined && !read.error ? "" : rows.length ? count : "All done"}</span>
+          <span className="dc-head-n">{read.data === undefined ? (read.error ? "Couldn’t read" : "") : rows.length ? count : "All done"}</span>
           <span className={`dc-chev${shut ? " is-shut" : ""}`} aria-hidden>
             <Icon name="down" size={15} />
           </span>

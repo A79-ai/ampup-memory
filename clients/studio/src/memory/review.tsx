@@ -17,6 +17,7 @@ import {
   needsMe,
   review,
   STATUS_BADGE,
+  FACT_KINDS,
   STATUS_WORD,
   titleOf,
   type Change,
@@ -178,7 +179,7 @@ function Inbox({
   const ds = useRead(
     () =>
       admin
-        ? review.dream(sel, { status: "waiting", limit: WAITING_PAGE })
+        ? review.dream(sel, { status: "waiting", kind: FACT_KINDS, limit: WAITING_PAGE })
         : Promise.resolve(null),
     [key, admin],
     "dream",
@@ -187,7 +188,7 @@ function Inbox({
   // member's, those over their own memory (null where the server refuses them: a viewer, or a server from before it).
   const dsMine = useRead(
     () =>
-      review.dream(sel, { view: "mine", status: "waiting", limit: WAITING_PAGE }).catch((e: unknown) => {
+      review.dream(sel, { view: "mine", status: "waiting", kind: FACT_KINDS, limit: WAITING_PAGE }).catch((e: unknown) => {
         if (!admin && refused(e)) return null;
         throw e;
       }),
@@ -279,7 +280,7 @@ function Inbox({
       {tab("decide", "To decide", decide.n)}
       {tab("history", "History")}
       <span className="rv-views-gap" aria-hidden />
-      {tab("dream", "Dream", dreamWaiting.data?.counts.waiting, "The dream's decisions waiting")}
+      {tab("dream", "Dream", dreamWaiting.data?.total, "The dream's decisions about facts waiting")}
       {tab("proposals", "Proposals", buckets.mine.length)}
       {/* Where no model reads the memory for facts, the tab is there only while something is to settle. */}
       {(view === "conflicts" || !cs.data || cs.data.extracting || cs.data.total > 0) &&
@@ -375,6 +376,7 @@ function Inbox({
             me={me}
             view={everyone ? "org" : "mine"}
             status="applied"
+            kinds={FACT_KINDS}
             onChanged={reloadAll}
             onFocus={onFocus}
           />
@@ -958,11 +960,11 @@ function NeedsYou({
   const first = dream.data?.decisions ?? [];
   const fresh = [...first, ...more.pages.filter((d) => !first.some((w) => w.id === d.id))];
   const waiting = [...fresh, ...decided.filter((d) => !fresh.some((w) => w.id === d.id))];
-  const waitingN = Math.max(dream.data?.counts.waiting ?? 0, fresh.length);
+  const waitingN = Math.max(dream.data?.total ?? 0, fresh.length);
   const showMore = () => {
     if (!more.next) return;
     setMore((m) => ({ ...m, loading: true }));
-    review.dream(sel, { view: dreamView, status: "waiting", limit: WAITING_PAGE, after: more.next }).then(
+    review.dream(sel, { view: dreamView, status: "waiting", kind: FACT_KINDS, limit: WAITING_PAGE, after: more.next }).then(
       (r) =>
         setMore((m) => ({ pages: [...m.pages, ...r.decisions], next: r.next_page, loading: false })),
       () => setMore((m) => ({ ...m, loading: false })),
@@ -1269,6 +1271,7 @@ function DreamList({
   me,
   view,
   status,
+  kinds,
   onChanged,
   onFocus,
 }: {
@@ -1276,6 +1279,8 @@ function DreamList({
   me?: string;
   view: DreamView;
   status: DreamStatus | DreamStatus[];
+  /** Only these kinds (the Dream tab's, about facts); every kind where absent. */
+  kinds?: DreamKind[];
   onChanged: () => void;
   onFocus: (f: Focus) => void;
 }) {
@@ -1286,7 +1291,7 @@ function DreamList({
   const load = (after?: string) => {
     setState({ loading: true });
     review
-      .dream(sel, { view, status, kind: kind === "all" ? undefined : kind, limit: 30, after })
+      .dream(sel, { view, status, kind: kind === "all" ? kinds : kind, limit: 30, after })
       .then(
         (r) => {
           setPages((p) => (after ? [...p, r.decisions] : [r.decisions]));
@@ -1304,7 +1309,11 @@ function DreamList({
   return (
     <div className="rv-dreamlist">
       <div className="rv-filters" role="tablist" aria-label="Filter by what it did">
-        {KIND_FILTERS.filter(([k]) => view === "org" || (k !== "share" && k !== "prune" && k !== "task")).map(([k, label]) => (
+        {KIND_FILTERS.filter(
+          ([k]) =>
+            (k === "all" || !kinds || kinds.includes(k)) &&
+            (view === "org" || (k !== "share" && k !== "prune" && k !== "task")),
+        ).map(([k, label]) => (
           <button
             key={k}
             role="tab"

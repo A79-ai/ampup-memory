@@ -6,19 +6,20 @@
 //! dream applies what it is sure of and records each decision ([`crate::dream`]); a builder sees what it did and why,
 //! and takes back any one of them:
 //!
-//! - `dream_decisions`: the scope's decisions, newest first, in pages (`limit`, `after`), filtered by `kind` (`end`,
-//!   `link`, `name`, `merge`, `share`, `prune`), `status` (`applied`, `waiting`, `undone`, `dismissed`, `released`),
-//!   `entity` (those resting on a fact about it) and `since` (decided then or later, µs): what each did in plain
-//!   words, the facts it rests on (`view` `mine`, the default: only decisions whose facts the admin reads as a member;
-//!   `org`: the whole org's, whoever's memory each rests on), the model's reason where one was kept (for a team
-//!   share, with `cites`: the ids of the notes it was shared from, never their text or who wrote them), and who
-//!   reviewed it; `total` is how many the filters keep, `counts` the scope's in all (and those applied in the last
-//!   seven days). With it, the newest pass that decided something (`last_pass`), when a pass last ran at all
-//!   (`last_run`: its last commit in the ledger, a change or not, and the pass it was), and whether one is running.
-//!   With `passes` (1 to 100), also what became of the newest that many passes' decisions (`passes`, over the whole
-//!   org's whatever the view, by `kind`, `entity` and `since` but every status): applied at once or left waiting,
-//!   then undone, dismissed or applied by a person, still waiting, or released, and the rate undone and dismissed,
-//!   per kind. The standing precision signal of each pass; `ampup-memory dream <scope> --report` prints the same.
+//! - `dream_decisions`: the scope's decisions, newest first, in pages (`limit`, `after`), filtered by `kind` (one or a
+//!   list of `end`, `link`, `name`, `merge`, `share`, `prune`, `own`, `task`), `status` (`applied`, `waiting`,
+//!   `undone`, `dismissed`, `released`), `entity` (those resting on a fact about it) and `since` (decided then or
+//!   later, µs): what each did in plain words, the facts it rests on (`view` `mine`, the default: only decisions whose
+//!   facts the admin reads as a member; `org`: the whole org's, whoever's memory each rests on), the model's reason
+//!   where one was kept (for a team share, with `cites`: the ids of the notes it was shared from, never their text or
+//!   who wrote them), and who reviewed it; `total` is how many the filters keep, `counts` the scope's in all (and those
+//!   applied in the last seven days, and of those waiting the edits to advice). With it, the newest pass that decided
+//!   something (`last_pass`), when a pass last ran at all (`last_run`: its last commit in the ledger, a change or not,
+//!   and the pass it was), and whether one is running. With `passes` (1 to 100), also what became of the newest that
+//!   many passes' decisions (`passes`, over the whole org's whatever the view, by `kind`, `entity` and `since` but
+//!   every status): applied at once or left waiting, then undone, dismissed or applied by a person, still waiting, or
+//!   released, and the rate undone and dismissed, per kind. The standing precision signal of each pass; `ampup-memory
+//!   dream <scope> --report` prints the same.
 //! - `undo_dream_decision`: takes back one applied decision (any of the org's, as `view` `org` lists them): an ended
 //!   fact is current again, a link or a name is gone, two merged ids are two again, a team share is the people's own
 //!   again, pruned versions are back (within [`crate::prune::undo_window`]).
@@ -1434,13 +1435,20 @@ async fn list(
     req: &Value,
 ) -> Result<Value> {
     use crate::people::directory::Invalid;
-    let kind = req["kind"].as_str().filter(|k| !k.is_empty());
-    if let Some(k) = kind
-        && ![
+    // One kind or a list of them (Review's Dream tab: the decisions about facts, not those about advice).
+    let kinds: Vec<&str> = match &req["kind"] {
+        Value::Null => vec![],
+        Value::String(k) if k.is_empty() => vec![],
+        Value::String(k) => vec![k.as_str()],
+        Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
+        _ => return Err(Invalid("kind is a kind or a list of them".into()).into()),
+    };
+    if kinds.iter().any(|k| {
+        ![
             "end", "link", "name", "merge", "share", "prune", "own", "task",
         ]
-        .contains(&k)
-    {
+        .contains(k)
+    }) {
         return Err(
             Invalid("kind is end, link, name, merge, share, prune, own or task".into()).into(),
         );
@@ -1536,12 +1544,17 @@ async fn list(
     let week = crate::now_micros() - WEEK_MICROS;
     let counts = json!({
         "waiting": all.iter().filter(|d| d.status == Status::Waiting).count(),
+        // Of those, the edits to advice: Review's To decide lists them, its Dream tab the rest.
+        "waiting_advice": all
+            .iter()
+            .filter(|d| d.status == Status::Waiting && matches!(d.kind, "own" | "task"))
+            .count(),
         "applied": all.iter().filter(|d| d.status == Status::Applied).count(),
         "applied_week": all.iter().filter(|d| d.status == Status::Applied && d.at >= week).count(),
         "history": all.iter().filter(|d| !matches!(d.status, Status::Waiting | Status::Applied)).count(),
     });
     let filtered = |d: &&Decision| {
-        kind.is_none_or(|k| d.kind == k)
+        (kinds.is_empty() || kinds.contains(&d.kind))
             && entity.is_none_or(|e| d.facts.iter().any(|(_, f, _)| f.entity == e))
             && since.is_none_or(|t| d.at >= t)
     };
