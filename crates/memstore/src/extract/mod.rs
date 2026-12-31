@@ -1452,9 +1452,22 @@ impl Extractor {
         max_tokens: u32,
     ) -> Result<String> {
         Ok(self
-            .complete_whole_in(Some(system), prompt, max_tokens, |_| true)
+            .complete_cached_whole_if(system, prompt, max_tokens, |_| true)
             .await?
             .0)
+    }
+
+    /// [`Extractor::complete_cached_with`] for a reply `usable` takes, and whether it is whole
+    /// ([`Extractor::complete_whole_if`]).
+    pub(crate) async fn complete_cached_whole_if(
+        &self,
+        system: &str,
+        prompt: &str,
+        max_tokens: u32,
+        usable: fn(&str) -> bool,
+    ) -> Result<(String, bool)> {
+        self.complete_whole_in(Some(system), prompt, max_tokens, usable)
+            .await
     }
 
     /// [`Extractor::complete_if`], and whether the reply is whole ([`Extractor::complete_whole`]).
