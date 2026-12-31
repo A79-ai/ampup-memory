@@ -238,6 +238,9 @@ function Inbox({
 
   // The dream's decisions waiting, on the Dream tab: the whole org's for an admin's Everyone, else the reader's own.
   const dreamWaiting = everyone ? ds : dsMine;
+  // No model reads this memory for facts (fact extraction is off), as the conflicts' or the dream's read says: until
+  // one answers, the tabs about facts show as before.
+  const factsOff = cs.data?.extracting === false || dreamWaiting.data?.extracting === false;
   const tab = (id: typeof view, label: string, n?: number, nTitle?: string) => (
     <button
       role="tab"
@@ -280,10 +283,14 @@ function Inbox({
       {tab("decide", "To decide", decide.n)}
       {tab("history", "History")}
       <span className="rv-views-gap" aria-hidden />
-      {tab("dream", "Dream", dreamWaiting.data?.total, "The dream's decisions about facts waiting")}
-      {tab("proposals", "Proposals", buckets.mine.length)}
-      {/* Where no model reads the memory for facts, the tab is there only while something is to settle. */}
-      {(view === "conflicts" || !cs.data || cs.data.extracting || cs.data.total > 0) &&
+      {/* The tabs about facts. Where no model reads the memory for facts, each is there only while something in it
+          waits (or it is open, as a link to it opens it): nothing waiting is ever hidden. Decided proposals are in
+          History. */}
+      {(view === "dream" || !factsOff || (dreamWaiting.data?.total ?? 0) > 0) &&
+        tab("dream", "Dream", dreamWaiting.data?.total, "The dream's decisions about facts waiting")}
+      {(view === "proposals" || !factsOff || buckets.mine.length + buckets.others.length > 0) &&
+        tab("proposals", "Proposals", buckets.mine.length)}
+      {(view === "conflicts" || !factsOff || (cs.data?.total ?? 0) > 0) &&
         tab("conflicts", "Conflicts", cs.data?.total)}
       {admin && (view === "decide" || view === "dream") && (
         <div className="rv-who" role="radiogroup" aria-label="Show what is">
