@@ -5724,24 +5724,27 @@ startMs,loadWindow.start.getTime()),endMs:Math.max(scope.endMs,loadWindow.end.ge
 if(dateRange.start.getTime()!==scope.range.start.getTime())return null;if(dateRange.end.getTime()>scope.range.end.getTime())return null;const wide=monthScopeForRange(scope.range.start,scope.range.end);
 const narrow=monthScopeForRange(dateRange.start,dateRange.end);if(wide.fromMonth!==narrow.fromMonth||wide.toMonth!==narrow.toMonth)return null;const key=providerFilter??"all";let parsed=scope.parses.get(
 key);if(!parsed){const codexCacheDir=getCodeburnCacheDir();parsed=withCodexCacheDirectory(codexCacheDir,()=>parseAllSessionsInCacheScope(scope.range,providerFilter));scope.parses.set(key,parsed)}if(dateRange.
-end.getTime()===scope.range.end.getTime())return parsed;return parsed.then(projects=>filterProjectsByDateRange(projects,dateRange))}function shouldDeferToBackgroundFill(fp,cached2,floorMs,includeCachedFiles=false){
-return floorMs!==null&&(includeCachedFiles||cached2===void 0)&&fp.mtimeMs<floorMs}function deferToBackgroundFill(path2,fp,cached2){if(!shouldDeferToBackgroundFill(fp,cached2,firstPaintFloorMs,firstPaintIncludesCachedFiles))
-return false;firstPaintDeferredPaths?.add(path2);firstPaintDeferredThisRun++;return true}function excludesAggregateOnlyProviders(providerFilter){return(providerFilter??"all")==="all"&&!gatewayIncludedInTotals()}
-function hasAggregateOnlyCall(projects){return projects.some(project=>project.sessions.some(session=>session.turns.some(turn=>turn.assistantCalls.some(call=>AGGREGATE_ONLY_PROVIDERS.has(call.provider)))))}
-function excludeAggregateOnlyProjects(projects,providerFilter){if(!excludesAggregateOnlyProviders(providerFilter))return projects;if(!hasAggregateOnlyCall(projects))return projects;return filterProjectsByCall(
-projects,call=>!AGGREGATE_ONLY_PROVIDERS.has(call.provider))}function parseAllSessions(dateRange,providerFilter,opts){const parsed=parseAllSessionsUnfiltered(dateRange,providerFilter).then(applyCodexSessionNames).
-then(projects=>applyClaudeIdentities(projects));if(opts?.includeAggregateOnly===true)return parsed;return parsed.then(projects=>excludeAggregateOnlyProjects(projects,providerFilter))}function parseAllSessionsUnfiltered(dateRange,providerFilter){
-const scoped=singlePassParse(dateRange,providerFilter);if(scoped)return scoped;const codexCacheDir=getCodeburnCacheDir();return withCodexCacheDirectory(codexCacheDir,()=>parseAllSessionsInCacheScope(dateRange,
-providerFilter))}function canServeCompleteSnapshot(cache,providerFilter,sinceMs){if(!isCacheComplete(cache,providerFilter,sinceMs))return false;const sections=providerFilter&&providerFilter!=="all"?readersOf(
-providerFilter).map(name=>[name,cache.providers[name]]).filter(entry=>entry[1]!=null):Object.entries(cache.providers);return sections.some(([name])=>hasCachedEntries(cache,name))&&sections.every(([name,
-section])=>section.envFingerprint===computeEnvFingerprint(name))}async function parseAllSessionsInCacheScope(dateRange,providerFilter){const parseStartedAt=Date.now();const claudeDiscoveryRoots=await getClaudeConfigDirs();
-const key=cacheKey(dateRange,providerFilter,claudeDiscoveryRoots);const cached2=sessionCache.get(key);if(cached2){const age=Date.now()-cached2.createdAt;const coveredRange=cached2.startMs!==void 0&&cached2.
-endMs!==void 0?{startMs:cached2.startMs,endMs:cached2.endMs}:void 0;const validation=parseReuseValidator?.(cached2.validatedFrom,coveredRange)??"unknown";if(validation!=="dirty"&&(age<CACHE_TTL_MS3||validation===
-"clean"&&age<=VALIDATED_REUSE_CAP_MS&&cached2.hydrationComplete!==false)){if(cached2.hydrationComplete!==void 0)sessionHydrationComplete=cached2.hydrationComplete;return cached2.data}}const burstSig=cacheKey(
-void 0,providerFilter,claudeDiscoveryRoots);if(dateRange){const reused=burstReuse(dateRange,burstSig);if(reused)return reused}const loadScope=dateRange?withinLoadWindow(monthScopeForRange(dateRange.start,
-dateRange.end)):void 0;const rangeStartMs=dateRange?.start.getTime();const cacheLoadStarted=performance.now();let diskCache=await loadCache3(loadScope,true);await cleanupOrphanedTempFiles();if(process.
-env["CODEBURN_VERBOSE"]==="1"){process.stderr.write(`codeburn: startup timing cache-load=${(performance.now()-cacheLoadStarted).toFixed(1)}ms complete=${isCacheComplete(diskCache,providerFilter,rangeStartMs)}\
-
+end.getTime()===scope.range.end.getTime())return parsed;return parsed.then(projects=>filterProjectsByDateRange(projects,dateRange))}async function withColdFirstPaintFloor(rangeStart,fn,includeCachedFiles=false,preferCompleteSnapshot=false){
+const outer=firstPaintFloorMs;const outerPaths=firstPaintDeferredPaths;const outerIncludeCached=firstPaintIncludesCachedFiles;const outerPreferSnapshot=firstPaintPrefersCompleteSnapshot;firstPaintFloorMs=
+rangeStart.getTime()-FIRST_PAINT_MTIME_MARGIN_MS;firstPaintDeferredPaths=new Set;firstPaintIncludesCachedFiles=includeCachedFiles;firstPaintPrefersCompleteSnapshot=preferCompleteSnapshot;try{const result=await fn();
+return{result,deferredFiles:firstPaintDeferredPaths.size}}finally{firstPaintFloorMs=outer;firstPaintDeferredPaths=outerPaths;firstPaintIncludesCachedFiles=outerIncludeCached;firstPaintPrefersCompleteSnapshot=
+outerPreferSnapshot}}function shouldDeferToBackgroundFill(fp,cached2,floorMs,includeCachedFiles=false){return floorMs!==null&&(includeCachedFiles||cached2===void 0)&&fp.mtimeMs<floorMs}function deferToBackgroundFill(path2,fp,cached2){
+if(!shouldDeferToBackgroundFill(fp,cached2,firstPaintFloorMs,firstPaintIncludesCachedFiles))return false;firstPaintDeferredPaths?.add(path2);firstPaintDeferredThisRun++;return true}function excludesAggregateOnlyProviders(providerFilter){
+return(providerFilter??"all")==="all"&&!gatewayIncludedInTotals()}function hasAggregateOnlyCall(projects){return projects.some(project=>project.sessions.some(session=>session.turns.some(turn=>turn.assistantCalls.
+some(call=>AGGREGATE_ONLY_PROVIDERS.has(call.provider)))))}function excludeAggregateOnlyProjects(projects,providerFilter){if(!excludesAggregateOnlyProviders(providerFilter))return projects;if(!hasAggregateOnlyCall(
+projects))return projects;return filterProjectsByCall(projects,call=>!AGGREGATE_ONLY_PROVIDERS.has(call.provider))}function parseAllSessions(dateRange,providerFilter,opts){const parsed=parseAllSessionsUnfiltered(
+dateRange,providerFilter).then(applyCodexSessionNames).then(projects=>applyClaudeIdentities(projects));if(opts?.includeAggregateOnly===true)return parsed;return parsed.then(projects=>excludeAggregateOnlyProjects(
+projects,providerFilter))}function parseAllSessionsUnfiltered(dateRange,providerFilter){const scoped=singlePassParse(dateRange,providerFilter);if(scoped)return scoped;const codexCacheDir=getCodeburnCacheDir();
+return withCodexCacheDirectory(codexCacheDir,()=>parseAllSessionsInCacheScope(dateRange,providerFilter))}function canServeCompleteSnapshot(cache,providerFilter,sinceMs){if(!isCacheComplete(cache,providerFilter,
+sinceMs))return false;const sections=providerFilter&&providerFilter!=="all"?readersOf(providerFilter).map(name=>[name,cache.providers[name]]).filter(entry=>entry[1]!=null):Object.entries(cache.providers);
+return sections.some(([name])=>hasCachedEntries(cache,name))&&sections.every(([name,section])=>section.envFingerprint===computeEnvFingerprint(name))}async function parseAllSessionsInCacheScope(dateRange,providerFilter){
+const parseStartedAt=Date.now();const claudeDiscoveryRoots=await getClaudeConfigDirs();const key=cacheKey(dateRange,providerFilter,claudeDiscoveryRoots);const cached2=sessionCache.get(key);if(cached2){
+const age=Date.now()-cached2.createdAt;const coveredRange=cached2.startMs!==void 0&&cached2.endMs!==void 0?{startMs:cached2.startMs,endMs:cached2.endMs}:void 0;const validation=parseReuseValidator?.(cached2.
+validatedFrom,coveredRange)??"unknown";if(validation!=="dirty"&&(age<CACHE_TTL_MS3||validation==="clean"&&age<=VALIDATED_REUSE_CAP_MS&&cached2.hydrationComplete!==false)){if(cached2.hydrationComplete!==
+void 0)sessionHydrationComplete=cached2.hydrationComplete;return cached2.data}}const burstSig=cacheKey(void 0,providerFilter,claudeDiscoveryRoots);if(dateRange){const reused=burstReuse(dateRange,burstSig);
+if(reused)return reused}const loadScope=dateRange?withinLoadWindow(monthScopeForRange(dateRange.start,dateRange.end)):void 0;const rangeStartMs=dateRange?.start.getTime();const cacheLoadStarted=performance.
+now();let diskCache=await loadCache3(loadScope,true);await cleanupOrphanedTempFiles();if(process.env["CODEBURN_VERBOSE"]==="1"){process.stderr.write(`codeburn: startup timing cache-load=${(performance.
+now()-cacheLoadStarted).toFixed(1)}ms complete=${isCacheComplete(diskCache,providerFilter,rangeStartMs)}
 `)}const hydrate=async cache=>{const hydration=await beginColdHydration(true);if(hydration.waited)cache=await loadCache3(loadScope,true);const isCold=!isCacheComplete(cache,providerFilter,rangeStartMs);
 try{return await runParse(key,cache,dateRange,providerFilter,{isCold,burstSig,parseStartedAt})}finally{await hydration.release()}};if(!isCacheComplete(diskCache,providerFilter,rangeStartMs))return hydrate(
 diskCache);const serve=cache=>canServeCompleteSnapshot(cache,providerFilter,rangeStartMs)?runParse(key,cache,dateRange,providerFilter,{readOnly:true,burstSig,parseStartedAt}):hydrate(cache);if(firstPaintPrefersCompleteSnapshot&&
@@ -5823,11 +5826,12 @@ var AGENTS={claude:"claude-code","kilo-code":"kilo","cursor-agent":"cursor"};var
 exec(path2)?.[1];const origin=projectOriginKey(path2)??(main&&projectOriginKey(main))??folderNameOriginKey(path2);return origin?originRepoName(origin):void 0}function work(d,agent,kind){const key=`${agent}\
 
 ${kind}`;let w=d.work.get(key);if(!w)d.work.set(key,w={agent,kind,turns:0,tokens:0});return w}function skill(d,agent,name){const key=`${agent}
-${name}`;let s=d.skills.get(key);if(!s)d.skills.set(key,s={agent,name,turns:0});return s}async function days(first2){const start=new Date(`${first2}T00:00:00Z`);const from=new Date(start.getTime()-864e5);
-const out=new Map;const day=at=>{const t=new Date(at);if(Number.isNaN(t.getTime())||t<start)return void 0;const key=t.toISOString().slice(0,10);let d=out.get(key);if(!d)out.set(key,d={use:new Map,work:new Map,
-skills:new Map});return d};for(const project of await parseAllSessions({start:from,end:new Date})){const repo=repoOf(project.projectPath);for(const session of project.sessions){for(const turn of session.
-turns){const skills=new Set;const by=turn.assistantCalls[0]?.provider??"";const whose=AGENTS[by]??by;for(const c of turn.assistantCalls){const d2=day(c.timestamp);if(!d2||c.model==="<synthetic>")continue;
-const agent=AGENTS[c.provider]??c.provider;const key=`${agent}
+${name}`;let s=d.skills.get(key);if(!s)d.skills.set(key,s={agent,name,turns:0});return s}async function days(first2,last){const start=new Date(`${first2}T00:00:00Z`);const stop=last?new Date(Date.parse(
+`${last}T00:00:00Z`)+864e5):void 0;const from=new Date(start.getTime()-864e5);const to=stop?new Date(stop.getTime()+864e5):new Date;const out=new Map;const day=at=>{const t=new Date(at);if(Number.isNaN(
+t.getTime())||t<start||stop&&t>=stop)return void 0;const key=t.toISOString().slice(0,10);let d=out.get(key);if(!d)out.set(key,d={use:new Map,work:new Map,skills:new Map});return d};const{result}=await withColdFirstPaintFloor(
+from,()=>parseAllSessions({start:from,end:to}));for(const project of result){const repo=repoOf(project.projectPath);for(const session of project.sessions){for(const turn of session.turns){const skills=new Set;
+const by=turn.assistantCalls[0]?.provider??"";const whose=AGENTS[by]??by;for(const c of turn.assistantCalls){const d2=day(c.timestamp);if(!d2||c.model==="<synthetic>")continue;const agent=AGENTS[c.provider]??
+c.provider;const key=`${agent}
 ${c.model}
 ${repo??""}`;let u=d2.use.get(key);if(!u){u={agent,model:c.model,...repo?{repo}:{},input:0,cache_write:0,cache_write_1h:0,cache_read:0,output:0,calls:0};d2.use.set(key,u)}const one={input:count3(c.usage.
 inputTokens),cache_write:count3(c.usage.cacheCreationInputTokens),cache_write_1h:count3(c.cacheCreationOneHourTokens),cache_read:count3(c.usage.cacheReadInputTokens),output:count3(billableOutputTokens(
@@ -5845,5 +5849,5 @@ const at=Date.parse(v?.timestamp)*1e3;if(!windows.length||!Number.isFinite(at))c
 ...plan?{plan}:{},windows,at}}}return void 0}function claude2(){const dir=process.env.CLAUDE_CONFIG_DIR;let account;try{account=JSON.parse(read(join67(dir||homedir52(),".claude.json"))??"{}").oauthAccount}catch{
 return void 0}const tier=String(account?.userRateLimitTier??account?.organizationRateLimitTier??"");const own=[[/max_20x/,"Max 20x"],[/max_5x/,"Max 5x"],[/_pro$/,"Pro"]].find(([re])=>re.test(tier))?.[1];
 const org={claude_team:"Team",claude_enterprise:"Enterprise"}[String(account?.organizationType??"")];const plan=org?/max/.test(tier)?`${org} Premium`:org:own;return plan?{agent:"claude-code",plan,windows:[],
-at:Date.now()*1e3}:void 0}var first=process.argv[2]??"";if(!/^\d{4}-\d{2}-\d{2}$/.test(first)){console.error("usage: collector.mjs <first day, YYYY-MM-DD>");process.exit(2)}var plans=[codex2(),claude2()].
-filter(p=>p!=null);process.stdout.write(JSON.stringify({days:await days(first),plans}));
+at:Date.now()*1e3}:void 0}var[first="",lastDay]=process.argv.slice(2);if(![first,lastDay??first].every(d=>/^\d{4}-\d{2}-\d{2}$/.test(d))){console.error("usage: collector.mjs <first day, YYYY-MM-DD> [<\
+last day>]");process.exit(2)}var plans=[codex2(),claude2()].filter(p=>p!=null);process.stdout.write(JSON.stringify({days:await days(first,lastDay),plans}));

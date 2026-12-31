@@ -8,10 +8,15 @@
 //! session or account has a field, and names are held to the characters a model, an agent, a skill or a repository
 //! has. A machine names a repository only where the person's own sessions already did ([`Repos`]), and one they
 //! didn't is kept as none.
+//!
+//! A machine that couldn't work them out says at which step instead ([`failed`]): that is logged and counted, and kept
+//! nowhere.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::LazyLock;
 
 use anyhow::{Result, anyhow};
+use prometheus::IntCounterVec;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -429,6 +434,64 @@ pub async fn quiet(store: &Store, scope: &Scope) -> Result<usize> {
         n += 1;
     }
     Ok(n)
+}
+
+/// Machines that couldn't work out their person's totals, by the step that failed and their system. Served as
+/// `memstore_usage_local_failures_total`.
+pub static FAILURES: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    IntCounterVec::new(
+        prometheus::Opts::new(
+            "memstore_usage_local_failures_total",
+            "Times a person's machine couldn't work out the totals of what their coding agents used, by the step that failed and the machine's system",
+        ),
+        &["why", "os"],
+    )
+    .unwrap()
+});
+
+/// The steps that may fail, as the client names them (`Failed`, crates/memstore-client/src/usage.rs).
+const STEPS: [&str; 10] = [
+    "no_node",
+    "node_download",
+    "node_refused",
+    "node_unpack",
+    "node_start",
+    "memory",
+    "killed",
+    "time",
+    "crash",
+    "output",
+];
+
+/// A `POST /usage/local` that says why a machine sent none.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NotSent {
+    failed: String,
+    /// The client's version (`v0.1.80`).
+    client: String,
+    os: String,
+}
+
+/// Logs and counts that `who`'s machine couldn't work out its totals (`args`).
+pub fn failed(who: &Principal, args: &Value) -> Result<()> {
+    let n: NotSent =
+        serde_json::from_value(args.clone()).map_err(|e| refuse(format!("usage: {e}")))?;
+    let why = (STEPS.iter().find(|s| **s == n.failed)).ok_or_else(|| refuse("failed isn't one"))?;
+    named("client", &n.client, 60, "-_.")?;
+    let os = match n.os.as_str() {
+        "macos" => "macos",
+        "linux" => "linux",
+        "windows" => "windows",
+        _ => "other",
+    };
+    FAILURES.with_label_values(&[why, os]).inc();
+    let user = norm_id(who.user().trim());
+    eprintln!(
+        "warning: usage totals not worked out: user={user} why={why} client={} os={os}",
+        n.client
+    );
+    Ok(())
 }
 
 /// Warns in the log that a machine's send was refused, once a day for each person and reason: a client asks again at

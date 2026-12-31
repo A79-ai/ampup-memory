@@ -769,6 +769,7 @@ pub async fn serve_with(
     metrics.register_audit(recorder.metrics());
     metrics.register(Box::new(crate::audit_sink::SINK_FAILURES.clone()));
     metrics.register(Box::new(crate::pii::REDACTIONS.clone()));
+    metrics.register(Box::new(crate::local_usage::FAILURES.clone()));
     if let Some(sink) = crate::audit_sink::from_env()? {
         recorder.set_sink(sink);
     }
@@ -11571,9 +11572,19 @@ async fn handle(
             };
             return Ok(reply(
                 StatusCode::OK,
-                // `by_agent`: a kind of work and a skill may name the agent they were in.
-                json!({"local_usage": true, "repos": repos.of(&who), "by_agent": true}),
+                // `by_agent`: a kind of work and a skill may name the agent they were in. `failures`: a machine that
+                // can't work its totals out may say so.
+                json!({"local_usage": true, "repos": repos.of(&who), "by_agent": true, "failures": true}),
             ));
+        }
+        if !args["failed"].is_null() {
+            return Ok(match crate::local_usage::failed(&who, &args) {
+                Ok(()) => reply(StatusCode::OK, json!({"local_usage": true})),
+                Err(e) => {
+                    crate::local_usage::log_refused(org, &who, &format!("{e}"));
+                    reply(StatusCode::BAD_REQUEST, json!({"error": format!("{e}")}))
+                }
+            });
         }
         return Ok(
             match crate::local_usage::keep(&store, &scope, &who, &args).await {
