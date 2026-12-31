@@ -165,51 +165,66 @@ type PatchEdit = { old_string: string; new_string: string }
 
 function applyPatchTools(patchText: unknown): { name: string; input: any }[] | null {
   if (typeof patchText !== "string") return null
-  const lines = patchText.replace(/\r\n/g, "\n").split("\n")
-  while (lines.length && lines[lines.length - 1] === "") lines.pop()
-  if (lines[0] !== "*** Begin Patch" || lines[lines.length - 1] !== "*** End Patch") return null
+  // Skip exactly the lines OpenCode's own parser skips (patch/index.ts `parsePatch`): it trims the patch,
+  // strips a heredoc wrapper, finds the Begin/End markers by their trimmed text (anything outside them is
+  // ignored), and then skips any line it doesn't recognise — a blank line after an Add/Delete section, a
+  // non-`+` line in an Add, a non-`@@` line in an Update, a line in a hunk that starts with none of
+  // space/`-`/`+`. A section ends at any line starting `***`. Anything stricter here would drop the files
+  // of a patch OpenCode accepted and applied.
+  const cleaned = patchText
+    .replace(/\r\n/g, "\n")
+    .trim()
+    .replace(/^(?:cat\s+)?<<['"]?(\w+)['"]?\s*\n([\s\S]*?)\n\1\s*$/, "$2")
+  const lines = cleaned.split("\n")
+  const begin = lines.findIndex((line) => line.trim() === "*** Begin Patch")
+  const end = lines.findIndex((line) => line.trim() === "*** End Patch")
+  if (begin === -1 || end === -1 || begin >= end) return null
 
   const tools: { name: string; input: any }[] = []
-  let i = 1
-  const header = (line: string, kind: string) =>
-    line.startsWith(`*** ${kind} File: `) ? line.slice(kind.length + 11).trim() : null
+  let i = begin + 1
+  // OpenCode needs no space after the colon, and a header with no path is no header at all: it is skipped
+  // like any other unrecognised line, along with the lines that follow it.
+  const header = (line: string, kind: string) => {
+    if (!line.startsWith(`*** ${kind} File:`)) return null
+    return line.slice(kind.length + 10).trim() || null
+  }
 
-  while (i < lines.length - 1) {
+  while (i < end) {
     const line = lines[i]
     const added = header(line, "Add")
     const updated = header(line, "Update")
     const deleted = header(line, "Delete")
     if (added !== null) {
-      if (!added) return null
       const content: string[] = []
       i++
-      while (i < lines.length - 1 && !lines[i].startsWith("*** ")) {
-        if (!lines[i].startsWith("+")) return null
-        content.push(lines[i].slice(1))
+      while (i < end && !lines[i].startsWith("***")) {
+        if (lines[i].startsWith("+")) content.push(lines[i].slice(1))
         i++
       }
       tools.push({ name: "Write", input: { file_path: added, content: content.length ? content.join("\n") + "\n" : "" } })
     } else if (deleted !== null) {
-      if (!deleted) return null
       i++
       // A deletion carries no new text; an Edit with an empty new_string records the path in "Files changed"
       // without inventing content the model wrote.
       tools.push({ name: "Edit", input: { file_path: deleted, old_string: "", new_string: "" } })
     } else if (updated !== null) {
-      if (!updated) return null
       i++
       let path = updated
-      if (i < lines.length - 1 && lines[i].startsWith("*** Move to: ")) {
-        path = lines[i].slice("*** Move to: ".length).trim()
-        if (!path) return null
+      if (i < end && lines[i].startsWith("*** Move to:")) {
+        // An empty move target is no move in OpenCode, so the file keeps its own path.
+        path = lines[i].slice("*** Move to:".length).trim() || updated
         i++
       }
       const edits: PatchEdit[] = []
-      while (i < lines.length - 1 && lines[i].startsWith("@@")) {
+      while (i < end && !lines[i].startsWith("***")) {
+        if (!lines[i].startsWith("@@")) {
+          i++
+          continue
+        }
         i++
         const oldLines: string[] = []
         const newLines: string[] = []
-        while (i < lines.length - 1 && !lines[i].startsWith("@@") && !lines[i].startsWith("*** ")) {
+        while (i < end && !lines[i].startsWith("@@") && !lines[i].startsWith("***")) {
           const hunk = lines[i]
           if (hunk.startsWith(" ")) {
             oldLines.push(hunk.slice(1))
@@ -218,30 +233,22 @@ function applyPatchTools(patchText: unknown): { name: string; input: any }[] | n
             oldLines.push(hunk.slice(1))
           } else if (hunk.startsWith("+")) {
             newLines.push(hunk.slice(1))
-          } else if (hunk === "") {
-            // A blank context line some models emit without its leading space.
-            oldLines.push("")
-            newLines.push("")
-          } else {
-            return null
           }
           i++
         }
-        if (i < lines.length - 1 && lines[i] === "*** End of File") i++
-        if (!oldLines.length && !newLines.length) return null
         edits.push({ old_string: oldLines.join("\n"), new_string: newLines.join("\n") })
       }
-      if (!edits.length && path === updated) return null
       if (edits.length === 1) {
         tools.push({ name: "Edit", input: { file_path: path, ...edits[0] } })
       } else if (edits.length > 1) {
         tools.push({ name: "MultiEdit", input: { file_path: path, edits } })
       } else {
-        // A pure rename: record the new path, with no invented text.
+        // A pure rename, or an update with no hunks (OpenCode still writes the file back): record the
+        // path, with no invented text.
         tools.push({ name: "Edit", input: { file_path: path, old_string: "", new_string: "" } })
       }
     } else {
-      return null
+      i++
     }
   }
   return tools.length ? tools : null
