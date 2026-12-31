@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { call, keep, keptAs, refused } from "./api";
+import { ApiError, call, keep, keptAs, refused } from "./api";
 import { Markdown } from "./markdown";
 import type { Focus, Selection } from "./types";
 import { transport, type RepoConnection } from "../transport";
@@ -64,6 +64,8 @@ type Proposal = {
   summary: string;
   stale?: boolean;
   proposed_at?: number;
+  /** When a review last read the skill (µs), whether or not it proposed anything new. */
+  passed_at?: number;
   changes?: Change[];
   skill_md?: string | null;
   evidence?: { reviewed?: number; excerpts?: boolean };
@@ -306,6 +308,16 @@ const needsAttention = (p: Row["proposal"]) =>
 
 /** An imported skill's revision agents are served: approved, and not undone since. */
 const isLive = (p: Pick<Proposal, "applied" | "undone">) => !!p.applied && !p.undone;
+
+/** Someone approved or rejected its newest review, or it proposed no change: the next review is the dream's, once there
+ * is new evidence. A compiled skill's is never decided on, and the dream leaves those out. */
+const isDecided = ({ origin, proposal: p }: Detail) =>
+  origin !== "compiled" &&
+  !!p &&
+  (p.verdict === "keep" || !!p.applied || !!p.approved || p.pr?.state === "merged" || p.pr?.state === "closed");
+
+/** How long a review the server gave up answering is waited for (ms). */
+const REVIEW_WAIT_MS = 5 * 60_000;
 
 /** An imported skill's approved revision, which agents are served in place of what was imported: its newest, else the
  * one approved before it. */
@@ -1796,7 +1808,19 @@ function SkillPage({
       .catch((e: Error) => setError(e.message))
       .finally(() => setDeleting(false));
   };
+  // A review the server gave up answering (504) goes on there: the skill is read again until its result is kept.
+  const [late, setLate] = useState<{ before?: number; until: number } | null>(null);
+  usePoll(!!late, 5000, async () => {
+    if (!late) return;
+    const v = Date.now() < late.until ? await call<Detail>(sel, "skills", { op: "get", skill }) : null;
+    if (v && (v.proposal?.passed_at ?? undefined) === late.before) return;
+    if (v) setD(v);
+    else setError("The review hasn't finished yet. Open this skill again in a few minutes to see it.");
+    setLate(null);
+    setReviewing(false);
+  });
   const review = () => {
+    const before = d?.proposal?.passed_at ?? undefined;
     setReviewing(true);
     setError(null);
     // The review answers with what it proposed: shown at once (a read right after it may be served the memory a
@@ -1807,8 +1831,15 @@ function SkillPage({
           was ? { ...was, proposal: { ...r.proposal, stale: false } } : was,
         ),
       )
-      .catch((e: Error) => setError(e.message))
-      .finally(() => setReviewing(false));
+      .then(() => setReviewing(false))
+      .catch((e: Error) => {
+        if (e instanceof ApiError && e.status === 504) {
+          setLate({ before, until: Date.now() + REVIEW_WAIT_MS });
+          return;
+        }
+        setError(e.message);
+        setReviewing(false);
+      });
   };
 
   if (!d)
@@ -1862,7 +1893,7 @@ function SkillPage({
             </div>
           )}
         </div>
-        {d.may_review && (d.graded.uses > 0 || p) && (
+        {d.may_review && (d.graded.uses > 0 || p) && !isDecided(d) && (
           <button
             type="button"
             className="btn btn-primary"
@@ -1938,7 +1969,7 @@ function SkillPage({
       {reviewing && (
         <p className="muted rs-note">
           The learning model is reading the skill against how its sessions went.
-          This takes about a minute.
+          This can take a few minutes.
         </p>
       )}
       {error && <p className="rs-error">{error}</p>}
