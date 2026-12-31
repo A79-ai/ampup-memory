@@ -1203,7 +1203,7 @@ function Figures({ a, other, you, vs, on, setOn, ask }: { a: Side; other?: Side;
             {other && (
               <span role="cell" className={win === 2 ? "tu-win" : ""}>
                 {/* The team median is no one's work: it isn't asked about. */}
-                {y == null ? "—" : other.facts ?<AskFigure q={ask(m, other)}>{sayOf(m, y)}</AskFigure> : sayOf(m, y)}
+                {y == null ? "—" : other.facts ? <AskFigure q={ask(m, other)}>{sayOf(m, y)}</AskFigure> : sayOf(m, y)}
               </span>
             )}
           </div>

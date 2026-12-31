@@ -394,8 +394,8 @@ export function Agent({
     for (const [key, arm] of runs) runArm(at, question, key, arm, turns, asOf);
   };
 
-  // A link's question (`#/ask?q=…`, as a usage figure's) is asked once: it leaves the link as it is, so a reload or a
-  // step back doesn't ask it again. The link is read here, not the render's, so a second run of this finds it gone.
+  // A link's question (`#/ask?q=…`, as a usage figure's) is asked once: it is dropped from the link as it is asked, so
+  // a reload or a step back doesn't ask it again. The link is read here, not the render's, so a second run of this finds it gone.
   const [linked] = useOption("q");
   useEffect(() => {
     const q = optionsOf(location.hash).get("q");
