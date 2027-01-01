@@ -16548,3 +16548,156 @@ async fn a_kept_extraction_price_is_not_answered_past_a_delete() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
+
+/// Whether the model is to wait before it writes a lesson, and how many it was asked for.
+static LESSON_WAITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LESSONS_ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The learning model's answer: every run is the same work, and its lesson says each run's made-up word.
+fn lesson_said(prompt: &str) -> String {
+    use std::sync::atomic::Ordering::SeqCst;
+    if prompt.starts_with("You keep the map") {
+        let of = |l: &str| Some((l.strip_prefix('T')?.split_once(": ")?.0).to_string());
+        let runs = prompt.lines().filter_map(of);
+        let assign: serde_json::Map<String, Value> = (runs.filter(|n| n.parse::<u32>().is_ok()))
+            .map(|n| (format!("T{n}"), json!(["work", "do it"])))
+            .collect();
+        let map = json!({"work": {"description": "d", "situations": {"do it": {"when": "w"}}}});
+        return json!({"map": map, "assign": assign}).to_string();
+    }
+    if !prompt.starts_with("You write advice") {
+        return "{}".into();
+    }
+    LESSONS_ASKED.fetch_add(1, SeqCst);
+    // Off the workers: what the forget waits for may be this one's.
+    tokio::task::block_in_place(|| {
+        let began = Instant::now();
+        while LESSON_WAITS.load(SeqCst) {
+            assert!(began.elapsed() < Duration::from_secs(60), "never let go");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    let word = |w: &&str| w.starts_with("xqlesson");
+    let words: std::collections::BTreeSet<&str> = prompt
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(word)
+        .collect();
+    let cites: Vec<String> = (1..=12).map(|n| format!("R{n}")).collect();
+    let step = |w| {
+        format!(
+            "- [fact] the list is kept under {w} (because: the export reads it) (runs: {})\n",
+            cites.join(", ")
+        )
+    };
+    let steps: String = words.into_iter().map(step).collect();
+    format!(
+        "# Advice: do it\n\n## When\nw\n\n## Steps\n{steps}\n## Pitfalls\n\n## Triggers\n\n## Withhold when\n\n## Freshness\n\n## Verification\n\n## Evidence\n"
+    )
+}
+
+/// A lesson being written from the team's sessions as one of its people is forgotten is never saved, and the next learn
+/// writes it from the others'.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lesson_under_way_as_someone_is_forgotten_is_not_saved() {
+    use std::sync::atomic::Ordering::SeqCst;
+    if !crate::own_process("offboarding::a_lesson_under_way_as_someone_is_forgotten_is_not_saved") {
+        return;
+    }
+    let url = crate::isolation::chat_stand_in(lesson_said).await;
+    // SAFETY: this test runs in a process of its own (`own_process`), before any store.
+    unsafe {
+        for (k, v) in [
+            ("AMPUP_MEMORY_DECIDE", "off"),
+            ("AMPUP_MEMORY_MODEL_CACHE", "off"),
+            ("AMPUP_MEMORY_LLM", "openai"),
+            ("AMPUP_MEMORY_LLM_URL", &*url),
+            ("AMPUP_MEMORY_LLM_MODEL", "stand-in"),
+            ("AMPUP_MEMORY_ADVICE_TRIALS", "off"),
+            ("AMPUP_MEMORY_TEST", "hard_staleness_ms=1000"),
+        ] {
+            std::env::set_var(k, v);
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = platform::local_dir(dir.path()).await.unwrap();
+    // The server that learns, and the one that takes the forget.
+    let (store, other) = (Store::new(catalog.clone()), Store::new(catalog));
+    let op = memstore::people::directory::Actor {
+        user: "op".into(),
+        superuser: true,
+        ..Default::default()
+    };
+    let change = async |c: Value| {
+        memstore::people::directory::apply(&other, &op, &serde_json::from_value(c).unwrap())
+            .await
+            .unwrap()
+    };
+    let people = ["alice@acme.com", "bob@acme.com", "carol@acme.com"];
+    let invite = |u: &str| json!({"op": "invite", "org": "acme", "members": [{"user": u}]});
+    change(json!({"op": "create_org", "org": "acme", "admin": people[0]})).await;
+    change(invite(people[1])).await;
+    change(invite(people[2])).await;
+    change(json!({"op": "set_settings", "org": "acme",
+                  "settings": {"advice_evidence": 0, "advice_learn_people": 2}}))
+    .await;
+    let scope = Scope::org("acme").unwrap();
+    store.ensure_scope(&scope).await.unwrap();
+    let ran = async |who: &str, word: &str| {
+        let run = |n| {
+            json!({"task": format!("rank accounts {word} {n}"), "trace": format!("read {word}"),
+                   "outcome": "done", "reward": 1, "reason": "checked"})
+        };
+        let runs: Vec<Value> = (0..4).map(run).collect();
+        let who = memstore::Principal::new(who, &[]);
+        let now = memstore::forgets::Begun::At(memstore::now_micros());
+        let load = memstore::runs::load(&other, &scope, Some(&who), &[], &runs);
+        memstore::log_org::since(Some(now), load).await.unwrap();
+    };
+    for (who, word) in people.iter().zip(["xqlessona", "xqlessonb", "xqlessonc"]) {
+        ran(who, word).await;
+    }
+    let cx = memstore::extract::Extractor::advice_from_env()
+        .unwrap()
+        .unwrap();
+    let pass = || memstore::advice::Pass {
+        rewrite: ["work/do-it".to_string()].into(),
+        ..Default::default()
+    };
+    let everyone = ["*".to_string()];
+    let learn =
+        async || memstore::advice::learn_with(&store, &scope, &cx, &everyone, 1, &pass()).await;
+    let lesson = async || {
+        let who = memstore::Principal::new(people[0], &[]);
+        let now = Store::new(store.catalog());
+        let found = now.document(&scope, &who, "advice/work/do-it", None).await;
+        found
+            .unwrap()
+            .map(|(_, _, b)| String::from_utf8(b).unwrap())
+            .unwrap_or_default()
+    };
+    LESSON_WAITS.store(true, SeqCst);
+    let forgotten = async {
+        let began = Instant::now();
+        while LESSONS_ASKED.load(SeqCst) == 0 {
+            assert!(began.elapsed() < Duration::from_secs(60), "never asked");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        memstore::offboard::forget_user(&other, &op, people[2], Some("acme"))
+            .await
+            .unwrap();
+        LESSON_WAITS.store(false, SeqCst);
+    };
+    let (learned, ()) = tokio::join!(learn(), forgotten);
+    assert_eq!(lesson().await, "", "saved all the same");
+    let left = files_with(dir.path(), "xqlessonc");
+    assert!(left.is_empty(), "kept: {left:?}");
+    assert!(learned.is_err(), "said to be learned");
+
+    learn().await.unwrap();
+    let said = lesson().await;
+    assert!(
+        said.contains("xqlessona") && said.contains("xqlessonb"),
+        "{said}"
+    );
+    assert!(!said.contains("xqlessonc"), "{said}");
+}

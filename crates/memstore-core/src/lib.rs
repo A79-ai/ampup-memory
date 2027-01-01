@@ -7424,6 +7424,8 @@ struct PendingCommit {
     landing: Option<late::Writing>,
     /// When it began, as the forgets of its org are told from it ([`forgets`]).
     began: Option<i64>,
+    /// Whose words what it writes was drawn from, where its episodes don't say ([`Store::commit_drawn_from`]).
+    people: Arc<[String]>,
     /// Its room under the deployment cap, counted once this commit lands and given back if it fails.
     capped: Option<workspace::CapReservation>,
     /// Its room under its workspace's caps, held until it settles.
@@ -7452,7 +7454,7 @@ impl PendingCommit {
     fn names(&self) -> forgets::Names<'_> {
         forgets::Names {
             actor: &self.actor,
-            people: &[],
+            people: &self.people,
             episodes: &self.episodes,
             facts: &self.facts,
         }
@@ -9396,7 +9398,39 @@ impl Store {
         episodes: &[Episode],
         facts: &[Fact],
     ) -> Result<String> {
-        self.commit_on(scope, MAIN, actor, episodes, facts).await
+        self.commit_drawn_from(scope, actor, episodes, facts, &[])
+            .await
+    }
+
+    /// [`Store::commit`] of what was drawn from what `people` said, where nothing in them names whom: one someone
+    /// of them was forgotten since it began is refused, as one in their name is ([`forgets`]).
+    pub async fn commit_drawn_from(
+        &self,
+        scope: &Scope,
+        actor: &str,
+        episodes: &[Episode],
+        facts: &[Fact],
+        people: &[String],
+    ) -> Result<String> {
+        episode_types::check_stored(episodes)?;
+        let id = self
+            .commit_shared_full(
+                scope,
+                MAIN,
+                actor,
+                episodes.into(),
+                facts,
+                &[],
+                &[],
+                None,
+                false,
+                None,
+                Why::Unsaid,
+                people.into(),
+            )
+            .await?;
+        self.content_written(scope);
+        Ok(id)
     }
 
     /// Commits `episodes` on main, with `narrowed` (episodes main holds that `actor`, their author, forgets, as
@@ -9626,6 +9660,7 @@ impl Store {
                 true,
                 None,
                 Why::Unsaid,
+                [].into(),
             )
             .await?;
         self.content_written(scope);
@@ -9698,6 +9733,7 @@ impl Store {
                 false,
                 arrived,
                 Why::Unsaid,
+                [].into(),
             )
             .await;
         match committed {
@@ -10416,6 +10452,7 @@ impl Store {
             false,
             None,
             Why::Unsaid,
+            [].into(),
         )
         .await
     }
@@ -10440,6 +10477,7 @@ impl Store {
             false,
             None,
             why,
+            [].into(),
         )
         .await
     }
@@ -10460,6 +10498,7 @@ impl Store {
         leave_if_gone: bool,
         arrived: Option<Arrival>,
         why: Why,
+        people: Arc<[String]>,
     ) -> Result<String> {
         let episodes: &[Episode] = &shared;
         // The work that wrote a record made it: a job later run for the record (its extraction) links its trace
@@ -10542,6 +10581,7 @@ impl Store {
                     .and_then(|a| Some(a.landing.as_ref()?.writing())),
                 arrived,
                 began: self.place(),
+                people,
             });
             (!std::mem::replace(&mut g.leading, true), g.signs.clone())
         };
@@ -17723,6 +17763,7 @@ impl Store {
             false,
             arrived,
             Why::Unsaid,
+            [].into(),
         )
         .await?;
         Ok(())

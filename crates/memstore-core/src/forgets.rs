@@ -40,7 +40,7 @@ pub enum Begun {
 pub(crate) struct Names<'a> {
     /// The ledger's actor.
     pub(crate) actor: &'a str,
-    /// Others it writes for: a log row's askers.
+    /// Others it writes for, or drew what it writes from: a log row's askers, those whose sessions a lesson is learned from.
     pub(crate) people: &'a [String],
     pub(crate) episodes: &'a [Episode],
     pub(crate) facts: &'a [Fact],
@@ -175,6 +175,28 @@ impl Store {
             Begun::At(at) => Some(at),
             Begun::Round(t) => self.stood_at(t),
         }
+    }
+
+    /// `pass`, which starts here and saves in `scope` what it draws from what people said
+    /// ([`Store::commit_drawn_from`]): refused once one of them is forgotten after this. What it reads may be as old as
+    /// a read here may be ([`Store::hard_staleness`]), so it began that long ago. Someone whose forget was over before
+    /// that and who is back since is read as anyone is. A directory that can't be read stops it, to be tried again.
+    pub async fn drawing<T>(
+        &self,
+        scope: &Scope,
+        pass: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let mut began = crate::log_org::begun();
+        if scope.org_name().is_some() {
+            let stands = self.directory().await?.last_at;
+            let asked = match began {
+                Some(Begun::At(at)) => at,
+                _ => stands,
+            };
+            let read = self.now() - self.hard_staleness().as_micros() as i64;
+            began = Some(Begun::At(asked.min(read)));
+        }
+        crate::log_org::since(began, pass).await
     }
 
     /// Whether `user`'s forget in `org` was not over at `began`, or nothing says when that was.
