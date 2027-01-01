@@ -15680,6 +15680,7 @@ async fn directory_change(
                 &as_member(who, org),
                 &schema,
                 breaking,
+                &[],
             )
             .await
             .map_err(refused)?;

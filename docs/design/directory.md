@@ -415,7 +415,8 @@ though they are invited again before it lands; one begun once they are back is s
   reader of a record a platform sent, and the authors of the records its facts cite. A cited record that is gone counts
   as theirs. Those whose sessions a lesson is learned from, or whose notes and facts are shared with their team, are said
   beside the commit (`Store::commit_drawn_from`) and written nowhere. The sources of a compiled skill count as
-  cited, and one of them gone refuses it whoever took it away (`Store::commit_compiled`).
+  cited, and one of them gone refuses it whoever took it away (`Store::commit_compiled`), as do
+  the records a grown schema was drafted from (`Store::set_schema_drawn_from`).
 - **A server that has read neither the forget nor the new invitation** (`Store::directory_lag`) lets the person in by
   the older directory, so a save sent after both may be refused there once. Sent again, it lands.
 - **A directory that can't be read:** the write fails, to be sent again. It is never let through unchecked. Writes to

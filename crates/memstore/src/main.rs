@@ -1797,7 +1797,7 @@ async fn schema_set(
         }
         let who = memstore::Principal::new("cli", &[]);
         let (made, review) =
-            schema_change::propose(store, &sc, &branch, &who, &s, how.breaking).await?;
+            schema_change::propose(store, &sc, &branch, &who, &s, how.breaking, &[]).await?;
         let p = &review.proposal;
         let owners: Vec<&str> = p.required_owners.iter().map(String::as_str).collect();
         println!(
@@ -1861,7 +1861,7 @@ async fn schema_set(
         );
         return Ok(());
     }
-    let (id, made) = schema_change::stage(store, &sc, branch, "cli", &s).await?;
+    let (id, made) = schema_change::stage(store, &sc, branch, "cli", &s, &[]).await?;
     println!(
         "{scope} on {branch}{} now uses schema {} (commit {id})",
         if made { " (made from main)" } else { "" },

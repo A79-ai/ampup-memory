@@ -16,7 +16,8 @@
 //! publishes it, and what extraction reads next is offered the new types. Where none has an owner it is set on main,
 //! as an admin's change would be.
 //!
-//! At most one change is proposed a day, none while an earlier
+//! Nothing is set or proposed where one of the episodes it was drafted from is gone by then, or its author forgotten:
+//! the next pass drafts from those that are left. At most one change is proposed a day, none while an earlier
 //! one waits for review, and the model is asked again only once another type or predicate is backed.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -138,7 +139,10 @@ pub async fn grow(store: &Store, scope: &Scope, ex: &Extractor, misses: &[Miss])
     if !on(store, scope).await {
         return;
     }
-    if let Err(e) = grow_on(store, scope, ex, misses).await {
+    if let Err(e) = store
+        .drawing(scope, grow_on(store, scope, ex, misses))
+        .await
+    {
         eprintln!("schema growth {scope}: {e:#}");
     }
 }
@@ -332,10 +336,14 @@ async fn draft_and_propose(
         }
     }
     let keys: Vec<String> = keys.into_iter().collect();
+    // Every episode that backs what the model was offered, those it was shown among them.
+    let rests_on: BTreeSet<&String> = found.values().flat_map(|(_, eps)| eps).collect();
+    let rests_on: Vec<String> = rests_on.into_iter().cloned().collect();
     let branch = if crate::schema_change::owned(store, scope).await? {
         let branch = format!("schema/grown-{}", &hash(added.join(",").as_bytes())[..12]);
         let (_, review) =
-            crate::schema_change::propose(store, scope, &branch, &ours, &grown, false).await?;
+            crate::schema_change::propose(store, scope, &branch, &ours, &grown, false, &rests_on)
+                .await?;
         eprintln!(
             "schema growth {scope}: proposed schema {} v{} on branch {branch} to its owners (proposal {}): {}",
             grown.name,
@@ -346,7 +354,7 @@ async fn draft_and_propose(
         branch
     } else {
         store
-            .set_schema(scope, MAIN, PROPOSER, &grown, false)
+            .set_schema_drawn_from(scope, MAIN, PROPOSER, &grown, false, &rests_on)
             .await?;
         eprintln!(
             "schema growth {scope}: no entity has an owner, so schema {} v{} is set on main: {}",

@@ -130,6 +130,14 @@ pub fn refused_for_good(e: &anyhow::Error) -> Option<&'static str> {
 /// A write that holds something of someone forgotten since it began ([`crate::forgets`]), to whoever else sent it.
 pub(crate) const NAMES_FORGOTTEN: &str = "nothing was saved: someone this is from was removed from this org while it was being saved. Send it again";
 
+/// A write drawn from a record that is gone by now ([`crate::Store::set_schema_drawn_from`]).
+pub(crate) const SOURCE_GONE: &str =
+    "nothing was saved: a record this was written from was deleted while it was being saved";
+
+/// A write drawn from records that couldn't be looked up again.
+pub(crate) const SOURCES_NOT_CHECKED: &str =
+    "nothing was saved: the records this was written from couldn't be read just now. Send it again";
+
 /// A write that couldn't be checked against the forgets of its org ([`crate::forgets`]).
 pub(crate) const NOT_CHECKED: &str =
     "nothing was saved: who is in this org couldn't be read just now. Send it again";

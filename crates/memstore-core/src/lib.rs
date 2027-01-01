@@ -8912,6 +8912,21 @@ impl Store {
         schema: &schema::Schema,
         allow_breaking: bool,
     ) -> Result<String> {
+        self.set_schema_drawn_from(scope, branch, actor, schema, allow_breaking, &[])
+            .await
+    }
+
+    /// [`Store::set_schema`] of one drafted from the episodes `rests_on`: not set where one of them is gone from the
+    /// ledger it lands on, or its author was forgotten since this began ([`Store::drawing`]).
+    pub async fn set_schema_drawn_from(
+        &self,
+        scope: &Scope,
+        branch: &str,
+        actor: &str,
+        schema: &schema::Schema,
+        allow_breaking: bool,
+        rests_on: &[String],
+    ) -> Result<String> {
         not_held(branch)?;
         schema.check()?;
         self.ensure_scope(scope).await?;
@@ -8936,10 +8951,9 @@ impl Store {
         )
         .await?;
         let branch_name = branch.to_string();
-        self.append_ledger(&id, scope, branch, actor, &move |l: &Ledger| {
-            Ok(l.heads(&branch_name))
-        })
-        .await?;
+        let heads = move |l: &Ledger| Ok(l.heads(&branch_name));
+        self.append_ledger_resting_on(&id, scope, branch, actor, &[], &[], rests_on, &heads)
+            .await?;
         // Rebuild the cached visibility now, so this store's next write is checked against it.
         self.visibility(scope, branch).await?;
         Ok(id)
@@ -11473,20 +11487,30 @@ impl Store {
         r
     }
 
-    /// Asks the [`Check`]s of `s`, a scope's, of its tables as they are now, for its `ledger`, read before this was
+    /// What main of `scope` holds and its deletes, of its tables as they are now, for its `ledger`, read before this was
     /// called: a forget's or a delete's rows are written before its ledger row, so what is read here holds every one
     /// the ledger names. One that lands later moves the ledger.
-    async fn check_scope(&self, s: &mut ScopeChecks<'_>, ledger: &Arc<Ledger>) -> Result<()> {
-        let ns = s.scope.namespace();
+    async fn as_it_stands(
+        &self,
+        scope: &Scope,
+        ledger: &Ledger,
+    ) -> Result<(Arc<Vis>, Arc<Vec<RecordBatch>>)> {
+        let ns = scope.namespace();
         let (_, retractions) = tokio::try_join!(
             self.side_rows_now(&ns, EPISODES),
             self.side_rows_now(&ns, RETRACTIONS)
         )?;
-        let vis = self.visibility(s.scope, MAIN).await?;
+        let vis = self.visibility(scope, MAIN).await?;
         anyhow::ensure!(
             vis.ledger_print.0 >= ledger.rows.len(),
             "the state read is older than the ledger"
         );
+        Ok((vis, retractions))
+    }
+
+    /// Asks the [`Check`]s of `s`, a scope's, of it as it stands at `ledger` ([`Store::as_it_stands`]).
+    async fn check_scope(&self, s: &mut ScopeChecks<'_>, ledger: &Arc<Ledger>) -> Result<()> {
+        let (vis, retractions) = self.as_it_stands(s.scope, ledger).await?;
         for c in &mut s.commits {
             let of: HashSet<&str> = c.episodes.iter().map(|e| e.source.as_str()).collect();
             let deletes = last_deletes(&deletes_in(&retractions, |s| of.contains(s)), ledger);
@@ -12896,6 +12920,33 @@ impl Store {
         episodes: &[Episode],
         parents_of: &(dyn Fn(&Ledger) -> Result<Vec<String>> + Send + Sync),
     ) -> Result<()> {
+        self.append_ledger_resting_on(
+            commit_id,
+            scope,
+            branch,
+            actor,
+            people,
+            episodes,
+            &[],
+            parents_of,
+        )
+        .await
+    }
+
+    /// [`Store::append_ledger_for`] of a commit written from the episodes `rests_on` of main: refused too where one of
+    /// those is gone from it.
+    #[allow(clippy::too_many_arguments)]
+    async fn append_ledger_resting_on(
+        &self,
+        commit_id: &str,
+        scope: &Scope,
+        branch: &str,
+        actor: &str,
+        people: &[String],
+        episodes: &[Episode],
+        rests_on: &[String],
+        parents_of: &(dyn Fn(&Ledger) -> Result<Vec<String>> + Send + Sync),
+    ) -> Result<()> {
         let _writes = RequestWrites::to(scope);
         let began = self.place();
         let names = forgets::Names {
@@ -12903,29 +12954,42 @@ impl Store {
             people,
             episodes,
             facts: &[],
-            rests_on: &[],
+            rests_on,
         };
         let ns = scope.namespace();
         let started = Instant::now();
         for attempt in 0u32.. {
             let snap = self.ledger_now().await?;
+            let ledger = self.ledger_at(&ns, &snap.rows).await;
             let mut unread = false;
             let refused = self.refused_for_forgotten(scope, &snap.rows, began, names, &mut unread);
-            if let Some(why) = Box::pin(refused).await {
+            let mut refused = Box::pin(refused).await;
+            if refused.is_none() && !rests_on.is_empty() {
+                refused = match Box::pin(self.as_it_stands(scope, &ledger)).await {
+                    Ok((vis, _)) => rests_on
+                        .iter()
+                        .any(|e| vis.is_taken(e) || !vis.knows_episode(e))
+                        .then_some(retry::SOURCE_GONE),
+                    Err(e) => {
+                        eprintln!("a write to {scope} not checked against its sources: {e:#}");
+                        Some(retry::SOURCES_NOT_CHECKED)
+                    }
+                };
+            }
+            if let Some(why) = refused {
                 let (store, commits) = (
                     self.clone(),
                     [(commit_id.to_string(), Arc::<[Episode]>::from(episodes))],
                 );
                 let taken = tokio::spawn(loops::carry(async move {
                     // Whatever is committed so writes rows in one of these.
-                    let tables = [EPISODES, QA_LOG, FEEDBACK, QUOTES, RETRACTIONS];
+                    let tables = [EPISODES, QA_LOG, FEEDBACK, QUOTES, RETRACTIONS, SCHEMAS];
                     let had = usize::from(commits[0].1.is_empty());
                     Box::pin(store.take_back_commits(&ns, &commits, &tables[had..])).await;
                 }));
                 let _ = taken.await;
                 return Err(retry::heard(anyhow::anyhow!(why)));
             }
-            let ledger = self.ledger_at(&ns, &snap.rows).await;
             let parents = parents_of(&ledger)?;
             if branch == MAIN {
                 self.authorize_publication(scope, commit_id, &parents, &ledger)
