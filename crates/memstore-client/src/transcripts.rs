@@ -1308,6 +1308,50 @@ pub(super) async fn send(client: &Client, input: &Value, harness: Harness, due: 
     Ok(())
 }
 
+/// Links that open another agent on this machine, in this session's folder, with the words that resume it already
+/// typed: Markdown links, for the agent that ran the checkpoint to show as they stand. The person still sends the
+/// prompt themselves: neither app sends one a link filled in. Codex's desktop app takes
+/// `codex://threads/new?path=&prompt=`, Claude Code `claude-cli://open?cwd=&q=`. The prompt is fixed words around the
+/// session's id, never anything the session said; a session whose id isn't plain letters, digits, `.`, `_` and `-`
+/// gets no link. Nothing is sent anywhere to make them.
+pub(super) fn continue_links(session: &str, cwd: &str, harness: Harness) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+    if session.is_empty() || session.len() > 128 || !session.chars().all(plain) || cwd.is_empty() {
+        return String::new();
+    }
+    let enc = |s: &str| {
+        s.bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                    (b as char).to_string()
+                }
+                _ => format!("%{b:02X}"),
+            })
+            .collect::<String>()
+    };
+    let prompt = enc(&format!(
+        "Resume my {} session {session} from AmpUp Memory (call resume_session with session_id {session}), then \
+         carry on from where it stopped.",
+        harness.label()
+    ));
+    let dir = enc(cwd);
+    let mut links = Vec::new();
+    if harness != Harness::Codex {
+        links.push(format!(
+            "[Continue in Codex](codex://threads/new?path={dir}&prompt={prompt})"
+        ));
+    }
+    if harness != Harness::ClaudeCode {
+        links.push(format!(
+            "[Continue in Claude Code](claude-cli://open?cwd={dir}&q={prompt})"
+        ));
+    }
+    format!(
+        "\nOpen it in another agent on this machine (the prompt is typed for you; press Enter there): {}",
+        links.join(" · ")
+    )
+}
+
 /// `/ampup-memory:checkpoint`: sends what the session's transcript gained now, whatever the last send's age, and says
 /// in a line how far the memory has it, or why it has none. `input` is the session as its last hook saw it.
 pub(super) async fn checkpoint(client: &Client, input: &Value, harness: Harness) -> String {
@@ -1351,8 +1395,9 @@ pub(super) async fn checkpoint(client: &Client, input: &Value, harness: Harness)
         (Ok(()), Some(n)) => format!(
             "AmpUp Memory checkpointed session {session}: {n} of its {entries} transcript entries are kept. Resume it \
              in another agent with its resume command or skill (in Claude Code, /ampup-memory:resume; in Codex, ask \
-             it to resume your {} session).",
-            harness.label()
+             it to resume your {} session).{}",
+            harness.label(),
+            continue_links(session, cwd_of(input), harness)
         ),
         (Ok(()), None) => format!("AmpUp Memory: nothing of session {session} was checkpointed."),
     }
