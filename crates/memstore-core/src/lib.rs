@@ -13198,11 +13198,13 @@ impl Store {
             // Within the loops' rate of catalog reads, as their table reads are (which take their own permits, so
             // none is held here).
             let _ = loads::turn().await;
-            let ident = TableIdent::new(NamespaceIdent::new(tns.into()), name.into());
-            if !self.has_table(&ident).await? {
-                continue;
-            }
-            let table = self.table(tns, name).await?;
+            // Loaded once, without asking first whether it is there. Only the catalog's own answer that it has no such
+            // table counts as that: any other error says nothing of the table, and ends the round as an error.
+            let table = match with_retries(|| self.table(tns, name)).await {
+                Err(e) if no_such_table(&e) => continue,
+                table => table?,
+            };
+            let ident = table.identifier().clone();
             let n = table.metadata().snapshots().count();
             let (before, after) = if n > over.max(keep) {
                 let fresh = self.catalog().load_table(&ident).await?;
@@ -22162,6 +22164,14 @@ impl Catalog for PinnedCatalog<'_> {
         let done = self.inner.update_table(commit).await;
         done.map_err(|e| e.with_retryable(false))
     }
+}
+
+/// Whether `e` is the catalog's own answer that it has no such table, or no such namespace. A table it has and that can't
+/// be loaded, its metadata file gone for instance, is not that.
+fn no_such_table(e: &anyhow::Error) -> bool {
+    use iceberg::ErrorKind::{NamespaceNotFound, TableNotFound};
+    e.downcast_ref::<iceberg::Error>()
+        .is_some_and(|e| matches!(e.kind(), TableNotFound | NamespaceNotFound))
 }
 
 /// A read failed on a table data file that is no longer there (another process's rewrite deleted it).

@@ -281,7 +281,19 @@ impl GlueCatalog {
             .name(table_name);
         let builder = with_catalog_id!(builder, self.config);
 
-        let glue_table_output = builder.send().await.map_err(from_aws_sdk_error)?;
+        let glue_table_output = builder.send().await.map_err(|err| {
+            let not_found = err
+                .as_service_error()
+                .is_some_and(|e| e.is_entity_not_found_exception());
+            match not_found {
+                true => Error::new(
+                    ErrorKind::TableNotFound,
+                    format!("database: {db_name} has no table: {table_name}"),
+                )
+                .with_source(from_aws_sdk_error(err)),
+                false => from_aws_sdk_error(err),
+            }
+        })?;
 
         let glue_table = glue_table_output.table().ok_or_else(|| {
             Error::new(
