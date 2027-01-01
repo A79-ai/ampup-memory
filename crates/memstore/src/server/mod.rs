@@ -11107,6 +11107,14 @@ async fn handle(
             ),
             Err(e) => match e.downcast_ref::<ToolError>() {
                 Some(m) => reply(StatusCode::BAD_REQUEST, json!({"error": m.0})),
+                // As over MCP.
+                None if crate::retry::send_again(&e).is_none()
+                    && let Some(r) = not_answering(&e, None) =>
+                {
+                    eprintln!("remember failed: {e:#}");
+                    crate::report::failure("remember", &e);
+                    r
+                }
                 None => {
                     eprintln!("remember failed: {e:#}");
                     crate::report::failure("remember", &e);

@@ -394,7 +394,7 @@ impl Catalog for Counted {
         self.inner.get_namespace(ns).await
     }
     async fn namespace_exists(&self, ns: &NamespaceIdent) -> iceberg::Result<bool> {
-        self.inner.namespace_exists(ns).await
+        self.inner.namespace_exists(ns).await.map_err(unread)
     }
     async fn update_namespace(
         &self,
@@ -407,7 +407,7 @@ impl Catalog for Counted {
         self.inner.drop_namespace(ns).await
     }
     async fn list_tables(&self, ns: &NamespaceIdent) -> iceberg::Result<Vec<TableIdent>> {
-        self.inner.list_tables(ns).await
+        self.inner.list_tables(ns).await.map_err(unread)
     }
     async fn create_table(
         &self,
@@ -462,7 +462,7 @@ async fn answered<T, F: Future<Output = iceberg::Result<T>>>(
 ) -> iceberg::Result<T> {
     for tries_left in [1, 0] {
         if let Ok(r) = tokio::time::timeout(ANSWER_WITHIN, read()).await {
-            return r;
+            return r.map_err(unread);
         }
         eprintln!(
             "memstore: the catalog gave no answer about {table} in {} s: {}",
@@ -478,6 +478,18 @@ async fn answered<T, F: Future<Output = iceberg::Result<T>>>(
         iceberg::ErrorKind::Unexpected,
         format!("connection error: the catalog gave no answer about {table}"),
     ))
+}
+
+/// `e`, of a read from the catalog, worded as a lost connection where the HTTP client got no whole answer, whatever its
+/// own words for why: callers take that for transient ([`crate::retry::is_transient`]). Not of an update, which may have
+/// landed ([`refused_or_unknown`]).
+fn unread(e: iceberg::Error) -> iceberg::Error {
+    // Once: a store made from another's catalog wraps it again.
+    let said = e.to_string().contains("read: connection error");
+    match e.message() == "Failed to execute http request" && !said {
+        true => e.with_context("read", "connection error"),
+        false => e,
+    }
 }
 
 /// How long the catalog has to answer one update of a table ([`answered_update`]): far past the slowest.
