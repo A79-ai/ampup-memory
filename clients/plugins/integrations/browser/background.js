@@ -119,12 +119,18 @@ async function row(path, ...args) {
   return out;
 }
 
-function day(v) {
+function day(v, local = false) {
   if (v === null || v === undefined || v === "") return "";
   // The search answers microseconds since the epoch.
   const d = typeof v === "number" ? new Date(v / 1000) : new Date(v);
-  return isNaN(d.getTime()) ? "" : d.toISOString().slice(0, 10);
+  if (isNaN(d.getTime())) return "";
+  if (!local) return d.toISOString().slice(0, 10);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const dom = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${dom}`;
 }
+
 
 /** A source as a person reads it: `browser:example.com` stays, a server prefix goes. */
 function sourceName(s) {
@@ -156,7 +162,7 @@ async function search(query, k = 8) {
     kind: "passage",
     text: String(p.text || p.title || ""),
     detail: sourceName(p.source),
-    date: day(p.occurred_at),
+        date: day(p.occurred_at, true),
     id: p.episode_id,
   }));
   return { facts: outFacts, passages: outPassages };
