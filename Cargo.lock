@@ -5903,6 +5903,7 @@ dependencies = [
  "lance",
  "lance-core",
  "lance-index",
+ "lance-io",
  "lance-linalg",
  "lance-tokenizer",
  "libc",
