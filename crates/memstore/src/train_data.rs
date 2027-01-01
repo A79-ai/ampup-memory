@@ -43,9 +43,18 @@ pub struct Swept {
     pub elsewhere: usize,
 }
 
-/// Whether anyone the episode was shared with can still read it.
+/// Whether anyone the episode was shared with can still read it: by who may read it now, never its text, which a sweep
+/// would fetch for every episode the log names.
+async fn episode_readable(store: &Store, scope: &Scope, id: &str, acl: &[String]) -> Result<bool> {
+    let now = store.pin(scope, crate::MAIN).await?;
+    Ok(crate::extract::audience_in(scope, acl)
+        .iter()
+        .any(|who| now.can_read_episode(id, who)))
+}
+
+/// Whether anyone the episode was shared with can still read it, and its text is there.
 async fn episode_alive(store: &Store, scope: &Scope, id: &str, acl: &[String]) -> Result<bool> {
-    for who in crate::extract::audience(acl) {
+    for who in crate::extract::audience_in(scope, acl) {
         if store.episode_body(scope, &who, id).await?.is_some() {
             return Ok(true);
         }
@@ -88,22 +97,28 @@ pub async fn sweep_with(
     current: &(dyn Fn() -> Store + Send + Sync),
     org: Option<&str>,
 ) -> Result<Swept> {
+    train_log::clear().await?;
     let mut done = Swept::default();
     // With when each was listed.
     let mut answered: HashMap<Scope, Option<(i64, HashSet<String>)>> = HashMap::new();
     let mut first_unknown: Option<String> = None;
     let mut marks = train_log::SessionMarks::default();
+    let mut records = train_log::Records::default();
+    // The last episode checked, as its readers then: its markers are listed one after another.
+    let mut last: Option<(Scope, String, Vec<String>, bool)> = None;
+    // The readers of the calls whose markers don't say, by role and call: such a call is marked under each thing it read.
+    let mut readers: HashMap<(String, String), Vec<String>> = HashMap::new();
     // Each marker is checked as it is listed and let go: on a large log, reading them all first held every path and
     // marker for longer than the hour between sweeps.
     let mut markers = train_log::markers(org).await?;
-    while let Some(m) = markers.next().await? {
+    while let Some(mut m) = markers.next().await? {
         // Another cell's memory can't be read here (`memstore_core::cell`): its own servers sweep it.
         if !crate::server::cell::mine(&m.scope) {
             done.elsewhere += 1;
             continue;
         }
-        if !train_log::call_exists(&m).await? {
-            train_log::purge_call(&m).await?;
+        if !records.holds(&m).await? {
+            records.purge_marker(&m).await?;
             done.dangling += 1;
             continue;
         }
@@ -114,9 +129,37 @@ pub async fn sweep_with(
             done.purged += 1;
             continue;
         }
+        // No ACL on a marker is not an ACL of nobody: the call's record says whose it was, or it is left alone.
+        if m.kind == "episode" && m.acl.is_empty() {
+            let call = (m.role.clone(), m.call.clone());
+            if !readers.contains_key(&call) {
+                match train_log::call_readers(&m).await {
+                    Ok(acl) => readers.insert(call.clone(), acl),
+                    Err(e) => {
+                        first_unknown.get_or_insert_with(|| format!("{} {}: {e:#}", m.kind, m.id));
+                        done.unknown += 1;
+                        continue;
+                    }
+                };
+            }
+            m.acl = readers[&call].clone();
+        }
         let store = current();
         let alive: Result<bool> = match m.kind.as_str() {
-            "episode" => episode_alive(&store, &m.scope, &m.id, &m.acl).await,
+            "episode" => match &last {
+                Some((scope, id, acl, alive))
+                    if *scope == m.scope && *id == m.id && *acl == m.acl =>
+                {
+                    Ok(*alive)
+                }
+                _ => {
+                    let alive = episode_readable(&store, &m.scope, &m.id, &m.acl).await;
+                    if let Ok(alive) = alive {
+                        last = Some((m.scope.clone(), m.id.clone(), m.acl.clone(), alive));
+                    }
+                    alive
+                }
+            },
             "run" => {
                 if !answered.contains_key(&m.scope) {
                     let listed = crate::now_micros();
@@ -252,18 +295,16 @@ pub async fn export(
             continue;
         }
         let refs = &r["refs"];
-        let acl: Vec<String> = refs["acl"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|a| a.as_str().map(String::from))
-            .collect();
+        let acl = train_log::readers(refs).unwrap_or_default();
+        // One reader's answer isn't another's.
+        let readable = |e: &str| format!("{e} {acl:?}");
         if let Some(e) = refs["episode_id"].as_str() {
-            if !episodes.contains_key(e) {
+            let key = readable(e);
+            if !episodes.contains_key(&key) {
                 let alive = episode_alive(store, scope, e, &acl).await.unwrap_or(false);
-                episodes.insert(e.to_string(), alive);
+                episodes.insert(key.clone(), alive);
             }
-            if !episodes[e] {
+            if !episodes[&key] {
                 skip("what it read is gone");
                 continue;
             }
@@ -276,11 +317,12 @@ pub async fn export(
             .flatten()
             .filter_map(|e| e.as_str())
         {
-            if !episodes.contains_key(e) {
+            let key = readable(e);
+            if !episodes.contains_key(&key) {
                 let alive = episode_alive(store, scope, e, &acl).await.unwrap_or(false);
-                episodes.insert(e.to_string(), alive);
+                episodes.insert(key.clone(), alive);
             }
-            gone |= !episodes[e];
+            gone |= !episodes[&key];
         }
         if gone {
             skip("what it read is gone");

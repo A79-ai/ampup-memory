@@ -117,7 +117,7 @@ Every note learning writes is served to everyone it is learned for; there is no 
 team note is **ratified** is reported, never a condition of serving: `ratified` in `list_advice`, the advice trail,
 `advice_usage` and `/lessons` (the Learned tab), and the evidence line an agent reads with the note. A team note is
 ratified when an org admin ratified it (`/admin {"op": "ratify_advice", "org", "keys"}`; `ratify: false` withdraws
-it, and a learn that writes the note again from other runs drops it), or when it is both:
+it; where the org's `member_decisions` is on, a person whose own session taught it may ratify it too, and a learn that writes the note again from other runs drops it), or when it is both:
 
 - **backed**: outcomes or people's own responses (a rating, a next message, what became of a PR; a reward the
   recorder gave) back its situation's runs: a failure they showed against a success they showed, or successes they
@@ -167,7 +167,8 @@ curl -s localhost:8080/runs/reward -d '{"run_id": "…", "reward": 1, "reason": 
 
 1. **Sort.** Rewarded runs and sessions are sorted, 60 tasks a batch, into a map: category, then situation. Only
    the task text is shown to the model.
-2. **Link.** Each situation is linked to up to three compiled procedures that serve it.
+2. **Link.** Each situation is linked to up to three compiled procedures that serve it. Only new or changed situations are
+   linked again, or all of them when the procedures change.
 3. **Write.** For each situation with at least `--min-wrong` (default 2) runs that went wrong, the learning model
    reads up to 40 of its runs (newest wrong and newest right, at least 10 right when it has them) and the linked
    procedures, and writes one note: *When*, *Steps*, *Pitfalls*, *Evidence*. It is a general procedure and never
@@ -210,7 +211,9 @@ Rules that matter:
   passes, once runs recorded while it learned reach `AMPUP_MEMORY_ADVICE_MIN_NEW` (fewer wait for the timer).
 - **Where it stands.** `/admin {"op": "advice_status", "org", "team"?}` (the org's admins): rewarded runs, how many
   are sorted and how many wait, situations and notes, the learn queued or under way (since when, which pass), what
-  the last one did and skipped (too few runs, too few people, waiting for more runs, idle), and the last error (a
+  the last one did and skipped (each situation counted once, by why: no runs, too few runs, too few people, written
+  by an admin, held, withheld, on trial, unchanged, waiting for more runs, idle, refused...; `unaccounted` is what
+  doesn't add up, and `picked_up_learn_begun_at` says it picked up a learn that was interrupted), and the last error (a
   learn whose server stopped before it finished is said to be interrupted, once the next server doing the
   background writing looks). A queued request the writer gave up on (the model refused it, or it kept failing a few
   tries apart) is under `failed_requests`, by its id, with why. `timer.team` says when the timer learns the team's

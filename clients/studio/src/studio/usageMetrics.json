@@ -10,20 +10,20 @@
     "format": "percent",
     "worst": 0.4,
     "best": 1,
-    "corner": { "name": "Goes well", "gives_way": 1 }
+    "corner": { "gives_way": 2 }
   },
   {
     "id": "kept",
-    "name": "Kept, not undone",
+    "name": "Work kept",
     "what": "How much finished work was merged and stayed.",
-    "how": "Pull requests merged and not undone, out of those merged or closed. One that was reverted, or that broke something a later one fixed, counts as undone. Open ones are left out.",
+    "how": "Pull requests merged and not undone, out of those merged or closed. One that was reverted, or that broke something a later one fixed, counts as undone. Open ones are left out, and one made without an agent counts too.",
     "count": "prs_kept",
     "of": "prs_finished",
     "counts": "{count} of {of} PRs",
     "format": "percent",
     "worst": 0.3,
     "best": 1,
-    "corner": { "name": "Work that lands" }
+    "corner": {}
   },
   {
     "id": "green",
@@ -37,11 +37,11 @@
     "format": "percent",
     "worst": 0.2,
     "best": 1,
-    "corner": { "name": "Right first time" }
+    "corner": {}
   },
   {
     "id": "rounds",
-    "name": "Review rounds per PR",
+    "name": "Few review rounds",
     "what": "How much back and forth a pull request took.",
     "how": "Reviews by people that asked for changes, divided by the merged pull requests GitHub reported reviews for.",
     "count": "change_requests",
@@ -51,25 +51,25 @@
     "format": "number.1",
     "worst": 3.2,
     "best": 0,
-    "corner": { "name": "Easy to review", "unit": "rounds" }
+    "corner": { "unit": "a PR", "gives_way": 1 }
   },
   {
     "id": "perPr",
-    "name": "List price per merged PR",
+    "name": "Cost per PR",
     "what": "What the tokens behind each merged pull request would cost at public prices.",
-    "how": "The list price of all tokens in the period, divided by the pull requests merged. Work that led to no pull request is in it. It isn't a bill.",
+    "how": "The list price of all tokens in the period, divided by the pull requests they merged, made with an agent or not. Work that led to no pull request is in it. It isn't a bill.",
     "count": "spend_known",
     "of": "prs_merged_spend_known",
     "counts": "{count} over {of} PRs",
     "missing": { "fact": "prs_merged", "say": "Cost not known" },
     "format": "dollars",
-    "worst": 230,
-    "best": 10,
-    "corner": { "name": "Good value", "unit": "a PR" }
+    "worst": 100,
+    "best": 5,
+    "corner": {}
   },
   {
     "id": "errors",
-    "name": "Failed tool calls",
+    "name": "Few failed calls",
     "what": "How often a tool the agent called failed, such as a command that ended in an error.",
     "how": "Failed calls, out of all calls in the sessions that report failures.",
     "count": "tool_calls_failed",
@@ -79,11 +79,11 @@
     "format": "percent.1",
     "worst": 0.115,
     "best": 0,
-    "corner": { "name": "Clean runs", "unit": "fail" }
+    "corner": {}
   },
   {
     "id": "stepped",
-    "name": "Stepped in per session",
+    "name": "Few step-ins",
     "what": "How often the person had to step in on the agent.",
     "how": "Requests they corrected, times they stopped it and messages sent while it was working, divided by the sessions that record these.",
     "count": "times_stepped_in",
@@ -92,11 +92,11 @@
     "format": "number.2",
     "worst": 4,
     "best": 0,
-    "corner": { "name": "Runs unaided", "unit": "fixes" }
+    "corner": { "unit": "a session" }
   },
   {
     "id": "again",
-    "name": "Repeated lookups",
+    "name": "Few repeat lookups",
     "what": "How often the agent looked up something it had already looked up.",
     "how": "File reads and searches made with exactly the same input earlier in the same session, out of all of them.",
     "count": "lookups_repeated",
@@ -106,6 +106,6 @@
     "format": "percent",
     "worst": 0.25,
     "best": 0,
-    "corner": { "name": "Remembers", "unit": "repeated", "gives_way": 2 }
+    "corner": { "gives_way": 3 }
   }
 ]

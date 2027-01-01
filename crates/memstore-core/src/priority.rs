@@ -137,6 +137,9 @@ static HEAVY: Semaphore = Semaphore::const_new(1);
 /// stream of them delays the job, never stops it.
 const MOST_COMMIT_WAIT: Duration = Duration::from_secs(10);
 
+/// How often a wait for a heavy turn says it still waits.
+const HEAVY_LOOK: Duration = Duration::from_secs(60);
+
 /// Turns heavy jobs waited for since the last [`report`]: how many waited, and how long in all.
 static HEAVY_WAITED: Mutex<(u64, Duration)> = Mutex::new((0, Duration::ZERO));
 
@@ -151,7 +154,15 @@ pub struct HeavyTurn(#[allow(dead_code)] SemaphorePermit<'static>);
 pub async fn heavy_turn() -> HeavyTurn {
     let started = Instant::now();
     // Never closed, so acquire can't fail.
-    let permit = HEAVY.acquire().await.unwrap();
+    let mut turn = std::pin::pin!(HEAVY.acquire());
+    let permit = loop {
+        match tokio::time::timeout(HEAVY_LOOK, turn.as_mut()).await {
+            Ok(permit) => break permit.unwrap(),
+            // Another's job runs, for however long it takes: one that got stuck is seen as its own loop's
+            // ([`crate::loops`]), not as this one's.
+            Err(_) => crate::loops::moved(),
+        }
+    };
     let until = tokio::time::Instant::now() + MOST_COMMIT_WAIT;
     loop {
         let done = COMMITS_DONE.notified();

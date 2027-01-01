@@ -16,6 +16,9 @@
       { "hooks": [ { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/ampup-memory-client\" hook stop", "timeout": 15 } ] },
       { "hooks": [ { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/ampup-memory-client\" hook stop-away", "asyncRewake": true, "timeout": 3600 } ] }
     ],
+    "StopFailure": [
+      { "matcher": "rate_limit", "hooks": [ { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/ampup-memory-client\" hook stop-failure", "timeout": 15 } ] }
+    ],
     "PreCompact": [
       { "hooks": [ { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/ampup-memory-client\" hook session-end", "timeout": 15 } ] }
     ],

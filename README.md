@@ -214,7 +214,7 @@ AMPUP_MEMORY_LLM=claude ampup-memory serve --local --background   # data in ~/.a
 
 # Index your Claude Code sessions (~/.claude/projects, the last 30 days)
 ampup-memory-client index --estimate   # how many sessions and tokens it would take; changes nothing
-ampup-memory-client index --open       # send them, and open Memory Replay in your browser
+ampup-memory-client index --open       # say what goes where, ask, send them, and open Memory Replay in your browser
 
 # Open the UI
 ampup-memory studio                    # opens http://127.0.0.1:8080/studio/

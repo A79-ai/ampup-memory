@@ -557,6 +557,7 @@ impl Decider {
             }
             progress.enter("response_headers");
             let res = req.send().await.context("decisions request")?;
+            crate::loops::moved();
             let status = res.status();
             progress.last_status = Some(status.as_u16());
             progress.enter("response_body");

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 // A view's options (a tab, a window, a row opened, a filter) ride in the link after the view, as a query in the
 // hash: `#/not-answered?days=7&open=<entry>`. The view's own segments are URI-encoded, so a bare `?` only ever starts the
@@ -92,30 +92,41 @@ export function useChoice<T extends string | number>(
   return [value, useCallback((v: T) => set(String(v)), [set])];
 }
 
+/** What `useStickyOptions` puts back on the link as it is now: nothing where it names any of `keys`, or none is kept. */
+function putBack(store: string, keys: readonly string[]): Record<string, string> | null {
+  const p = optionsOf(location.hash);
+  if (keys.some((k) => p.has(k))) return null;
+  let kept: Record<string, unknown> = {};
+  try {
+    kept = JSON.parse(localStorage.getItem(store) ?? "{}") as Record<string, unknown>;
+  } catch {
+    kept = {};
+  }
+  const put = Object.fromEntries(keys.flatMap((k) => (typeof kept[k] === "string" && kept[k] ? [[k, kept[k] as string]] : [])));
+  return Object.keys(put).length ? put : null;
+}
+
 /**
  * Options a reader's choice of keeps between visits (a list's filters): kept in the browser under `store` as the link
  * holds them, and put back on the link when a view opens naming none of them. A link that names any of them is
  * followed as it is (a shared link shows what it was shared with). Clearing them all clears what is kept.
+ *
+ * Answers whether the link holds what the page opens on: false only while what is kept is still to be put back on it, so
+ * a list isn't read by the link's defaults first and then again by the reader's own.
  */
-export function useStickyOptions(store: string, keys: readonly string[]) {
+export function useStickyOptions(store: string, keys: readonly string[]): boolean {
   const hash = useSyncExternalStore(subscribe, readHash);
+  const [ready, setReady] = useState(() => !putBack(store, keys));
   // Put back what is kept when the page opens, or is moved to, on a link naming none of them. A choice on the page
   // (`setOptions`) is never undone so, nor is Reset to default, which leaves nothing kept.
   useEffect(() => {
     const back = () => {
       if (settingOptions) return;
-      const p = optionsOf(location.hash);
-      if (keys.some((k) => p.has(k))) return;
-      let kept: Record<string, unknown> = {};
-      try {
-        kept = JSON.parse(localStorage.getItem(store) ?? "{}") as Record<string, unknown>;
-      } catch {
-        kept = {};
-      }
-      const put = Object.fromEntries(keys.flatMap((k) => (typeof kept[k] === "string" && kept[k] ? [[k, kept[k] as string]] : [])));
-      if (Object.keys(put).length) setOptions(put);
+      const put = putBack(store, keys);
+      if (put) setOptions(put);
     };
     back();
+    setReady(true);
     addEventListener("hashchange", back);
     addEventListener("popstate", back);
     addEventListener(NAVIGATE, back);
@@ -141,6 +152,7 @@ export function useStickyOptions(store: string, keys: readonly string[]) {
       // A browser that keeps nothing (private, full) still filters; the choice just isn't kept.
     }
   }, [hash, store, keys]);
+  return ready;
 }
 
 /** An on/off option. */

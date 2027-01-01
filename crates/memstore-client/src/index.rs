@@ -8,16 +8,20 @@
 //!    same file read, command run, error hit, lookup (a web page, a search, another MCP server's tool), search of the
 //!    code or sub-agent question. Its cost is what the tool returned again (characters ÷ 4), once; the five steps
 //!    after an error rank which errors come first but are counted only as themselves. Quick checks (`git status`, `ls`, `pwd`, ...) are no repeat.
-//! 3. Remember: each session the hooks didn't already keep (their context names no `AmpUp Memory session:`) is ended
-//!    into the memory as the hooks would have ended it (`end_session` under the harness's own session id: the
-//!    server opens it by that name, and a session sent before is found again, never twice), so the memory extracts
+//! 3. Remember: each session this memory never had ([`settle`] asks it, by id) is ended into it as the hooks would
+//!    have ended it (`end_session` under the harness's own session id: the server opens it by that name, and a
+//!    session sent before is found again, never twice), so the memory extracts
 //!    from it and learns advice from how it went, dated when it happened (its first entry's time, `occurred_at`). Not
 //!    with `AMPUP_MEMORY_CAPTURE=off`, nor `--report-only`.
+//!    First the person sees where it goes ([`going`]: the org, and each repository's sessions and skills) and leaves
+//!    out what they like (`--skip-repos`): `--estimate` says it, and at a terminal the run asks before it sends.
 //!    Then the skills of the projects those sessions ran in (each checkout's `.claude/skills/<name>/SKILL.md`, still on
-//!    this machine) are imported as the team's, read by everyone in the org, as `skills push --share org` imports
-//!    them (a member updates only those they imported, an admin any). Never one the memory wrote there (the team's) nor AmpUp Memory's own. The person's own
+//!    this machine) are imported, only where the person says who reads them (`--project-skills me`, `org`,
+//!    `group:<g>`; a member updates only those they imported, an admin any). Never one the memory wrote there (the
+//!    team's) nor AmpUp Memory's own. The person's own
 //!    skills (`~/.claude/skills`) are only listed by `--estimate`, each new to the memory or not, and imported only
 //!    when named (`--personal-skills`), read by them alone unless they share them (`--share org`, `--share group:<g>`).
+//!    Neither takes a skill from who reads it already ([`import`]).
 //! 4. Ask: the repeats get no note any more (the page lists them, with what they cost). A model is asked three
 //!    things instead ([`insights`]), only where the page is written (`--open`, `--report-only`: what they write is
 //!    shown nowhere else) and not with `--notes 0`: the advice other teams' agents could use in the person's own
@@ -71,14 +75,18 @@ pub struct Options {
     pub notes_with: NotesWith,
     /// Say what it would read, send and spend, and do nothing.
     pub estimate: bool,
-    /// With `estimate`: the sessions and tokens alone, telling and asking the server nothing (a sign-in's offer to
-    /// index, before the person has said yes).
+    /// With `estimate`: the sessions and tokens alone, telling the console nothing and asking the server only which of
+    /// the sessions it had, by id (a sign-in's offer to index, before the person has said yes).
     pub local: bool,
     /// The person's own skills (`~/.claude/skills`) to import, by folder name (`all`: every one listed): none unless
     /// named.
     pub personal_skills: Vec<String>,
     /// Who reads those: `me`, `org` or `group:<name>`.
     pub share: String,
+    /// Who reads the skills of the projects the sessions ran in, imported only where this says.
+    pub project_skills: Option<String>,
+    /// Repositories left out, with their sessions and skills, by the name [`going`] lists them under.
+    pub skip_repos: Vec<String>,
     /// Write the report and open it in the browser: with `send` off it is written too. Only a run that writes it
     /// asks a model for its advice, fact tables and connector questions.
     pub open: bool,
@@ -186,13 +194,16 @@ struct Session {
     start: f64,
     prompts: usize,
     calls: Vec<Call>,
-    /// The hooks kept it already: their context is in its transcript.
-    kept: bool,
-    /// What `end_session` takes for it (its trace, task, outcome and when it happened), for one the hooks didn't
-    /// keep: worked out as it is read, so no session's transcript is held past its reading.
+    /// What becomes of it: [`settle`] says, but for one too short to keep.
+    stand: Stand,
+    /// The memory's own ids for it, from the lines the hooks wrote in its transcript ([`hook_ids`]): it ran with AmpUp
+    /// Memory on, in this org or another.
+    marks: BTreeSet<String>,
+    /// Written to in the last [`IN_USE`]: it may still go on.
+    fresh: bool,
+    /// What `end_session` takes for it (its trace, task, outcome and when it happened), held only until [`settle`]
+    /// says it isn't sent.
     end: Option<Value>,
-    /// Too short to keep ([`too_short`]): nothing to learn from, never sent.
-    short: bool,
     /// The top of the checkout it ran in, while it is still on this machine: where its project's skills are.
     root: Option<PathBuf>,
     /// The names its MCP servers gave themselves, by server id, where one did ([`server_names`]).
@@ -201,6 +212,28 @@ struct Session {
     /// before it ([`feedback_candidates`]), redacted.
     replies: Vec<(String, String)>,
 }
+
+/// What an index does with a session.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Stand {
+    /// This memory never had it.
+    Send,
+    /// This memory has it, from the hooks or an earlier index.
+    Kept,
+    /// This memory had it and keeps nothing of it (forgotten, discarded), or it ran here with saving off.
+    NotKept,
+    /// Too short to keep ([`too_short`]): nothing to learn from.
+    Short,
+    /// This very session, or one still being written: sent now, the rest of it would never be.
+    InUse,
+}
+
+fn count(sessions: &[Session], stand: Stand) -> usize {
+    sessions.iter().filter(|s| s.stand == stand).count()
+}
+
+/// How long ago a transcript was last written for its session to count as over.
+const IN_USE: f64 = 120.0;
 
 /// A session too short to keep: under [`SHORT_TRACE`] characters of conversation in all (opened and left, a slash
 /// command), or one ask, no tool call and under [`SHORT_ASK`] (a quick question and its answer).
@@ -225,6 +258,11 @@ struct Repeat<'a> {
 }
 
 impl Repeat<'_> {
+    /// How many times it was done again: once in each session after the first.
+    fn times(&self) -> usize {
+        self.sessions.len() - 1
+    }
+
     /// What the sessions after the first paid for it again.
     fn respent(&self) -> u64 {
         self.sessions.iter().skip(1).map(|s| s.1).sum()
@@ -254,6 +292,23 @@ pub async fn run(opts: Options) -> Result<()> {
         .filter_map(|f| read_session(f, since))
         .collect();
     sessions.sort_by(|a, b| a.start.total_cmp(&b.start));
+    if !sessions.is_empty() && !opts.skip_repos.is_empty() {
+        let repos: BTreeSet<&str> = sessions.iter().map(|s| s.repo.as_str()).collect();
+        // A name that matches nothing is a repository the person meant to keep back: stop, rather than send it.
+        if let Some(r) = opts.skip_repos.iter().find(|r| !repos.contains(r.as_str())) {
+            bail!(
+                "--skip-repos {r}: no session of the last {} days ran in a repository of that name, so nothing was \
+                 sent. There are: {}",
+                opts.days,
+                Vec::from_iter(repos).join(", ")
+            );
+        }
+        sessions.retain(|s| !opts.skip_repos.contains(&s.repo));
+        if sessions.is_empty() {
+            println!("Every repository is left out (--skip-repos): nothing to index.");
+            return Ok(());
+        }
+    }
     // A forked or branched session's file starts with a copy of the conversation it came from, the same tool calls
     // by the same ids: those are counted once, in the first session that made them, never as a repeat of themselves.
     let mut seen: HashSet<String> = HashSet::new();
@@ -270,11 +325,7 @@ pub async fn run(opts: Options) -> Result<()> {
         return Ok(());
     }
     let client = Client::from_env(Duration::from_secs(60));
-    // Sent by an earlier index: no hooks' line marks them in their transcripts.
-    let sent = sent_before(&client);
-    for s in &mut sessions {
-        s.kept |= sent.contains(&s.id);
-    }
+    settle(&client, &mut sessions, &opts).await?;
     let repeats = repeats(&sessions);
     eprintln!(
         "{} sessions, {} tool calls, {} things repeated across sessions",
@@ -287,26 +338,28 @@ pub async fn run(opts: Options) -> Result<()> {
         say_estimate(&sessions, &opts);
         return Ok(());
     }
+    let going = going(&client, &sessions, &opts);
+    if !opts.estimate
+        && opts.send
+        && crate::settings::CAPTURE.get()
+        && (count(&sessions, Stand::Send) > 0 || opts.project_skills.is_some() || excerpts(&opts))
+        && crate::client::confirm(&format!("{going}Send these? [y/N] "), false)? == Some(false)
+    {
+        println!("Nothing was sent.");
+        return Ok(());
+    }
     let mut console = Console::of(&client).await;
     if opts.estimate {
         console.run = say_estimate(&sessions, &opts);
+        if opts.send {
+            print!("{going}");
+        }
         say_personal_skills(&client).await;
         console.tell("estimated", Value::Null).await;
         return Ok(());
     }
     {
-        let here = std::env::var("CLAUDE_CODE_SESSION_ID").unwrap_or_default();
-        let (kept, short) = (
-            sessions.iter().filter(|s| s.kept).count(),
-            sessions.iter().filter(|s| !s.kept && s.short).count(),
-        );
-        console.run = json!({
-            "days": opts.days,
-            "found": sessions.len(),
-            "toSend": sessions.iter().filter(|s| !s.kept && !s.short && s.id != here).count(),
-            "kept": kept,
-            "short": short,
-        });
+        console.run = counts(&sessions, opts.days);
     }
     // What the memory holds already, before anything is sent: each connector's sources, how far back they go.
     let held = holdings(&client, since).await;
@@ -327,9 +380,9 @@ pub async fn run(opts: Options) -> Result<()> {
         },
     };
     let held = coverage(held, &sessions, &indexed, since);
-    // The skills of the projects these sessions ran in, imported as the team's, where the sessions were sent.
+    // The skills of the projects these sessions ran in, where the sessions were sent and the person said who reads them.
     let skills = match &indexed.skipped {
-        None => Some(save_skills(&client, &sessions).await),
+        None => Some(save_skills(&client, &sessions, opts.project_skills.as_deref()).await),
         Some(_) => None,
     };
     // The person's own skills, only those they chose to import.
@@ -407,7 +460,7 @@ pub async fn run(opts: Options) -> Result<()> {
             "sent": indexed.sent,
             "failed": indexed.failed,
             "replay": {
-                "repeats": repeats.len(),
+                "repeats": repeats.iter().map(Repeat::times).sum::<usize>(),
                 "tokens": data["respent_tokens"].as_u64().unwrap_or(0),
                 // Per kind (files re-read, commands re-run, ...): counts alone, never what was read or run.
                 "kinds": KINDS
@@ -416,7 +469,7 @@ pub async fn run(opts: Options) -> Result<()> {
                         let mine = repeats.iter().filter(|r| r.kind == *k);
                         json!({
                             "kind": k,
-                            "repeats": mine.clone().map(|r| r.sessions.len() - 1).sum::<usize>(),
+                            "repeats": mine.clone().map(Repeat::times).sum::<usize>(),
                             "tokens": mine.map(Repeat::respent).sum::<u64>(),
                         })
                     })
@@ -497,11 +550,12 @@ pub async fn run(opts: Options) -> Result<()> {
         Some(why) => println!("Not sent to the memory ({why})."),
         None => println!(
             "Sent to the memory at {}: {} sessions ({} were there already, kept by the hooks or an earlier index; {} too \
-             short to keep{}).",
+             short to keep{}{}).",
             indexed.server,
             indexed.sent,
             indexed.already,
             indexed.short,
+            left_out(indexed.not_kept, indexed.in_use),
             match (indexed.failed, &indexed.error) {
                 (0, _) => String::new(),
                 (n, Some(e)) => format!("; {n} not sent: {e}"),
@@ -643,7 +697,7 @@ fn read_session(path: &Path, since: f64) -> Option<Session> {
     // session's file is mostly what else Claude Code keeps (request records, attachments, snapshots), and is never
     // held whole.
     use std::io::BufRead as _;
-    let mut kept = false;
+    let mut marks = BTreeSet::new();
     // A transcript with an owner entry was run by a program on the person's account (`claude -p`, an SDK harness);
     // with one ask and no more, it is a headless run, whatever entrypoint it claims.
     let mut owned = false;
@@ -654,7 +708,9 @@ fn read_session(path: &Path, since: f64) -> Option<Session> {
     let mut servers = HashMap::new();
     for line in std::io::BufReader::new(std::fs::File::open(path).ok()?).lines() {
         let line = line.ok()?;
-        kept |= line.contains("AmpUp Memory session: ");
+        if line.contains(MARK) {
+            marks.extend(hook_ids(&line));
+        }
         owned |= line.contains("\"type\":\"session-owner\"");
         by_person |= line.contains("\"turnOrigin\":\"human\"");
         by_sdk |= line.contains("\"turnOrigin\":\"sdk\"");
@@ -663,7 +719,14 @@ fn read_session(path: &Path, since: f64) -> Option<Session> {
         {
             server_names(&v["attachment"], &mut servers);
         }
-        if line.contains("\"type\":\"user\"") || line.contains("\"type\":\"assistant\"") {
+        if [
+            "\"type\":\"user\"",
+            "\"type\":\"assistant\"",
+            "\"type\":\"queued_command\"",
+        ]
+        .iter()
+        .any(|t| line.contains(t))
+        {
             text.push_str(&line);
             text.push('\n');
         }
@@ -717,12 +780,19 @@ fn read_session(path: &Path, since: f64) -> Option<Session> {
     }
     let short = too_short(seg.prompts.len(), seg.calls, &seg.trace);
     let replies = feedback_candidates(&seg.replies);
-    let end = (!kept && !short).then(|| {
-        let mut args = json!({"session_id": id, "harness": Harness::ClaudeCode.name(), "transcript": seg.trace,
+    let end = (!short).then(|| {
+        // The conversation it is, as the hooks name it: resumed with them on, it goes on as one.
+        let mut args = json!({"session_id": id, "thread": id, "harness": Harness::ClaudeCode.name(),
+                              "transcript": seg.trace,
                               "occurred_at": (start * 1e6) as i64});
         // The repository it ran in, as the hooks name it: the skills it loaded are that repository's, and what is
-        // learned from it lands on that repository's entity. A checkout gone since says none.
-        if let Some(r) = super::github_slug(&json!({ "cwd": cwd })) {
+        // learned from it lands on that repository's entity. One not on GitHub goes by its name alone, as the hooks
+        // open a session with. A checkout gone since says none, and so does a session with no folder recorded: an empty
+        // one would be read as the folder `index` runs in.
+        let at = json!({ "cwd": home });
+        if !home.is_empty()
+            && let Some(r) = super::github_slug(&at).or_else(|| super::git_repo(&at))
+        {
             args["repo"] = json!(r);
         }
         if let Some(t) = seg.prompts.first() {
@@ -746,24 +816,161 @@ fn read_session(path: &Path, since: f64) -> Option<Session> {
         start,
         prompts: seg.prompts.len(),
         calls,
-        kept,
+        stand: if short { Stand::Short } else { Stand::Send },
+        marks,
+        fresh: path
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| secs(t) > unix_now() - IN_USE),
         end,
-        short,
         root,
         servers,
         replies,
     })
 }
 
+/// How the line the hooks give a session's agent starts, before the memory's id for the session.
+const MARK: &str = "AmpUp Memory session: ";
+
+/// The ids in transcript entry `line` that a hook of ours wrote: those its context has a line starting with ([`MARK`]).
+/// The same words anywhere else (a file read, a message quoting another session) say nothing of this one.
+fn hook_ids(line: &str) -> Vec<String> {
+    let Ok(v) = serde_json::from_str::<Value>(line) else {
+        return vec![];
+    };
+    let said = &v["attachment"];
+    if said["type"] != "hook_additional_context" {
+        return vec![];
+    }
+    let texts: Vec<&str> = match &said["content"] {
+        Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
+        c => c.as_str().into_iter().collect(),
+    };
+    texts
+        .iter()
+        .flat_map(|t| t.lines())
+        .filter_map(|l| l.strip_prefix(MARK)?.split_whitespace().next())
+        .map(String::from)
+        .collect()
+}
+
+/// Says what becomes of each session ([`Stand`]), by what this memory (its org, for this person) had of it: asked by
+/// id, never by what a transcript says, which names no org. Where it can't be asked (nobody signed in, a server from
+/// before `sessions_had`) or can't tell all (`erases`), a session the hooks marked counts as kept; where it doesn't answer, nothing is sent.
+async fn settle(client: &Client, sessions: &mut [Session], opts: &Options) -> Result<()> {
+    let mut had: HashMap<String, bool> = HashMap::new();
+    // Whether the hooks' mark says a session is kept, for want of an answer.
+    let mut by_mark = client.unsigned_remote();
+    let ids: Vec<&String> = sessions
+        .iter()
+        .filter(|_| !by_mark)
+        .flat_map(|s| std::iter::once(&s.id).chain(&s.marks))
+        .collect();
+    if by_mark {
+        eprintln!(
+            "Nobody is signed in to {}, so which sessions it has isn't known: those that ran with AmpUp Memory on count \
+             as kept.",
+            client.url
+        );
+    }
+    for some in ids.chunks(1000) {
+        let ask = json!({"op": "sessions_had", "harness": Harness::ClaudeCode.name(), "ids": some});
+        match client.post("/browse", &ask).await {
+            Ok(v) => {
+                if v["erases"] == true && !by_mark {
+                    eprintln!(
+                        "{} erases what people forget, so it can't tell those sessions from ones it never had: those \
+                         that ran with AmpUp Memory on count as kept.",
+                        client.url
+                    );
+                    by_mark = true;
+                }
+                for (key, kept) in [("kept", true), ("not_kept", false)] {
+                    for id in v[key].as_array().into_iter().flatten() {
+                        had.insert(id.as_str().unwrap_or_default().into(), kept);
+                    }
+                }
+            }
+            Err(e) => {
+                let old = format!("{e:#}").contains("unknown op");
+                if !old && opts.send && crate::settings::CAPTURE.get() {
+                    return Err(e.context(
+                        "couldn't check which sessions the memory has, so nothing was sent: run it again",
+                    ));
+                }
+                eprintln!(
+                    "Which sessions {} has isn't known ({}): those that ran with AmpUp Memory on count as kept.",
+                    client.url,
+                    if old {
+                        "it is older than this client".into()
+                    } else {
+                        format!("{e:#}")
+                    }
+                );
+                by_mark = true;
+                break;
+            }
+        }
+    }
+    let here = std::env::var("CLAUDE_CODE_SESSION_ID").ok();
+    let (sent, unsaved) = (sent_before(client), unsaved());
+    for s in sessions {
+        let of: Vec<bool> = std::iter::once(&s.id)
+            .chain(&s.marks)
+            .filter_map(|id| had.get(id).copied())
+            .collect();
+        s.stand = match s.stand {
+            _ if of.contains(&true) => Stand::Kept,
+            _ if !of.is_empty() || unsaved.contains(&s.id) => Stand::NotKept,
+            Stand::Short => Stand::Short,
+            _ if by_mark && (sent.contains(&s.id) || !s.marks.is_empty()) => Stand::Kept,
+            // Sent from here once, and this memory has nothing of it now: deleted since.
+            _ if sent.contains(&s.id) => Stand::NotKept,
+            _ if s.fresh || here.as_ref() == Some(&s.id) => Stand::InUse,
+            _ => Stand::Send,
+        };
+        if s.stand != Stand::Send {
+            s.end = None;
+        }
+    }
+    Ok(())
+}
+
+/// The sessions that ran here with `AMPUP_MEMORY_CAPTURE=off`, one id a line ([`mark_unsaved`]).
+fn unsaved_file() -> PathBuf {
+    crate::client::config_dir().join("indexed").join("unsaved")
+}
+
+fn unsaved() -> HashSet<String> {
+    ids_in(&unsaved_file())
+}
+
+/// Lists session `id` as run with saving off: its transcript looks like any other's, and an index into an org it
+/// didn't run in would send it.
+pub(crate) fn mark_unsaved(id: &str) {
+    if !id.is_empty() && !unsaved().contains(id) {
+        add_id(&unsaved_file(), id);
+    }
+}
+
 /// The `SKILL.md` files of the projects `sessions` ran in (each checkout's `.claude/skills`, the checkout still on this
-/// machine), each as `<repo>/.claude/skills/<name>/SKILL.md` with its text: a project's own skills, never one the
-/// memory wrote there (the team's, which carry [`super::team_skills::MARK`]) nor AmpUp Memory's own.
-fn project_skills(sessions: &[Session]) -> Vec<(String, String)> {
-    let roots: std::collections::BTreeSet<&PathBuf> =
-        sessions.iter().filter_map(|s| s.root.as_ref()).collect();
+/// machine), each as `<repo>/.claude/skills/<name>/SKILL.md` with its text, once a repository however many checkouts it
+/// has: a project's own skills, never one the memory wrote there (the team's, which carry
+/// [`super::team_skills::MARK`]) nor AmpUp Memory's own, nor the person's own ([`personal_skills`]), which a session run
+/// in their home directory has there too.
+fn project_skills<'a>(sessions: impl IntoIterator<Item = &'a Session>) -> Vec<(String, String)> {
+    let roots: BTreeSet<(&PathBuf, &str)> = sessions
+        .into_iter()
+        .filter_map(|s| Some((s.root.as_ref()?, s.repo.as_str())))
+        .collect();
+    let personal = super::team_skills::skills_dir().and_then(|d| d.canonicalize().ok());
+    let mut seen = HashSet::new();
     let mut out = vec![];
-    for root in roots {
+    for (root, name) in roots {
         let dir = root.join(".claude").join("skills");
+        if personal.is_some() && dir.canonicalize().ok() == personal {
+            continue;
+        }
         let Ok(found) = crate::skills::found(&dir) else {
             continue;
         };
@@ -783,30 +990,179 @@ fn project_skills(sessions: &[Session]) -> Vec<(String, String)> {
             {
                 continue;
             }
-            out.push((format!("{repo}/.claude/skills/{shown}"), body));
+            if seen.insert((name, shown.clone())) {
+                out.push((format!("{repo}/.claude/skills/{shown}"), body));
+            }
         }
     }
     out
 }
 
-/// Imports the skills of the projects `sessions` ran in ([`project_skills`]) as the team's (`skills push`'s import,
-/// which only the memory's admins may make): the line that says what came of it. Never fails the run.
-async fn save_skills(client: &Client, sessions: &[Session]) -> String {
+/// The run's counts for the console: `found` is what the other three add up to.
+fn counts(sessions: &[Session], days: u64) -> Value {
+    let (send, kept, short) = (
+        count(sessions, Stand::Send),
+        count(sessions, Stand::Kept),
+        count(sessions, Stand::Short),
+    );
+    json!({"days": days, "found": send + kept + short, "toSend": send, "kept": kept, "short": short})
+}
+
+/// The sessions neither sent, kept nor too short, for the end of a line of those: none said where there are none.
+fn left_out(not_kept: usize, in_use: usize) -> String {
+    let mut out = String::new();
+    if not_kept > 0 {
+        out.push_str(&format!("; {not_kept} left out as forgotten or not saved"));
+    }
+    if in_use > 0 {
+        out.push_str(&format!("; {in_use} still in use, to index another time"));
+    }
+    out
+}
+
+/// Whether the memory's server is sent parts of the sessions, kept already or not, to write the page from ([`insights`]).
+fn excerpts(opts: &Options) -> bool {
+    opts.open && opts.notes > 0 && opts.notes_with == NotesWith::Memory
+}
+
+/// Where a run goes and what of it, for the person to say yes to: the org and its server, each repository with the
+/// sessions it would send and the skills its `.claude/skills` has, the most sessions first, and who would read those.
+fn going(client: &Client, sessions: &[Session], opts: &Options) -> String {
+    let mut by: BTreeMap<&str, Vec<&Session>> = BTreeMap::new();
+    for s in sessions {
+        by.entry(&s.repo).or_default().push(s);
+    }
+    let mut repos: Vec<(usize, usize, &str)> = by
+        .into_iter()
+        .map(|(repo, of)| {
+            let skills = project_skills(of.iter().copied()).len();
+            (
+                of.iter().filter(|s| s.stand == Stand::Send).count(),
+                skills,
+                repo,
+            )
+        })
+        .filter(|(send, skills, _)| send + skills > 0)
+        .collect();
+    repos.sort_by_key(|r| std::cmp::Reverse((r.0, r.1)));
+    let org = match (client.org.as_deref(), client.team.as_deref()) {
+        (Some(o), Some(t)) => format!("org {o}, team {t}, at "),
+        (Some(o), None) => format!("org {o} at "),
+        (None, _) => String::new(),
+    };
+    let mut out = format!("Goes to: {org}{}\n", client.url);
+    for (send, skills, repo) in &repos {
+        out.push_str(&format!(
+            "  {repo}: {send} sessions, {skills} project skills\n"
+        ));
+    }
+    let marked = sessions
+        .iter()
+        .filter(|s| s.stand == Stand::Send && !s.marks.is_empty())
+        .count();
+    if marked > 0 {
+        out.push_str(&format!(
+            "{marked} of these ran with AmpUp Memory on, but this org doesn't have them. If you turned saving off for \
+             any, they will be sent too.\n"
+        ));
+    }
+    if repos.iter().any(|r| r.1 > 0) {
+        out.push_str(&match &opts.project_skills {
+            Some(who) => format!("Project skills: read by {}.\n", crate::skills::readers(who)),
+            None => "Project skills: none is imported unless you say who reads them (--project-skills me, org or \
+                     group:<name>).\n"
+                .into(),
+        });
+    }
+    if repos.len() > 1 {
+        out.push_str(
+            "To leave some out, run this again with --skip-repos and their names (--skip-repos a,b).\n",
+        );
+    }
+    if excerpts(opts) {
+        out.push_str(
+            "Memory Replay: Claude on this server reads your messages that read as corrections, and samples of your \
+             costly connector calls, secrets blanked (--notes 0: none).\n",
+        );
+    }
+    out
+}
+
+/// Imports `files` read by whom `share` says, but for the person's skills more people read already, which it names
+/// instead: an import sets who reads every version of a skill, so it would take those from everyone else. An index is
+/// never asked for that; `skills push` narrows one on purpose.
+async fn import(
+    client: &Client,
+    files: Vec<(String, String)>,
+    share: &str,
+) -> Result<(crate::skills::Imported, Vec<String>)> {
+    let there = match share {
+        "org" => vec![],
+        _ => client
+            .post("/skills/review", &json!({"op": "imported"}))
+            .await?["skills"]
+            .as_array()
+            .context("the memory didn't say which skills it has")?
+            .clone(),
+    };
+    let (mut rest, mut left) = (vec![], vec![]);
+    'files: for (path, body) in files {
+        let name = crate::skills::import_name(&path, &body).unwrap_or_default();
+        for s in there.iter().filter(|s| s["name"] == name.as_str()) {
+            let s = client
+                .post("/skills/review", &json!({"op": "get", "skill": s["key"]}))
+                .await?;
+            // Another person's isn't this import's to change: theirs is kept beside it.
+            if s["may_share"] != false && s["share"] != "me" && s["share"] != share {
+                left.push(name);
+                continue 'files;
+            }
+        }
+        rest.push((path, body));
+    }
+    let done = crate::skills::import(client, rest, false, share).await?;
+    Ok((done, left))
+}
+
+/// What an import's line says of the skills [`import`] left out, and how the person narrows one all the same.
+fn left_as_they_are(left: &[String], share: &str) -> String {
+    match left {
+        [] => String::new(),
+        _ => format!(
+            "; {} left as they are, as more people read them already ({}): to narrow one for everyone, \
+             `ampup-memory-client skills push <its folder> --share {share}`",
+            left.len(),
+            left.join(", ")
+        ),
+    }
+}
+
+/// Imports the skills of the projects `sessions` ran in ([`project_skills`]), read by whom `share` says and only where
+/// it says: the line that says what came of it. Never fails the run.
+async fn save_skills(client: &Client, sessions: &[Session], share: Option<&str>) -> String {
     let files = project_skills(sessions);
     if files.is_empty() {
         return "none in these projects' .claude/skills".into();
     }
     let found = files.len();
+    let Some(share) = share else {
+        return format!(
+            "{found} found in these projects' .claude/skills, none imported (--project-skills me, org or group:<name> \
+             imports them)"
+        );
+    };
     // One the memory has already from a connected repository (the project's own, connected), or compiled, is skipped:
     // that one is the team's already.
-    match crate::skills::import(client, files, false, "org").await {
-        Ok(done) => {
+    match import(client, files, share).await {
+        Ok((done, left)) => {
             let mut line = format!(
-                "{found} found in these projects' .claude/skills: {} imported as the team's, {} updated, {} unchanged",
+                "{found} found in these projects' .claude/skills: {} imported, {} updated, {} unchanged; read by {}",
                 done.imported.len(),
                 done.updated.len(),
-                done.unchanged.len()
+                done.unchanged.len(),
+                crate::skills::readers(done.share.as_deref().unwrap_or(share))
             );
+            line.push_str(&left_as_they_are(&left, share));
             if !done.skipped.is_empty() {
                 line.push_str(&format!(
                     ", {} skipped as the memory's already (from a connected repository, or compiled)",
@@ -874,13 +1230,18 @@ async fn say_personal_skills(client: &Client) {
                     .collect()
             })
         });
-    let names = |l: &[&str]| l.join(", ");
+    let names = |l: &[&(String, String, String)]| -> String {
+        l.iter()
+            .map(|s| s.0.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     match held {
         Some(held) => {
-            let (there, new): (Vec<&str>, Vec<&str>) = mine
-                .iter()
-                .map(|(n, _, _)| n.as_str())
-                .partition(|n| held.contains(*n));
+            // The memory's name for one is its file's, which its folder's may differ from.
+            let (there, new): (Vec<_>, Vec<_>) = mine.iter().partition(|(_, shown, body)| {
+                crate::skills::import_name(shown, body).is_some_and(|n| held.contains(&n))
+            });
             println!(
                 "Your skills in ~/.claude/skills: {} not in the memory yet ({}); {} it has a skill of that name already{}. \
                  None is imported unless you choose it (--personal-skills).",
@@ -899,7 +1260,7 @@ async fn say_personal_skills(client: &Client) {
             );
         }
         None => {
-            let all: Vec<&str> = mine.iter().map(|(n, _, _)| n.as_str()).collect();
+            let all: Vec<_> = mine.iter().collect();
             println!(
                 "Your skills in ~/.claude/skills: {} ({}). None is imported unless you choose it (--personal-skills).",
                 all.len(),
@@ -926,8 +1287,8 @@ async fn save_personal_skills(client: &Client, chosen: &[String], share: &str) -
         .collect();
     let mut line = match files.is_empty() {
         true => "none imported".to_string(),
-        false => match crate::skills::import(client, files, false, share).await {
-            Ok(done) => {
+        false => match import(client, files, share).await {
+            Ok((done, left)) => {
                 let mut l = format!(
                     "{} imported, {} updated, {} unchanged; read by {}",
                     done.imported.len(),
@@ -935,6 +1296,7 @@ async fn save_personal_skills(client: &Client, chosen: &[String], share: &str) -
                     done.unchanged.len(),
                     crate::skills::readers(done.share.as_deref().unwrap_or(share))
                 );
+                l.push_str(&left_as_they_are(&left, share));
                 if !done.skipped.is_empty() {
                     let s: Vec<&str> = done.skipped.iter().map(|(p, _)| p.as_str()).collect();
                     l.push_str(&format!(
@@ -1502,13 +1864,8 @@ const ADVICE_MAX: usize = 12;
 /// show), and what the memory reads of the sessions sent (on the memory's own account, whoever writes them). About
 /// four characters a token.
 fn say_estimate(sessions: &[Session], opts: &Options) -> Value {
-    let here = std::env::var("CLAUDE_CODE_SESSION_ID").unwrap_or_default();
-    let todo: Vec<&Session> = sessions
-        .iter()
-        .filter(|s| !s.kept && !s.short && s.id != here)
-        .collect();
-    let short_n = sessions.iter().filter(|s| !s.kept && s.short).count();
-    let sent_chars: usize = todo
+    // Only those to send have one still ([`settle`]).
+    let sent_chars: usize = sessions
         .iter()
         .filter_map(|s| s.end.as_ref())
         .map(|e| e["transcript"].as_str().map_or(0, str::len))
@@ -1553,12 +1910,16 @@ fn say_estimate(sessions: &[Session], opts: &Options) -> Value {
         NotesWith::Claude => "your own Claude Code (your sign-in, your plan)",
     };
     println!(
-        "Last {} days: {} Claude Code sessions. Would send {} to the memory ({} kept already, {} too short to keep).",
+        "Last {} days: {} Claude Code sessions. Would send {} to the memory ({} kept already, {} too short to keep{}).",
         opts.days,
         sessions.len(),
-        todo.len(),
-        sessions.iter().filter(|s| s.kept).count(),
-        short_n
+        count(sessions, Stand::Send),
+        count(sessions, Stand::Kept),
+        count(sessions, Stand::Short),
+        left_out(
+            count(sessions, Stand::NotKept),
+            count(sessions, Stand::InUse)
+        )
     );
     let read = match opts.send {
         true => format!(
@@ -1578,18 +1939,13 @@ fn say_estimate(sessions: &[Session], opts: &Options) -> Value {
     }
     println!("Estimate only: no session was sent and no model was asked.");
     let (model_in, model_out) = asks.map_or((0, 0), |a| (a.0, a.1));
-    json!({
-        "days": opts.days,
-        "found": sessions.len(),
-        "toSend": todo.len(),
-        "kept": sessions.iter().filter(|s| s.kept).count(),
-        "short": short_n,
-        // What the model is asked (`modelIn`) and writes back (`modelOut`, the estimate from the answers' shapes
-        // above, not measured), 0 where no model would be asked. `notesIn`/`notesOut` repeat them for consoles from
-        // before `modelIn`: drop them once the console reads `modelIn`.
-        "tokens": {"read": sent_chars as u64 / 4, "modelIn": model_in, "modelOut": model_out,
-                   "notesIn": model_in, "notesOut": model_out},
-    })
+    let mut run = counts(sessions, opts.days);
+    // What the model is asked (`modelIn`) and writes back (`modelOut`, the estimate from the answers' shapes above, not
+    // measured), 0 where no model would be asked. `notesIn`/`notesOut` repeat them for consoles from before `modelIn`:
+    // drop them once the console reads `modelIn`.
+    run["tokens"] = json!({"read": sent_chars as u64 / 4, "modelIn": model_in, "modelOut": model_out,
+                           "notesIn": model_in, "notesOut": model_out});
+    run
 }
 
 /// The org's console, told how a backfill is going so its first-run page can show the estimate and the progress
@@ -1716,6 +2072,10 @@ struct Indexed {
     already: usize,
     /// Too short to keep ([`too_short`]), not sent.
     short: usize,
+    /// Had here before and not kept, not sent ([`Stand::NotKept`]).
+    not_kept: usize,
+    /// Still going on, not sent ([`Stand::InUse`]).
+    in_use: usize,
     failed: usize,
     error: Option<String>,
     /// Why nothing was sent.
@@ -1739,11 +2099,10 @@ const SEND_DOWN_FOR: Duration = Duration::from_secs(15 * 60);
 /// Sessions in a row the server refused before [`send`] stops: it refuses them all.
 const SEND_GIVE_UP: usize = 20;
 
-/// Where the sessions an index sent to this memory (its server, org, team and scope) are listed, one id a line: a
-/// session sent that way has no hooks' line in its transcript, so without the list every later run (and its
-/// estimate) counts it to send again. Never cleared: a session the person forgot in the memory isn't sent again;
-/// removing the file sends them all again.
-fn sent_file(client: &Client) -> PathBuf {
+/// Where the sessions an index sent to this memory (its server, org, team and scope, for `person`; none before they
+/// were told apart) are listed, one id a line. The memory says which it had ([`settle`]); this says it of one deleted
+/// there for good since, and where the memory can't say. Never cleared: a session the person forgot isn't sent again.
+fn sent_file(client: &Client, person: Option<&str>) -> PathBuf {
     use sha2::{Digest, Sha256};
     let to = [
         Some(client.url.as_str()),
@@ -1751,7 +2110,10 @@ fn sent_file(client: &Client) -> PathBuf {
         client.team.as_deref(),
         client.scope.as_deref(),
     ]
+    .into_iter()
+    .chain(person.map(Some))
     .map(Option::unwrap_or_default)
+    .collect::<Vec<_>>()
     .join("\n");
     let name: String = Sha256::digest(to.as_bytes())[..16]
         .iter()
@@ -1760,9 +2122,22 @@ fn sent_file(client: &Client) -> PathBuf {
     crate::client::config_dir().join("indexed").join(name)
 }
 
+/// Who is signed in to this memory here.
+fn person(client: &Client) -> Option<String> {
+    crate::init::signed_in_as(&client.url, client.org.as_deref()?)
+}
+
 /// The sessions an earlier index sent to this memory ([`sent_file`]).
 fn sent_before(client: &Client) -> HashSet<String> {
-    std::fs::read_to_string(sent_file(client))
+    let mut sent = ids_in(&sent_file(client, None));
+    if let Some(p) = person(client) {
+        sent.extend(ids_in(&sent_file(client, Some(&p))));
+    }
+    sent
+}
+
+fn ids_in(file: &Path) -> HashSet<String> {
+    std::fs::read_to_string(file)
         .unwrap_or_default()
         .lines()
         .map(String::from)
@@ -1772,22 +2147,24 @@ fn sent_before(client: &Client) -> HashSet<String> {
 /// Lists the session `args` ended as sent to this memory ([`sent_file`]). A failed write only means the next run
 /// sends it again, which the server answers as there already.
 fn mark_sent(client: &Client, args: &Value) {
+    if let Some(id) = args["session_id"].as_str() {
+        add_id(&sent_file(client, person(client).as_deref()), id);
+    }
+}
+
+fn add_id(file: &Path, id: &str) {
     use std::io::Write as _;
-    let Some(id) = args["session_id"].as_str() else {
-        return;
-    };
-    let file = sent_file(client);
     if let Some(dir) = file.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
     let _ = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&file)
+        .open(file)
         .and_then(|mut f| writeln!(f, "{id}"));
 }
 
-/// Ends each session the hooks didn't keep into the memory, as the hooks would have at its end, [`SENDING`] at a
+/// Ends each session the memory never had into it, as the hooks would have at its end, [`SENDING`] at a
 /// time. A slow or lost answer is tried again; while the server answers nothing, its sessions wait their turn again
 /// and the sending pauses. Only the day's most, the server answering nothing for [`SEND_DOWN_FOR`], or
 /// [`SEND_GIVE_UP`] refusals in a row stop it.
@@ -1804,16 +2181,13 @@ async fn send(client: &Client, sessions: &[Session], console: &Console) -> Index
         ));
         return done;
     }
-    // The session this runs in is the hooks' to end.
-    let here = std::env::var("CLAUDE_CODE_SESSION_ID").unwrap_or_default();
-    let mut todo: std::collections::VecDeque<Value> = sessions
-        .iter()
-        .filter(|s| !s.kept && s.id != here && !s.short)
-        .filter_map(|s| s.end.clone())
-        .collect();
-    done.short = sessions.iter().filter(|s| !s.kept && s.short).count();
-    done.already = sessions.len() - todo.len() - done.short;
-    let (total, before) = (todo.len(), done.already);
+    let mut todo: std::collections::VecDeque<Value> =
+        sessions.iter().filter_map(|s| s.end.clone()).collect();
+    done.short = count(sessions, Stand::Short);
+    done.already = count(sessions, Stand::Kept);
+    done.not_kept = count(sessions, Stand::NotKept);
+    done.in_use = count(sessions, Stand::InUse);
+    let (total, before) = (todo.len(), done.already + done.not_kept);
     let client = std::sync::Arc::new(Client::from_env(SEND_WAIT));
     let mut flying = tokio::task::JoinSet::new();
     let (mut refused, mut stopped) = (0, false);
@@ -1859,14 +2233,21 @@ async fn send(client: &Client, sessions: &[Session], console: &Console) -> Index
             }
         };
         match r {
-            Ok(_) => {
-                done.sent += 1;
+            Ok(said) => {
+                // Forgotten since it was asked: the server took it and kept nothing.
+                match said.contains("\"forgotten\":true") {
+                    true => done.not_kept += 1,
+                    false => done.sent += 1,
+                }
                 (refused, down_since) = (0, None);
                 mark_sent(&client, &args);
             }
             // Sent by an earlier index, or by a try of this one whose answer was lost: the server found it ended.
             Err(e) if super::session_gone(&e) || format!("{e:#}").contains("has ended") => {
-                done.already += 1;
+                match format!("{e:#}").contains("isn't kept") {
+                    true => done.not_kept += 1,
+                    false => done.already += 1,
+                }
                 (refused, down_since) = (0, None);
                 mark_sent(&client, &args);
             }
@@ -1897,7 +2278,7 @@ async fn send(client: &Client, sessions: &[Session], console: &Console) -> Index
         }
         eprint!(
             "\rSending sessions to the memory: {}/{total}",
-            done.sent + done.failed + done.already - before
+            done.sent + done.failed + done.already + done.not_kept - before
         );
         if told.elapsed() >= Duration::from_secs(2) {
             told = std::time::Instant::now();
@@ -2032,13 +2413,15 @@ fn coverage(
     let row = connectors.iter().position(|c| c["kind"] == "claude-code");
     let local = json!({
         "on_disk": on_disk,
-        // Kept by the hooks (their context is in the transcript), whether or not this sent the rest.
+        // Kept by the hooks or an earlier index, whether or not this sent the rest.
         "already": match indexed.skipped {
-            Some(_) => sessions.iter().filter(|s| s.kept).count(),
+            Some(_) => count(sessions, Stand::Kept),
             None => indexed.already,
         },
         "sent": indexed.sent,
         "short": indexed.short,
+        "not_kept": indexed.not_kept,
+        "in_use": indexed.in_use,
         "failed": indexed.failed,
         "skipped": indexed.skipped,
     });
@@ -2051,8 +2434,8 @@ fn coverage(
         ),
     }
     if let Some(c) = connectors.iter_mut().find(|c| c["kind"] == "claude-code") {
-        // Every session of the window is there once this sent the rest.
-        if indexed.skipped.is_none() && indexed.failed == 0 {
+        // Every session of the window is there once this sent the rest, but one still going on.
+        if indexed.skipped.is_none() && indexed.failed == 0 && indexed.in_use == 0 {
             c["status"] = json!(if indexed.sent > 0 {
                 "filled"
             } else {
@@ -2116,14 +2499,18 @@ fn say_holdings(held: &Value, days: u64) {
                         l["on_disk"], l["already"]
                     ),
                     None => format!(
-                        "{} sessions on this machine: {} captured already by the hooks as they ended (or an earlier index), {} sent now{}",
+                        "{} sessions on this machine: {} captured already by the hooks as they ended (or an earlier index), {} sent now{}{}",
                         l["on_disk"],
                         l["already"],
                         l["sent"],
                         match l["failed"].as_u64() {
                             Some(0) | None => String::new(),
                             Some(n) => format!(", {n} not sent"),
-                        }
+                        },
+                        left_out(
+                            l["not_kept"].as_u64().unwrap_or(0) as usize,
+                            l["in_use"].as_u64().unwrap_or(0) as usize
+                        )
                     ),
                 }
             }

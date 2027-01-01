@@ -11,20 +11,35 @@
 //!   whether the caller may settle it, a page at a time (`limit`, at most 200; `after`, the last page's `next`)
 //!   with the `total`, and `total_groups` and `total_pairs` beside it; `by: "pair"` lists one per pair instead;
 //!   `view: "rows"` lists each as a list's row shows it (its first two values, shortened, and how many values
-//!   disagree), `view: "count"` answers only the `total`, and `predicate` (with `entity`) one attribute's;
+//!   disagree), `view: "count"` answers only the `total`, and `predicate` (with `entity`) one attribute's. Where no
+//!   model reads the scope for facts any more ([`crate::extract::model_reads_in`]), one whose every value a model read
+//!   is left out ([`model_read`]), unless asked for by its `entity`;
 //! - `resolve_conflict` (the thing's owner, or an org admin): keep one fact, or state the value, which ends both.
 //!   What loses is ended, not deleted: history keeps it. The ending cites the engine's record of the resolution (ids
-//!   only), and where the thing is owned it goes through owner review, approved by the one resolving it.
+//!   only), and where the thing is owned it goes through owner review, approved by the one resolving it. Where the
+//!   org's `member_decisions` is on, a person whose own note is one of the values settles it too, alone ([`party`]);
+//! - `list_resolutions` (a member): what was settled in the last [`REOPEN_DAYS`] days on things nobody owns, that the
+//!   caller may open again: all of it for an org admin, and with `member_decisions` on, for a person, where their own
+//!   note was one of the values and one of the people in it settled it (never what an admin did). Who settled it and when, the values that ended, and what holds now;
+//! - `reopen_conflict` (the same callers): takes a resolution back. Its record is read by no one from then on, so what
+//!   it ended is open again, what it stated is gone, and the two facts are in conflict as they were. Settled alone
+//!   once and opened again, it is an admin's to settle: two people never end each other's value in turns.
 
 use super::*;
 use crate::conflicts;
 use crate::{Episode, Fact, FactId};
+use std::collections::BTreeSet;
 use std::slice::from_ref;
 
 /// The source of a resolution's record ([`crate::episode_types::ENGINE_SOURCES`]: one of reconcile's).
 const RESOLUTION_SOURCE: &str = "reconcile:resolution";
 /// Where resolutions are recorded, `resolutions/<fact>/<fact>`.
 const RESOLUTIONS: &str = "resolutions/";
+
+/// How long after a conflict was settled it may be opened again.
+const REOPEN_DAYS: i64 = 30;
+/// Most resolutions one list answers, the newest first.
+const MAX_RESOLUTIONS: usize = 50;
 
 /// Most facts one check compares, newest first.
 const MAX_CHECKED: usize = 200_000;
@@ -33,6 +48,7 @@ pub(super) async fn handle(
     store: &Store,
     who: &Principal,
     admin: bool,
+    members: bool,
     scope: &Scope,
     req: &Value,
 ) -> Result<Value> {
@@ -55,7 +71,9 @@ pub(super) async fn handle(
             only_admins("check for conflicts")?;
             check(store, who, scope).await
         }
-        "list_conflicts" => list(store, who, admin, scope, req).await,
+        "list_conflicts" => list(store, who, admin, members, scope, req).await,
+        "list_resolutions" => resolutions(store, who, admin, members, scope).await,
+        "reopen_conflict" => reopen(store, who, admin, members, scope, field("resolution")).await,
         "resolve_conflict" => {
             let facts: Vec<&str> = req["facts"]
                 .as_array()
@@ -83,7 +101,17 @@ pub(super) async fn handle(
                 }
             };
             let expires_at = expiry(req)?;
-            resolve(store, who, admin, scope, (a, b), choice, expires_at).await
+            resolve(
+                store,
+                who,
+                admin,
+                members,
+                scope,
+                (a, b),
+                choice,
+                expires_at,
+            )
+            .await
         }
         _ => unreachable!(),
     }
@@ -234,10 +262,12 @@ async fn add_fact(
 async fn check(store: &Store, who: &Principal, scope: &Scope) -> Result<Value> {
     let session = store.pin(scope, MAIN).await?;
     let schema = session.schema();
+    let extracting = crate::extract::model_reads_in(store, scope).await;
     // Every fact the admin may read, valid now: a read of every fact as the Explorer's listings are, so it waits its
     // turn as they do ([`crate::browse::whole_listing_turn`]), and holds each fact shared with the store's decoded
     // rows rather than a copy of every one ([`crate::Session::read_decoded`]).
-    let facts: Vec<Arc<Fact>> = {
+    // Beside them, where no model reads the scope any more, those a model read: two of them are not set in conflict.
+    let (facts, read_by_model): (Vec<Arc<Fact>>, HashSet<FactId>) = {
         // An admin's check is not shed while memory is short (`crate::running::shed`): it runs without a turn then.
         let _turn = crate::browse::whole_listing_turn().await.ok();
         let rows = store.fact_rows(&scope.namespace()).await?;
@@ -246,7 +276,24 @@ async fn check(store: &Store, who: &Principal, scope: &Scope) -> Result<Value> {
             facts.retain(|f| f.valid_to.is_none() && conflicts::one_value(schema.as_deref(), f));
             facts.sort_by(|a, b| (b.valid_from, &b.fact_id).cmp(&(a.valid_from, &a.fact_id)));
             facts.truncate(MAX_CHECKED);
-            facts
+            let read_by_model = match extracting {
+                true => HashSet::new(),
+                false => {
+                    // As the admin reads them: a quote added since is on the fact read, not on its row.
+                    let quoted: HashSet<&FactId> = facts
+                        .iter()
+                        .filter(|f| f.quote.is_some())
+                        .map(|f| &f.fact_id)
+                        .collect();
+                    rows.iter()
+                        .filter(|(c, f)| {
+                            quoted.contains(&f.fact_id) && by_extraction(session.vis(), c)
+                        })
+                        .map(|(_, f)| f.fact_id.clone())
+                        .collect()
+                }
+            };
+            (facts, read_by_model)
         })
     };
     let ids: Vec<String> = facts
@@ -283,6 +330,9 @@ async fn check(store: &Store, who: &Principal, scope: &Scope) -> Result<Value> {
                     continue;
                 };
                 if s1 == s2 || vis.conflicts_of(&old.fact_id).contains(&new.fact_id) {
+                    continue;
+                }
+                if read_by_model.contains(&old.fact_id) && read_by_model.contains(&new.fact_id) {
                     continue;
                 }
                 let key = format!("{}{}/{}", conflicts::PREFIX, old.fact_id, new.fact_id);
@@ -330,6 +380,7 @@ async fn list(
     store: &Store,
     who: &Principal,
     admin: bool,
+    members: bool,
     scope: &Scope,
     req: &Value,
 ) -> Result<Value> {
@@ -359,10 +410,11 @@ async fn list(
     crate::phases::mark("conflicts owners");
     let me = auth::norm_id(who.user());
     let mine = req["mine"] == true;
-    // Only the conflicts on what the caller owns, and they own nothing: none, without reading a fact. Home asks
+    // Only the conflicts the caller settles themselves (on what they own, and with `member_decisions` on, those their
+    // own note is a side of), and they own nothing: none, without reading a fact. Home asks
     // so; the Review page it leads to counts every conflict the caller may read, so those are worked out now in
     // the background and kept for it ([`CONFLICTED`]).
-    if mine && !owners.values().any(|u| *u == me) {
+    if mine && !members && !owners.values().any(|u| *u == me) {
         let (store, who, scope) = (store.clone(), who.clone(), scope.clone());
         tokio::spawn(async move {
             if let Err(e) = conflicted(&store, &who, &scope).await {
@@ -378,6 +430,34 @@ async fn list(
     let vis = session.vis();
     crate::phases::mark("conflicts read");
     let open: HashMap<&FactId, &Fact> = facts.facts.iter().map(|f| (&f.fact_id, &**f)).collect();
+    // The attributes nobody owns whose dispute the caller is a party to ([`party`]).
+    let mut theirs: HashSet<(&str, &str)> = HashSet::new();
+    if members {
+        let mut disputes: HashMap<(&str, &str), Vec<&Fact>> = HashMap::new();
+        for f in open.values() {
+            if !owners.contains_key(f.entity.as_str())
+                && vis
+                    .conflicts_of(&f.fact_id)
+                    .iter()
+                    .any(|o| open.contains_key(o))
+            {
+                disputes
+                    .entry((f.entity.as_str(), f.predicate.as_str()))
+                    .or_default()
+                    .push(f);
+            }
+        }
+        let sources = session
+            .episode_sources(store, who, &cited(disputes.values().flatten().copied()))
+            .await?;
+        let reopened = reopened(vis);
+        theirs = disputes
+            .into_iter()
+            .filter(|(_, fs)| party(vis, &sources, &reopened, fs, &me))
+            .map(|(k, _)| k)
+            .collect();
+        crate::phases::mark("conflicts parties");
+    }
     let entity = req["entity"].as_str().filter(|e| !e.is_empty());
     let predicate = req["predicate"].as_str().filter(|p| !p.is_empty());
     let mut pairs: Vec<(String, &Fact, &Fact)> = vec![];
@@ -385,7 +465,10 @@ async fn list(
         if entity.is_some_and(|e| e != a.entity) || predicate.is_some_and(|p| p != a.predicate) {
             continue;
         }
-        if mine && owners.get(a.entity.as_str()) != Some(&me) {
+        if mine
+            && owners.get(a.entity.as_str()) != Some(&me)
+            && !theirs.contains(&(a.entity.as_str(), a.predicate.as_str()))
+        {
             continue;
         }
         for b in vis.conflicts_of(&a.fact_id) {
@@ -406,6 +489,21 @@ async fn list(
             .join("\u{1f}");
             pairs.push((key, a, b));
         }
+    }
+    // Where no model reads the scope for facts any more, a dispute among what one read is no one's to settle: only
+    // those with a value from elsewhere (a record's field, a person's or an admin's word) are listed. A thing's own
+    // page asks by `entity`, and shows every dispute over it, as reads mark them.
+    let extracting = crate::extract::model_reads_in(store, scope).await;
+    if !extracting && entity.is_none() {
+        let from_elsewhere: HashSet<(&str, &str)> = pairs
+            .iter()
+            .flat_map(|(_, a, b)| [*a, *b])
+            .filter(|f| !facts.read_by_model.contains(&f.fact_id))
+            .map(|f| (f.entity.as_str(), f.predicate.as_str()))
+            .collect();
+        pairs.retain(|(_, a, _)| {
+            from_elsewhere.contains(&(a.entity.as_str(), a.predicate.as_str()))
+        });
     }
     pairs.sort_by(|x, y| x.0.cmp(&y.0));
     // One conflict per thing and attribute, whatever how many values disagree on it: an attribute nine sources
@@ -453,7 +551,7 @@ async fn list(
     let total = listed.len();
     // The Review page's count, and Home's: the number, without a page.
     if view == View::Count {
-        return Ok(json!({"total": total}));
+        return Ok(json!({"total": total, "extracting": extracting}));
     }
     let from = after.map_or(0, |a| listed.partition_point(|p| p.0.as_str() <= a));
     let to = (from + limit).min(total);
@@ -469,7 +567,9 @@ async fn list(
                     "count": sides.len()})
             })
             .collect();
-        return Ok(json!({"conflicts": rows, "total": total, "next": next}));
+        return Ok(
+            json!({"conflicts": rows, "total": total, "next": next, "extracting": extracting}),
+        );
     }
     // Where each side was said, for the page's facts only.
     let eps: Vec<String> = page
@@ -492,14 +592,17 @@ async fn list(
             let owner = owners.get(a.entity.as_str());
             json!({
                 "entity": a.entity, "predicate": a.predicate, "owner": owner,
-                "can_resolve": admin || owner == Some(&me),
+                "can_resolve": admin || owner == Some(&me)
+                    || theirs.contains(&(a.entity.as_str(), a.predicate.as_str())),
                 "facts": sides.iter().map(|f| side(f)).collect::<Vec<_>>(),
                 "pairs": recorded.iter().map(|(a, b)| [&a.fact_id, &b.fact_id]).collect::<Vec<_>>(),
             })
         })
         .collect();
-    Ok(json!({"conflicts": out, "total": total, "next": next,
-        "total_groups": total_groups, "total_pairs": total_pairs}))
+    Ok(
+        json!({"conflicts": out, "total": total, "next": next, "extracting": extracting,
+        "total_groups": total_groups, "total_pairs": total_pairs}),
+    )
 }
 
 /// Each reader's open facts recorded in conflict, by memory state: the Review page's list and count, answered at
@@ -525,13 +628,29 @@ static CONFLICTED: std::sync::LazyLock<crate::kept_answers::Kept<Conflicted>> =
                             crate::fact_rows::fact_heap_bytes(f).div_ceil(Arc::strong_count(f))
                         })
                         .sum::<usize>()
+                    + c.read_by_model.capacity() * std::mem::size_of::<FactId>()
             })
     });
+
+/// Whether a model read `f`, which `commit` wrote, out of a text: extraction's write, with the words it was read
+/// from. Extraction keeps no fact a model gives without them, and what it writes from a record's own fields (a CRM
+/// change, a meeting's title) has none, though the same writer commits it.
+fn model_read(vis: &crate::Vis, commit: &str, f: &Fact) -> bool {
+    f.quote.is_some() && by_extraction(vis, commit)
+}
+
+/// Whether extraction wrote `commit`.
+fn by_extraction(vis: &crate::Vis, commit: &str) -> bool {
+    vis.actor(commit)
+        .is_some_and(|a| a.starts_with("extract:") || a.starts_with("backfill:"))
+}
 
 /// An answer worked out for [`CONFLICTED`].
 struct Conflicted {
     /// The caller's open facts in conflict.
     facts: Vec<Arc<Fact>>,
+    /// Of those, the ones a model read ([`model_read`]).
+    read_by_model: HashSet<FactId>,
     /// Whether the facts table's rows it read are of the snapshot the state it was asked at names
     /// ([`crate::kept_answers::Mark`]) or a later one; true when it read no rows (none in conflict, or through the
     /// index). The state names the snapshot of the table's plan, and the rows held are refreshed apart from it, only
@@ -587,15 +706,15 @@ async fn open_conflicted(
     named: i64,
 ) -> Result<Conflicted> {
     let ns = session.scope().namespace();
-    let (mut facts, caught_up) = match store.holds(&ns, crate::FACTS) {
+    let (mut read, caught_up) = match store.holds(&ns, crate::FACTS) {
         true => from_rows(store, session, who, named).await?,
         false => (from_index(store, session, who).await?, true),
     };
     if conflicts_oracle() {
         let from_index = from_index(store, session, who).await?;
-        let key = |f: &Arc<Fact>| format!("{f:?}");
+        let key = |f: &(bool, Arc<Fact>)| format!("{f:?}");
         let (mut a, mut b): (Vec<String>, Vec<String>) = (
-            facts.iter().map(key).collect(),
+            read.iter().map(key).collect(),
             from_index.iter().map(key).collect(),
         );
         a.sort_unstable();
@@ -606,12 +725,20 @@ async fn open_conflicted(
                 a.len(),
                 b.len()
             );
-            facts = from_index;
+            read = from_index;
         }
     }
     let schema = session.schema();
-    facts.retain(|f| f.valid_to.is_none() && conflicts::one_value(schema.as_deref(), f));
-    Ok(Conflicted { facts, caught_up })
+    read.retain(|(_, f)| f.valid_to.is_none() && conflicts::one_value(schema.as_deref(), f));
+    Ok(Conflicted {
+        read_by_model: read
+            .iter()
+            .filter(|(by_model, _)| *by_model)
+            .map(|(_, f)| f.fact_id.clone())
+            .collect(),
+        facts: read.into_iter().map(|(_, f)| f).collect(),
+        caught_up,
+    })
 }
 
 /// Whether [`open_conflicted`] checks what it read from the facts table's rows against the search index, and serves
@@ -620,30 +747,42 @@ fn conflicts_oracle() -> bool {
     cfg!(debug_assertions)
 }
 
-/// The facts recorded in conflict, open now, that `who` may read, through the search index.
-async fn from_index(store: &Store, session: &Session, who: &Principal) -> Result<Vec<Arc<Fact>>> {
+/// The facts recorded in conflict, open now, that `who` may read, through the search index, each with whether a
+/// model read it ([`model_read`]).
+async fn from_index(
+    store: &Store,
+    session: &Session,
+    who: &Principal,
+) -> Result<Vec<(bool, Arc<Fact>)>> {
+    let vis = session.vis();
     let ids: Vec<String> = session.vis().conflicted().map(String::from).collect();
-    let reads = ids
-        .chunks(CHUNK)
-        .map(|chunk| session.read_in(store, who, search::Col::FactId, chunk, Some(i64::MAX)));
+    let reads = ids.chunks(CHUNK).map(|chunk| async move {
+        let ids = chunk.iter().map(|v| search::Lit::Str(v.clone())).collect();
+        let only = search::Filter::In(search::Col::FactId, ids);
+        search::scan(store, session.scope(), &only, false).await
+    });
     Ok(futures::future::try_join_all(reads)
         .await?
         .into_iter()
         .flatten()
-        .map(Arc::new)
+        .filter(|(commit, f)| vis.allows(commit, f, who, Some(i64::MAX)))
+        .map(|(commit, f)| {
+            let f = vis.annotate(f, who);
+            (model_read(vis, &commit, &f), Arc::new(f))
+        })
         .collect())
 }
 
 /// The facts recorded in conflict, open now, that `who` may read, from the facts table's rows this server holds: each
 /// the rows' decoded fact where it holds them ([`crate::fact_rows::shed_rows`]), as [`Session::read_decoded`] reads
-/// them. The rows of the table's snapshot `at_least` or a later one ([`crate::Store::rows_at_least`]); also whether
-/// those it read are (true when none in conflict, and none read).
+/// them, with whether a model read it ([`model_read`]). The rows of the table's snapshot `at_least` or a later one
+/// ([`crate::Store::rows_at_least`]); also whether those it read are (true when none in conflict, and none read).
 async fn from_rows(
     store: &Store,
     session: &Session,
     who: &Principal,
     at_least: i64,
-) -> Result<(Vec<Arc<Fact>>, bool)> {
+) -> Result<(Vec<(bool, Arc<Fact>)>, bool)> {
     use arrow_array::{Array, cast::AsArray};
     // As text: matched against each row's stored id where it is read in place, below.
     let ids: HashSet<String> = session.vis().conflicted().map(String::from).collect();
@@ -703,7 +842,10 @@ async fn from_rows(
     let facts = found
         .into_iter()
         .filter(|(commit, f)| f.valid_to.is_none() && vis.allows(commit, f, who, Some(i64::MAX)))
-        .map(|(_, f)| vis.annotate_shared(&f, who))
+        .map(|(commit, f)| {
+            let f = vis.annotate_shared(&f, who);
+            (model_read(vis, &commit, &f), f)
+        })
         .collect();
     Ok((facts, caught_up))
 }
@@ -738,10 +880,298 @@ enum Choice<'a> {
     Value(&'a str),
 }
 
+/// Every episode `facts` cite.
+fn cited<'a>(facts: impl Iterator<Item = &'a Fact>) -> Vec<String> {
+    let ids: BTreeSet<String> = facts
+        .flat_map(|f| f.source_episodes.iter().map(|e| e.to_string()))
+        .collect();
+    ids.into_iter().collect()
+}
+
+/// The person whose own word `source` is: their note ([`crate::profile::is_note`]), or what a coding session of theirs
+/// said (its record, or the note its hooks keep). Only what is listed here: none for a connector's record, a service
+/// key's or an import's, what an org admin stated ([`admin_source`]: the org's word, not one person's side), what the
+/// server wrote as the org's ([`crate::keep::SHARER`]: a fact shared because several people said it), a recording
+/// (its speakers' words, whoever added it), nor any other record the server files under a person.
+pub(super) fn person_of(source: &str) -> Option<String> {
+    let (author, rest) = crate::profile::author_of(source)?;
+    let person = author != crate::keep::SHARER
+        && !author.starts_with("key:")
+        && !author.starts_with(crate::runs::IMPORT)
+        && (crate::profile::is_note(rest)
+            || rest.starts_with(crate::SESSION_SOURCE)
+            || rest.starts_with("session:")
+            || (crate::keep::session_note(rest) && !rest.starts_with("memstore:")));
+    person.then(|| auth::norm_id(author))
+}
+
+/// Who reads the value stated over `facts` in conflict: those who read every one of them, so stating it tells no one
+/// about a thing they couldn't read. None where no one entry of their ACLs is on them all.
+fn readers_of(vis: &crate::Vis, facts: &[&Fact]) -> Option<Vec<String>> {
+    let mut all: Option<BTreeSet<&str>> = None;
+    for e in facts.iter().flat_map(|f| f.source_episodes.iter()) {
+        let acl: BTreeSet<&str> = vis
+            .acls
+            .get(e.as_str())?
+            .iter()
+            .map(String::as_str)
+            .collect();
+        if acl.contains("*") {
+            continue;
+        }
+        all = Some(match all {
+            None => acl,
+            Some(a) => a.intersection(&acl).copied().collect(),
+        });
+    }
+    match all {
+        None => Some(vec!["*".into()]),
+        Some(a) => (!a.is_empty()).then(|| a.into_iter().map(String::from).collect()),
+    }
+}
+
+/// Who wrote `f`: every person whose note it cites. None where it cites anything else (a resolution's record aside),
+/// or an episode the caller can't read (`sources` holds only what they may).
+fn writers(sources: &HashMap<String, (String, i64)>, f: &Fact) -> Option<BTreeSet<String>> {
+    let mut out = BTreeSet::new();
+    for e in f.source_episodes.iter() {
+        let (source, _) = sources.get(e.as_str())?;
+        if source != RESOLUTION_SOURCE {
+            out.insert(person_of(source)?);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// The pairs of facts whose resolution was taken back ([`reopen`]), as its record's key names them.
+fn reopened(vis: &crate::Vis) -> HashSet<String> {
+    vis.document_versions(RESOLUTIONS)
+        .into_iter()
+        .filter(|(_, ids)| {
+            ids.iter().any(|id| {
+                vis.acls
+                    .get(*id)
+                    .is_some_and(|acl| acl.iter().any(|a| a == crate::FORGOTTEN))
+            })
+        })
+        .map(|(k, _)| k.to_string())
+        .collect()
+}
+
+/// Whether `me` may settle the dispute over `facts` (every open value of one attribute of a thing nobody owns) as one
+/// of the people in it, where the org lets them (`member_decisions`):
+///
+/// - one of the values is from their own note;
+/// - every value is from people's own notes: a note written to disagree never ends what a connector brought, a key
+///   wrote or an admin stated;
+/// - the same readers read them all: no one is left without a value because the one kept isn't theirs to read;
+/// - none of it was settled before and opened again: that one is an admin's.
+fn party(
+    vis: &crate::Vis,
+    sources: &HashMap<String, (String, i64)>,
+    reopened: &HashSet<String>,
+    facts: &[&Fact],
+    me: &str,
+) -> bool {
+    let mut mine = false;
+    let mut readers: Option<BTreeSet<&str>> = None;
+    for f in facts {
+        let Some(by) = writers(sources, f) else {
+            return false;
+        };
+        mine |= by.contains(me);
+        for e in f.source_episodes.iter() {
+            if sources
+                .get(e.as_str())
+                .is_some_and(|s| s.0 == RESOLUTION_SOURCE)
+            {
+                continue;
+            }
+            let Some(acl) = vis.acls.get(e.as_str()) else {
+                return false;
+            };
+            let acl: BTreeSet<&str> = acl.iter().map(String::as_str).collect();
+            if readers.get_or_insert_with(|| acl.clone()) != &acl {
+                return false;
+            }
+        }
+    }
+    mine && !facts.iter().any(|a| {
+        facts
+            .iter()
+            .any(|b| reopened.contains(&format!("{RESOLUTIONS}{}/{}", a.fact_id, b.fact_id)))
+    })
+}
+
+/// A resolution that stands, and what the caller reads of it.
+struct Resolved {
+    id: String,
+    at: i64,
+    /// The facts it ended.
+    ended: Vec<Fact>,
+}
+
+/// The resolutions of the last [`REOPEN_DAYS`] days the caller may open again, newest first: on things nobody owns
+/// (an owner's goes through review), any for an admin, else those one of the people in it settled ([`party`]) and a
+/// value of which was the caller's own note. An admin's stands, and so nothing is opened again by them twice: once
+/// opened, only an admin settles it.
+async fn may_reopen(
+    store: &Store,
+    who: &Principal,
+    admin: bool,
+    members: bool,
+    scope: &Scope,
+    session: &Session,
+) -> Result<Vec<Resolved>> {
+    if !admin && !members {
+        return Ok(vec![]);
+    }
+    let since = crate::now_micros() - REOPEN_DAYS * 86_400_000_000;
+    let mut records: Vec<Episode> = store
+        .current_episodes_seen_where(scope, session.vis(), |source, _| {
+            source == RESOLUTION_SOURCE
+        })
+        .await?
+        .into_values()
+        .filter(|e| e.occurred_at >= since && e.acl.iter().all(|a| a != crate::FORGOTTEN))
+        .collect();
+    records.sort_by(|a, b| (b.occurred_at, &b.episode_id).cmp(&(a.occurred_at, &a.episode_id)));
+    let bodies = store
+        .episode_bodies(
+            scope,
+            records.iter().map(|e| e.episode_id.clone()).collect(),
+        )
+        .await?;
+    let body_of = |id: &str| -> Value {
+        bodies
+            .get(id)
+            .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+            .unwrap_or_default()
+    };
+    // One that doesn't say (written before it was kept) was an admin's or an owner's.
+    if !admin {
+        records.retain(|e| body_of(&e.episode_id)["party"] == true);
+    }
+    let ended_of = |id: &str| -> Vec<String> {
+        serde_json::from_value(body_of(id)["ended"].clone()).unwrap_or_default()
+    };
+    let ids: Vec<String> = records
+        .iter()
+        .flat_map(|e| ended_of(&e.episode_id))
+        .collect();
+    let facts: HashMap<String, Fact> = session
+        .read_in(store, who, search::Col::FactId, &ids, None)
+        .await?
+        .into_iter()
+        .map(|f| (f.fact_id.to_string(), f))
+        .collect();
+    let sources = match admin {
+        true => HashMap::new(),
+        false => {
+            session
+                .episode_sources(store, who, &cited(facts.values()))
+                .await?
+        }
+    };
+    let owned: HashSet<String> = store
+        .entity_owners(scope)
+        .await?
+        .into_iter()
+        .map(|o| o.entity)
+        .collect();
+    let me = auth::norm_id(who.user());
+    Ok(records
+        .into_iter()
+        .filter_map(|e| {
+            let ids = ended_of(&e.episode_id);
+            let ended: Vec<Fact> = ids.iter().filter_map(|i| facts.get(i).cloned()).collect();
+            let first = ended.first()?;
+            let theirs = ended
+                .iter()
+                .any(|f| writers(&sources, f).is_some_and(|w| w.contains(&me)));
+            (!owned.contains(first.entity.as_str())
+                && ended.len() == ids.len()
+                && (admin || theirs))
+                .then_some(Resolved {
+                    id: e.episode_id,
+                    at: e.occurred_at,
+                    ended,
+                })
+        })
+        .collect())
+}
+
+async fn resolutions(
+    store: &Store,
+    who: &Principal,
+    admin: bool,
+    members: bool,
+    scope: &Scope,
+) -> Result<Value> {
+    let session = store.pin_lagging(scope, MAIN).await?;
+    let mut all = may_reopen(store, who, admin, members, scope, &session).await?;
+    let total = all.len();
+    all.truncate(MAX_RESOLUTIONS);
+    let by = store
+        .episode_changers(scope, &all.iter().map(|r| r.id.clone()).collect())
+        .await?;
+    let mut out = vec![];
+    for r in &all {
+        let f = &r.ended[0];
+        let now: Vec<Fact> = session
+            .lookup(store, who, &f.entity, &f.predicate, Some(i64::MAX))
+            .await?
+            .into_iter()
+            .filter(|f| f.valid_to.is_none())
+            .collect();
+        // A value kept is ended and stated again where it is older than another: it holds, so it isn't among those lost.
+        let lost: BTreeSet<&str> = r
+            .ended
+            .iter()
+            .map(|f| f.value.as_str())
+            .filter(|v| !now.iter().any(|n| n.value.as_str() == *v))
+            .collect();
+        out.push(json!({
+            "id": r.id, "entity": f.entity, "predicate": f.predicate, "at": r.at, "by": by.get(&r.id),
+            "now": now.iter().map(|f| f.value.as_str()).collect::<Vec<_>>(),
+            "ended": lost,
+        }));
+    }
+    Ok(json!({"resolutions": out, "total": total}))
+}
+
+async fn reopen(
+    store: &Store,
+    who: &Principal,
+    admin: bool,
+    members: bool,
+    scope: &Scope,
+    id: &str,
+) -> Result<Value> {
+    use crate::people::directory::{Invalid, Refused};
+    if id.is_empty() {
+        return Err(Invalid("resolution names what to open again".into()).into());
+    }
+    let session = store.pin(scope, MAIN).await?;
+    let all = may_reopen(store, who, admin, members, scope, &session).await?;
+    // The same answer for one that isn't there as for one the caller may not open.
+    let Some(r) = all.iter().find(|r| r.id == id) else {
+        return Err(Refused(format!("no resolution {id:?} you may open again")).into());
+    };
+    let target = crate::AclTarget::Episode(r.id.clone());
+    store
+        .change_acl(scope, who.user(), &target, &[crate::FORGOTTEN.to_string()])
+        .await?;
+    eprintln!("conflict reopened in {scope} by {}", who.user());
+    Ok(json!({"reopened": r.id, "entity": r.ended[0].entity, "predicate": r.ended[0].predicate}))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn resolve(
     store: &Store,
     who: &Principal,
     admin: bool,
+    members: bool,
     scope: &Scope,
     (a, b): (&str, &str),
     choice: Choice<'_>,
@@ -783,10 +1213,35 @@ async fn resolve(
         .into_iter()
         .find(|o| o.entity == fa.entity)
         .map(|o| o.user);
+    let me = auth::norm_id(who.user());
+    let others = session
+        .lookup(store, who, &fa.entity, &fa.predicate, Some(i64::MAX))
+        .await?;
+    let mut allowed = admin || owner.as_deref() == Some(me.as_str());
+    let mut as_party = false;
+    // One of the people in it, over every value the resolution would end, not only the two named.
+    if !allowed && members && owner.is_none() {
+        let mut facts = vec![fa, fb];
+        facts.extend(others.iter().filter(|f| {
+            f.valid_to.is_none() && f.fact_id != fa.fact_id && f.fact_id != fb.fact_id
+        }));
+        let sources = session
+            .episode_sources(store, who, &cited(facts.iter().copied()))
+            .await?;
+        let vis = session.vis();
+        as_party = party(vis, &sources, &reopened(vis), &facts, &me);
+        allowed = as_party;
+    }
     anyhow::ensure!(
-        admin || owner.as_deref() == Some(auth::norm_id(who.user()).as_str()),
-        "only the owner of {} or an org admin may resolve its conflicts",
-        fa.entity
+        allowed,
+        "only the owner of {} or an org admin may resolve its conflicts{}",
+        fa.entity,
+        match members {
+            true =>
+                ", or a person whose own note is one of its values, while every value is a person's note with \
+                     the same readers and it wasn't settled and opened again before",
+            false => "",
+        }
     );
     let now = crate::now_micros();
     let (kept, said): (Option<&Fact>, String) = match choice {
@@ -798,9 +1253,6 @@ async fn resolve(
     };
     // It settles the attribute: every other open value of it the resolver reads ends with the losing side (the
     // attribute holds one value at a time), so no older account is left to conflict with what was settled.
-    let others = session
-        .lookup(store, who, &fa.entity, &fa.predicate, Some(i64::MAX))
-        .await?;
     let mut ended: Vec<&Fact> = vec![];
     for f in [fa, fb].into_iter().chain(others.iter()) {
         if f.valid_to.is_none()
@@ -821,11 +1273,14 @@ async fn resolve(
     // No value is in it, so the closures that cite it (read by everyone in the scope, so they apply to every reader
     // of what they end) say nothing of a fact to anyone who can't read the fact, and no person's words, so it
     // outlives whoever resolved it: forgetting them doesn't reopen what they settled. Who decided is kept by the
-    // review it goes through on an owned entity.
+    // review it goes through on an owned entity. It says when, so that settling the same again after it was opened is a
+    // record of its own, and whether one of the people in it settled it (`party`), as things were then: only such a one
+    // may another of them open again ([`may_reopen`]).
     let key = format!("{RESOLUTIONS}{a}/{b}");
     let body =
-        json!({"resolved": [a, b], "ended": ended.iter().map(|f| &f.fact_id).collect::<Vec<_>>()})
-            .to_string();
+        json!({"resolved": [a, b], "ended": ended.iter().map(|f| &f.fact_id).collect::<Vec<_>>(),
+               "party": as_party, "at": now})
+        .to_string();
     let mut ep = Episode::sourced(RESOLUTION_SOURCE, body.as_bytes(), &["*"])
         .without_text_index()
         .version_of(&key);
@@ -836,9 +1291,18 @@ async fn resolve(
     // only the record).
     let mut episodes = vec![];
     if kept.is_none() {
+        // Read by those who read both facts it settles, and no one else.
+        let Some(acl) = readers_of(session.vis(), &[fa, fb]) else {
+            return Err(Invalid(
+                "the two facts have different readers, so a value stated over them would reach people who can't \
+                 read both: keep one of them instead"
+                    .into(),
+            )
+            .into());
+        };
+        let acl: Vec<&str> = acl.iter().map(String::as_str).collect();
         let body = format!("{} {}: {said}", fa.entity, fa.predicate);
-        let mut theirs =
-            Episode::sourced(&admin_source(who, "resolution"), body.as_bytes(), &["*"]);
+        let mut theirs = Episode::sourced(&admin_source(who, "resolution"), body.as_bytes(), &acl);
         theirs.occurred_at = now;
         crate::episode_types::check(&theirs).map_err(|e| Invalid(format!("{e:#}")))?;
         episodes.push(theirs);

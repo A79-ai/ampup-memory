@@ -33,6 +33,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::ValueEnum;
 use serde_json::{Value, json};
 
+use crate::digest::plural;
 use crate::service::{Answer, probe};
 use crate::{Scope, Store};
 
@@ -116,17 +117,30 @@ pub struct Episode {
 #[derive(Default)]
 pub struct Found {
     pub items: Vec<Item>,
-    /// (what, how many): left out with a reason.
-    pub skipped: Vec<(String, usize)>,
+    /// (what, how many): left out with a reason, as it reads for one and for many.
+    pub skipped: Vec<(Reason, usize)>,
     /// Attachments referenced by name (their bytes aren't imported).
     pub attachments: usize,
 }
 
+/// Why something was left out, as it reads after a count: of one, and of any other number.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Reason {
+    pub one: &'static str,
+    pub many: &'static str,
+}
+
+/// A conversation or activity record without a word in it.
+const NOTHING_SAID: Reason = Reason {
+    one: "with nothing said in it",
+    many: "with nothing said in them",
+};
+
 impl Found {
-    pub fn skip(&mut self, why: &str) {
-        match self.skipped.iter_mut().find(|(w, _)| w == why) {
+    pub fn skip(&mut self, why: Reason) {
+        match self.skipped.iter_mut().find(|(w, _)| *w == why) {
             Some((_, n)) => *n += 1,
-            None => self.skipped.push((why.to_string(), 1)),
+            None => self.skipped.push((why, 1)),
         }
     }
 }
@@ -204,23 +218,32 @@ pub async fn run(a: Args) -> Result<()> {
     for (_, it) in &dated {
         episodes.extend(render(it));
     }
-    let unit = match a.kind {
-        Kind::Folder => "notes",
-        _ => "conversations",
+    let units = |n: usize| match a.kind {
+        Kind::Folder => plural(n, "note", "notes"),
+        _ => plural(n, "conversation", "conversations"),
     };
     println!(
-        "  found           {total} {unit}{}",
+        "  found           {}{}",
+        units(total),
         attachment_words(attachments)
     );
     for (why, n) in &skipped {
-        println!("  left out        {n} {why}");
+        println!("  left out        {}", plural(*n, why.one, why.many));
     }
     if undated > 0 {
-        println!("  left out        {undated} with no date anywhere in them");
+        println!(
+            "  left out        {}",
+            plural(
+                undated,
+                "with no date anywhere in it",
+                "with no date anywhere in them"
+            )
+        );
     }
     if since.is_some() || a.limit.is_some() {
         println!(
-            "  chosen          {chosen} {unit}{}{}",
+            "  chosen          {}{}{}",
+            units(chosen),
             a.since
                 .as_ref()
                 .map(|s| format!(" since {s}"))
@@ -325,7 +348,10 @@ pub async fn run(a: Args) -> Result<()> {
                  with --since or --limit to import less"
             );
         }
-        print!("Import {} episodes? [y/N] ", new.len());
+        print!(
+            "Import {}? [y/N] ",
+            plural(new.len(), "episode", "episodes")
+        );
         std::io::stdout().flush()?;
         let mut answer = String::new();
         std::io::stdin().read_line(&mut answer)?;
@@ -337,7 +363,8 @@ pub async fn run(a: Args) -> Result<()> {
 
     let (added, already) = target.write(&new).await?;
     println!(
-        "Imported {added} episodes into {}{}.",
+        "Imported {} into {}{}.",
+        plural(added, "episode", "episodes"),
         dir.display(),
         if already > 0 {
             format!(" ({already} were there already)")
@@ -548,8 +575,8 @@ fn attachment_words(n: usize) -> String {
     match n {
         0 => String::new(),
         n => format!(
-            ", {n} attachment{} (kept as references by name: their contents aren't imported)",
-            if n == 1 { "" } else { "s" }
+            ", {} (kept as references by name: their contents aren't imported)",
+            plural(n, "attachment", "attachments")
         ),
     }
 }
@@ -857,17 +884,19 @@ impl Target {
                         .await
                         .with_context(|| {
                             format!(
-                                "the import stopped: {done} of {total} episodes were added before it (importing \
-                                 again adds only the rest)"
+                                "the import stopped: {done} of {} added before it (importing again adds only the \
+                                 rest)",
+                                plural(total, "episode was", "episodes were")
                             )
                         })?;
                 }
             }
             done += batch.len();
             println!(
-                "  [{}/{}] {done}/{total} episodes added",
+                "  [{}/{}] {done}/{} added",
                 k + 1,
-                batches.len()
+                batches.len(),
+                plural(total, "episode", "episodes")
             );
         }
         Ok((done, 0))
@@ -991,9 +1020,10 @@ async fn ingest(
     }
     if status != 200 {
         bail!(
-            "the server refused the import ({status}: {}); {done} of {total} episodes were added before it \
-             (importing again adds only the rest)",
-            text.trim()
+            "the server refused the import ({status}: {}); {done} of {} added before it (importing again adds only \
+             the rest)",
+            text.trim(),
+            plural(total, "episode was", "episodes were")
         );
     }
     Ok(())

@@ -240,7 +240,7 @@ export function SchemaView({
           </h1>
           <div className="subtitle">
             {base?.mode && <span className="badge">{base.mode}</span>}
-            <span>{types.size} types</span>
+            <span>{types.size.toLocaleString()} {types.size === 1 ? "type" : "types"}</span>
             {held.length > 0 && (
               <span title="The memory holds entities of these types, though the schema doesn't declare them">
                 {held.length} more held, not in it

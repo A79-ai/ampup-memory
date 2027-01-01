@@ -65,8 +65,9 @@ The default listing is the loop of a conversation:
 | `end_session {session_id, transcript?, outcome?, reward?, reason?}` | Closes the session with a transcript of at most 300 words and the outcome. |
 | `search_memory {query, k?, start_date?, end_date?, cursor?}` | The source text that matches a question and the facts linked to it, as compact cited text. With dates, also what arrived in the period by kind of source, whatever the query's words, and the newest items no fact has been extracted from yet ([concepts.md](concepts.md#search)). A claim that something didn't happen that what arrived since contradicts is left out, and said how many. |
 | `get_episode {episode_id \| document, offset?, limit?, around?, window?, whole?}` | The source text a fact cites. Episodes over 12 KB come back in pages of their units (turns, messages, paragraphs). |
+| `resume_session {repo?, not_app?, app?, session_id?, exact?, not_session_id?, max_bytes?}` | Where one of the caller's own sessions in another coding agent stopped, to carry on from: what it first asked and its last turns, cut to fit, from the transcript the hooks keep after each turn. With no `session_id`, their newest session in `repo` that `not_app` (the agent asking) didn't run. Offered to the callers `search_sessions` is, and it reads nobody else's either. |
 | `search_sessions {query?, session_id?, role?, since?, until?, limit?}` | The caller's own past agent sessions, word for word: the turns that match the words, each with its session, turn number, role, time and a snippet, and the episode and paragraph `get_episode` reads around it. With no query, their sessions, newest first. Offered to a person signed in as themselves (or with their own writer key) and reads nobody else's; every other caller gets what an unknown session gets. |
-| `remember_memory {source, body, for?}` | Keeps a note. `for: "me"` (the default for a person; a service key is refused it) is the caller's alone; `for: "team"` is everyone who reads the scope. |
+| `remember_memory {source, body, for?}` | Keeps a note. `for: "me"` (the default for a person; a service key is refused it) is the caller's alone; `for: "team"` is everyone who reads the scope; `for: "team_rule"` (an org admin only, at most 600 characters) is a rule for everyone, handed to each person's sessions it bears on. |
 | `forget_memory {episode_id \| matching}` | Forgets one of the caller's own notes. `matching` lists candidates and forgets nothing until confirmed. |
 | `feedback_memory {fact_id, signal, reason?}` | Whether a fact, or a skill (`skill:<name>`) the agent loaded or advice handed it, helped: `positive`, `negative` or `very_negative`, one vote per person. A skill's votes grade it beside how its sessions went, and its next review reads their reasons. Listed where the memory is written. |
 
@@ -80,8 +81,10 @@ A caller is offered only the tools it may call: an ingest key gets `remember_mem
 A task's start is checked against the agent sessions running now in the same memory (as Traces lists them: not
 ended, active in the last two hours, not a program's), so two agents don't do the same work unknowingly:
 `start_session` with context, `get_advice` with no `moment`, and each message a hook asks with, name the ones in the
-same repository whose first request names an issue this one names (`ENG-142`, `#88`), or says most of what the
-shorter of the two asks, at most three, someone else's first. Each is a line: whose it is (or that it is the
+same repository whose request names an issue this one names (`ENG-142`, `#88`), or that the decisions model reads
+as the same task however the two are worded (one call for the sessions this one could be told of, never another's;
+where the server has no decisions model, or it doesn't answer in time, one that says most of what the shorter of the
+two asks), at most three, someone else's first. Each is a line: whose it is (or that it is the
 caller's own other session), its harness, when it started and was last active, and why it looks like the same work;
 never its request or its id. The start's answer carries them as `working_now`; `get_advice` adds them after its text.
 A session is told of another once. Every org has it, in its own memory and its teams' (never a person's own); a

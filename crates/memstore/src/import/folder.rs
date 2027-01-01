@@ -9,7 +9,7 @@ use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, Result, bail};
 
-use super::{Found, Item, Note, time, walk};
+use super::{Found, Item, Note, Reason, time, walk};
 
 const TYPES: &[&str] = &["md", "markdown", "txt"];
 /// Folders never read: what tools keep beside notes.
@@ -44,17 +44,26 @@ pub fn read(path: &Path) -> Result<Found> {
             .map(|(_, e)| e.to_ascii_lowercase())
             .unwrap_or_default();
         if !TYPES.contains(&ext.as_str()) {
-            found.skip("files that aren't Markdown or text (.md, .markdown, .txt)");
+            found.skip(Reason {
+                one: "file that isn't Markdown or text (.md, .markdown, .txt)",
+                many: "files that aren't Markdown or text (.md, .markdown, .txt)",
+            });
             continue;
         }
         let p = root.join(&rel);
         let meta = std::fs::metadata(&p).with_context(|| format!("{}", p.display()))?;
         if meta.len() > MAX_BYTES {
-            found.skip("files over 4 MB");
+            found.skip(Reason {
+                one: "file over 4 MB",
+                many: "files over 4 MB",
+            });
             continue;
         }
         let Ok(text) = String::from_utf8(std::fs::read(&p)?) else {
-            found.skip("files that aren't UTF-8 text");
+            found.skip(Reason {
+                one: "file that isn't UTF-8 text",
+                many: "files that aren't UTF-8 text",
+            });
             continue;
         };
         let at = meta
@@ -64,14 +73,20 @@ pub fn read(path: &Path) -> Result<Found> {
             .map(|d| d.as_micros() as i64)
             .filter(|t| *t > 0);
         let Some(at) = at else {
-            found.skip("files with no modification time");
+            found.skip(Reason {
+                one: "file with no modification time",
+                many: "files with no modification time",
+            });
             continue;
         };
         let text = text.replace("\r\n", "\n");
         let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
         let (props, body) = frontmatter(text);
         if body.trim().is_empty() && props.is_empty() {
-            found.skip("empty files");
+            found.skip(Reason {
+                one: "empty file",
+                many: "empty files",
+            });
             continue;
         }
         let stem = segs

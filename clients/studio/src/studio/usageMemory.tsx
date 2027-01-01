@@ -1,12 +1,11 @@
-// Traces' Overview (`#/sessions?show=overview`), an org admin's: the whole team side by side over the window. Tiles,
-// then who taught advice that helped other people (`/admin {op: "contributors"}`), each person's usage and PRs
-// (`agent_sessions`' `by_person` and `prs`, everyone's), and the sessions whose advice helped others most. Counts
-// are shown raw; a rate only past a few sessions. A person's row opens their sessions in Traces; a session its trace.
+// What the team's memory did, on Usage for the org's admins (TeamUsage.tsx): how much of it was used, how sessions served
+// a note went beside those held out, who taught advice that helped other people (`/admin {op: "contributors"}`), and the
+// sessions whose advice helped others most. Rates show only past a few sessions. A person opens their profile, a session
+// its trace, and a figure its trend and what goes into it.
 import "./traces.css";
 import { useEffect, useMemo, useState } from "react";
 import { ApiError, errorText } from "../transport";
 import { browse, call, keep, keptAs } from "../memory/api";
-import { when } from "../memory/format";
 import type { Selection } from "../memory/types";
 import {
   count,
@@ -14,50 +13,16 @@ import {
   perSession,
   repeatsPer100,
   teamRepeatsPer100,
-  type Named,
   type Rules,
   type Stepped,
   type Totals,
 } from "./traceStats";
+import { Panel, n0 } from "./usageCharts";
+import type { Book } from "./usageData";
 
 /** The fewest sessions (or PRs) behind a rate before it is shown: under it, the raw counts alone. */
 const RATE_MIN = 5;
 
-type PrSummary = {
-  opened: number;
-  merged: number;
-  closed: number;
-  reverted: number;
-  standing: number;
-  median_hours_to_merge: number | null;
-  repos: string[];
-};
-type Person = {
-  user: string;
-  sessions: number;
-  priced: number;
-  cost_usd: number | null;
-  tokens: number;
-  turns: number;
-  tool_calls: number;
-  tool_calls_checked: number;
-  tool_errors: number;
-  with_outcome: number;
-  went_well: number;
-  kinds: (Named & { sessions: number })[];
-  last_at: number;
-  prs: PrSummary;
-};
-type Revert = {
-  repo: string;
-  number: number | null;
-  branch?: string | null;
-  kind: "reverted" | "regression";
-  at: number;
-  by: number | null;
-  user: string;
-  session: string;
-};
 /** One group's figures in `/browse {op: "savings"}`'s comparison of routed sessions (`matched`): those a team note
  * matched, served it or (held out) withheld it. */
 type MatchedArm = {
@@ -95,11 +60,8 @@ type Activity = {
 type Sessions = {
   days: number;
   totals: Totals;
-  people?: string[] | null;
-  by_person?: Person[] | null;
   /** Each day of the window: the served team notes the judge read, and those applied. */
   by_day?: { day: string | null; notes_judged?: number; notes_applied?: number }[];
-  prs?: (PrSummary & { merged_by_day: number[]; reverts: Revert[] }) | null;
 };
 type Contributor = {
   user: string;
@@ -199,15 +161,6 @@ function useWorkedOut<T>(key: string, read: () => Promise<T | { working: true }>
 }
 
 const pct = (a: number, b: number) => `${Math.round((100 * a) / b)}%`;
-/** A share of `of`, once `of` is at least [`RATE_MIN`]; else the raw counts. */
-const rate = (a: number, of: number) =>
-  of >= RATE_MIN ? pct(a, of) : of ? <span className="ap-muted">{`${a} of ${of}`}</span> : <Dash />;
-/** A credit split between co-teachers: whole where it is. */
-const credit = (x: number) => (Number.isInteger(x) ? x.toLocaleString() : x.toFixed(1));
-const hours = (h: number) =>
-  h < 1 ? `${Math.max(1, Math.round(h * 60))} min` : h < 48 ? `${h < 10 ? h.toFixed(1) : Math.round(h)} h` : `${(h / 24).toFixed(1)} days`;
-const prName = (r: { repo: string; number: number | null; branch?: string | null }) =>
-  r.number != null ? `${r.repo}#${r.number}` : `${r.repo} (${r.branch ?? "branch"})`;
 const day = (us: number) => new Date(us / 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" });
 
 function Dash() {
@@ -228,6 +181,8 @@ type Typical = PointArm["per_session"];
 /** A figure the two groups are compared on: worked out from one group's sums (a median from its typical session),
  * none while too few sessions are behind it. */
 type Metric = {
+  /** Its name on the page; `label` is said where it is opened. */
+  short: string;
   id: string;
   label: string;
   /** What it is a share or count of, and which way is better: the row's second line. */
@@ -252,9 +207,10 @@ const MEDIAN = ["spend", "tokens", "turns"];
 const METRICS: Metric[] = [
   {
     id: "interventions",
-    label: "Human interventions per session",
+    short: "Human interventions",
+    label: "Human interventions",
     sub: "per session, lower is better",
-    title: "How often the person stepped in on their agent: corrected requests, interrupts and messages sent mid-turn, per session.",
+    title: "How often the person stepped in on their agent: corrected requests, interrupts and messages sent while it was working, per session.",
     how: "Each session's corrected requests (graded by the request grader, v5 or later), interrupts and mid-turn messages, added up and divided by the sessions.",
     per: "per session",
     unit: "Interventions per session",
@@ -265,12 +221,13 @@ const METRICS: Metric[] = [
       ["Sessions", n(a.stepped_in.sessions)],
       ["Corrected requests", n(a.stepped_in.corrected)],
       ["Interrupts", n(a.stepped_in.interrupts)],
-      ["Mid-turn messages", n(a.stepped_in.mid_turn)],
+      ["Messages while it worked", n(a.stepped_in.mid_turn)],
     ],
   },
   {
     id: "repeats",
-    label: "Repeat-correction rate",
+    short: "Repeat corrections",
+    label: "Repeat corrections",
     sub: "per 100 checked sessions, lower is better (early)",
     title: "A rule a person had to tell their agent although it was already a team rule when the session began, per 100 checked sessions.",
     how: `Early: a model compares each rule told with the team's rules, and its matches haven't been checked by hand yet. A rule said several times in one session counts once. Sessions graded before this check are left out. Handed: the session had been given that rule before the person told it. The older rate, which needs no team rule, counts a rule a teammate told earlier: ${REPEAT_RULE}. Preventable: told earlier by at least two others.`,
@@ -293,6 +250,7 @@ const METRICS: Metric[] = [
   },
   {
     id: "pr-merged",
+    short: "PRs merged",
     label: "Pull request outcome: merged",
     sub: "of sessions with a PR, higher is better",
     title: "Of the sessions that opened or pushed to a pull request, those whose pull request merged.",
@@ -309,6 +267,7 @@ const METRICS: Metric[] = [
   },
   {
     id: "pr-kept",
+    short: "PRs kept",
     label: "Pull request outcome: merged without revert",
     sub: "of merged PRs, higher is better",
     title: "Of the sessions whose pull request merged, those never reverted nor found to cause a regression.",
@@ -326,6 +285,7 @@ const METRICS: Metric[] = [
   },
   {
     id: "pr-rounds",
+    short: "Review rounds a PR",
     label: "Pull request outcome: review rounds",
     sub: "per merged PR, lower is better",
     title: "Reviews by people that asked for changes, averaged over the merged pull requests that reported them.",
@@ -342,6 +302,7 @@ const METRICS: Metric[] = [
   },
   {
     id: "pr-ci",
+    short: "CI green first time",
     label: "Pull request outcome: CI green on first push",
     sub: "of merged PRs, higher is better",
     title: "Of the merged pull requests that reported it, those whose CI passed on the first push.",
@@ -358,6 +319,7 @@ const METRICS: Metric[] = [
   },
   {
     id: "spend",
+    short: "Cost a session",
     label: "Cost per session",
     sub: "median, lower is better",
     title: "The typical (median) session's spend at list price.",
@@ -374,6 +336,7 @@ const METRICS: Metric[] = [
   },
   {
     id: "tokens",
+    short: "Tokens a session",
     label: "Tokens per session",
     sub: "median, lower is better",
     title: "The typical (median) session's tokens: input, cache and output.",
@@ -390,6 +353,7 @@ const METRICS: Metric[] = [
   },
   {
     id: "turns",
+    short: "Turns to finish",
     label: "Turns to completion",
     sub: "median model calls, lower is better",
     title: "The typical (median) session's model calls.",
@@ -406,6 +370,7 @@ const METRICS: Metric[] = [
   },
   {
     id: "lookups",
+    short: "Repeat lookups",
     label: "Repeated file reads and lookups",
     sub: "share of lookups made before, lower is better",
     title: LOOKUP_RULE,
@@ -564,8 +529,8 @@ function TrendChart({
   );
 }
 
-/** Sessions served a team note against those the holdout withheld it from, one row a figure, each with a bar of how
- * much better (or worse) served did; a row opens its detail. */
+/** Sessions served a team note against those the holdout withheld it from, one row a figure with a bar of how far apart
+ * they were; the figures that say nothing yet are named under them. A row opens its detail. */
 function Arms({ sv, on, onOpen }: { sv: Savings; on?: string | null; onOpen: (id: string) => void }) {
   const m = sv.matched!;
   const rows = METRICS.map((mt) => {
@@ -573,85 +538,68 @@ function Arms({ sv, on, onOpen }: { sv: Savings; on?: string | null; onOpen: (id
     const b = mt.of(m.holdout, wholeOf(sv, "holdout"));
     return { mt, a, b, r: relOf(mt, a, b) };
   });
-  const rs = rows.map((x) => x.r).filter((r): r is number => r != null);
-  const lo = Math.min(-0.25, Math.floor(Math.min(0, ...rs) / 0.25) * 0.25);
-  const hi = Math.max(0.75, Math.ceil(Math.max(0, ...rs) / 0.25) * 0.25);
-  const at = (r: number) => `${((100 * (r - lo)) / (hi - lo)).toFixed(2)}%`;
-  const worse = rs.some((r) => r < 0);
+  const telling = rows.filter((x) => x.r != null && said(x.mt, x.a!, x.b!) !== "same");
+  const rest = rows.filter((x) => !telling.includes(x));
+  // A bar is as long as the gap its label says: points for a share, else a share of the held-out figure.
+  const gap = (x: (typeof rows)[number]) => (x.mt.show === pctOf ? Math.abs(x.a! - x.b!) : Math.abs(x.r!));
+  const better = telling.filter((x) => x.r! > 0).sort((x, y) => gap(y) - gap(x));
+  const worse = telling.filter((x) => x.r! < 0).sort((x, y) => gap(y) - gap(x));
+  const most = Math.max(...telling.map(gap), 0.01);
   return (
-    <Section
-      id="arms"
-      title="Team notes vs held out"
-      lede={`Sessions a team note matched: served the note, or held out without it, over the last ${sv.days ?? 30} days. Each bar shows how far served sessions were from held-out ones: blue, right, where that is the better direction for the metric, orange, left, where it isn't. Not a randomized comparison: these sessions can differ in more than the note, so a gap isn't proof the notes caused it. Select a metric for its details.${
-        m.holdout.sessions ? "" : " No matched session has been held out yet."
-      }`}
-    >
-      <div className="tov-ab-key ap-small">
-        <span>
-          <i className="good" /> The better direction for that metric
+    <Panel
+      title="With a team note, and without"
+      cls="tu-w8"
+      tip={`Sessions a team note matched, over the last ${sv.days ?? 30} days: ${n0(m.advice.sessions)} were given it, ${n0(m.holdout.sessions)} were held out. Not a randomized comparison: these sessions can differ in more than the note, so a gap isn't proof the note caused it. Select a figure for its details.`}
+      end={
+        <span className="tu-aside tu-arms-key">
+          <span><i className="tu-good" /> Better with it</span>
+          <span><i className="tu-worse" /> Worse</span>
         </span>
-        {worse && (
-          <span>
-            <i className="bad" /> The other way
-          </span>
-        )}
-      </div>
-      <div className="tov-scroll">
-        <table className="lv-table tov-table tov-ab" aria-label="Team notes vs held out">
-          <thead>
-            <tr>
-              <th style={{ width: "32%" }}>Metric</th>
-              <th className="lv-num" style={{ width: "11%" }}>
-                Served ({count(m.advice.sessions)})
-              </th>
-              <th className="lv-num" style={{ width: "11%" }}>
-                Held out ({count(m.holdout.sessions)})
-              </th>
-              <th style={{ width: "46%" }}>Served compared with held out</th>
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map(({ mt, a, b, r }) => (
-              <tr
-                key={mt.id}
-                className={`tov-row${on === mt.id ? " on" : ""}`}
-                aria-current={on === mt.id || undefined}
-                tabIndex={0}
-                onClick={() => onOpen(mt.id)}
-                onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), onOpen(mt.id))}
-                title={`${mt.label}: served ${a != null ? mt.show(a) : "—"}, held out ${b != null ? mt.show(b) : "—"}${a != null && b != null ? `, ${said(mt, a, b)}` : ""}`}
-              >
-                <td>
-                  <span className="tov-ab-name">{mt.label}</span>
-                  <span className="tov-ab-sub">{mt.sub}</span>
-                </td>
-                <td className="lv-num tov-ab-a">{a != null ? mt.show(a) : <Dash />}</td>
-                <td className="lv-num tov-ab-b">{b != null ? mt.show(b) : <Dash />}</td>
-                <td>
-                  <div className="tov-track" style={{ ["--zero" as string]: at(0) }}>
-                    {r != null ? (
-                      <>
-                        <span
-                          className={`tov-bar ${r >= 0 ? "good" : "bad"}`}
-                          style={r >= 0 ? { left: at(0), width: `calc(${at(r)} - ${at(0)})` } : { left: at(r), width: `calc(${at(0)} - ${at(r)})` }}
-                        />
-                        <span className="tov-blab" style={r >= 0 ? { left: `calc(${at(r)} + 8px)` } : { right: `calc(100% - ${at(r)} + 8px)` }}>
-                          {said(mt, a!, b!)}
-                        </span>
-                      </>
-                    ) : (
-                      <span className="tov-blab ap-muted" style={{ left: `calc(${at(0)} + 8px)` }}>
-                        {MEDIAN.includes(mt.id) && !sv.saved ? "not available" : "too few sessions yet"}
-                      </span>
-                    )}
-                  </div>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-    </Section>
+      }
+    >
+      {telling.length > 0 && (
+        <ul className="tu-arms">
+          <li className="tu-arms-h" aria-hidden>
+            <span />
+            <span>With</span>
+            <span>Without</span>
+            <span />
+          </li>
+          {[...better, ...worse].map((x) => {
+            const { mt, a, b, r } = x;
+            return (
+            <li key={mt.id}>
+              <button type="button" className={on === mt.id ? "tu-on" : ""} onClick={() => onOpen(mt.id)} title={mt.title}>
+                <span>{mt.short}</span>
+                <b>{mt.show(a!)}</b>
+                <span className="tu-mid">{mt.show(b!)}</span>
+                <span className="tu-arms-bar">
+                  <span>
+                    <i className={r! > 0 ? "tu-good" : "tu-worse"} style={{ width: `${Math.max(3, (100 * gap(x)) / most)}%` }} />
+                  </span>
+                  <em>{said(mt, a!, b!).replace("1 points", "1 point")}</em>
+                </span>
+              </button>
+            </li>
+            );
+          })}
+        </ul>
+      )}
+      {rest.length > 0 && (
+        <p className="tu-small tu-mid">
+          {telling.length ? "No difference, or too few sessions yet: " : "Too few sessions to compare yet: "}
+          {rest.map((x, i) => (
+            <span key={x.mt.id}>
+              {i > 0 && ", "}
+              <button type="button" className="tu-link" onClick={() => onOpen(x.mt.id)}>
+                {x.mt.short.toLowerCase().replace(/^pr/, "PR").replace(/^ci/, "CI").replace("a pr", "a PR")}
+              </button>
+            </span>
+          ))}
+          .
+        </p>
+      )}
+    </Panel>
   );
 }
 
@@ -698,49 +646,95 @@ function usagePoints(id: string, ac: Activity | undefined, s: Sessions, tr: Tren
   };
 }
 
-/** The two usage figures, each a strip with its trend, opening its detail. */
-function Usage({ ac, s, onOpen }: { ac: Activity | undefined; s: Sessions; onOpen: (id: string) => void }) {
+/** How much the memory was used: sessions served a note and notes applied, each opening its detail, then the sessions a
+ * teammate's advice helped. */
+function Used({ ac, s, helped, onOpen }: { ac: Activity | undefined; s: Sessions; helped: [string, string]; onOpen: (id: string) => void }) {
   const reach = ac?.serving;
   const ap = s.totals.notes_applied;
-  const fig = (id: string): [string, string] =>
-    id === "served"
-      ? reach && reach.sessions >= RATE_MIN
-        ? [pct(reach.sessions_served, reach.sessions), `of ${count(reach.sessions)} sessions`]
-        : ["—", "too few sessions yet"]
-      : ap && ap.judged >= RATE_MIN
-        ? [pct(ap.applied, ap.judged), "of team notes the judge read"]
-        : ["—", "no served note judged yet"];
+  const bar = (id: string, name: string, k: number, of: number, what: string) => (
+    <button type="button" className="tu-used" onClick={() => onOpen(id)} title={USAGE.find((u) => u.id === id)!.title}>
+      <span>{name}</span>
+      <b>{of >= RATE_MIN ? pct(k, of) : "—"}</b>
+      <span className="tu-meter-bar">
+        <i style={{ width: of >= RATE_MIN ? pct(k, of) : 0 }} />
+      </span>
+      <small>{of >= RATE_MIN ? `${n0(k)} of ${n0(of)} ${what}` : "Too few yet"}</small>
+    </button>
+  );
   return (
-    <div className="tov-usage">
-      {USAGE.map((u) => {
-        const [v, small] = fig(u.id);
-        return (
-          <button key={u.id} type="button" className="tov-strip" title={u.title} onClick={() => onOpen(u.id)}>
-            <span className="tov-strip-fig">
-              <span className="tov-ab-name">{u.label}</span>
-              <span>
-                <b>{v}</b> <small>{small}</small>
+    <Panel title="How much it was used" cls="tu-w4" tip="Every session that reached the memory, from any client and by scripts too, so more than the agent sessions counted at the top of the page.">
+      <div className="tu-used-n" title="Sessions a team note helped, learned at least partly from someone else's sessions.">
+        <b className="tu-big">{helped[0]}</b>
+        <span>sessions helped by a teammate&apos;s advice{helped[1] && `, ${helped[1]}`}</span>
+      </div>
+      {bar("served", "Sessions given a note", reach?.sessions_served ?? 0, reach?.sessions ?? 0, "sessions")}
+      {bar("applied", "Notes the agent used", ap?.applied ?? 0, ap?.judged ?? 0, "notes checked")}
+    </Panel>
+  );
+}
+
+/** Everyone's sessions in Traces, or one person's, by how many later ones they helped. */
+const helpfulLink = (days: number, user?: string) => `#/sessions?${new URLSearchParams({ show: "all", sort: "helped", days: String(days), ...(user && { user }) })}`;
+
+/** The fewest rows a list shows before the rest are asked for. */
+const TOP = 5;
+
+/** A short ranked list, the rest a click away: who or what, a line on it, its figure and a bar. */
+function Leaders({ rows, unit, more }: { more?: { href: string; say: string }; rows: { key: string; name: string; line: string; v: number; say: string; title?: string; to?: string }[]; unit: string }) {
+  const [all, setAll] = useState(false);
+  const top = Math.max(...rows.map((r) => r.v), 0.01);
+  return (
+    <>
+      <ol className="tu-lead">
+        {(all ? rows : rows.slice(0, TOP)).map((r) => {
+          const inner = (
+            <>
+              <span className="tu-lead-n">
+                <b>{r.name}</b>
+                <small>{r.line}</small>
               </span>
-            </span>
-          </button>
-        );
-      })}
-    </div>
+              <span className="tu-lead-v">
+                <b>{r.say}</b>
+                <span className="tu-meter-bar">
+                  <i style={{ width: `${(100 * r.v) / top}%` }} />
+                </span>
+              </span>
+            </>
+          );
+          return (
+            <li key={r.key} title={r.title}>
+              {r.to ? <a href={r.to}>{inner}</a> : <span>{inner}</span>}
+            </li>
+          );
+        })}
+      </ol>
+      {more ? (
+        <a className="tu-all" href={more.href}>
+          {more.say} →
+        </a>
+      ) : rows.length > TOP && (
+        <button type="button" className="tu-all" aria-expanded={all} onClick={() => setAll(!all)}>
+          {all ? "Show fewer" : `Show all ${rows.length} ${unit}`}
+        </button>
+      )}
+    </>
   );
 }
 
 /** The panel a figure opens in, over the Overview's right side as a trace opens beside its list, the table still in
- * view: closed by its button or Escape. */
-function MetricPanel({ label, onClose, children }: { label: string; onClose: () => void; children: React.ReactNode }) {
+ * view: closed by its button or Escape, which closes a card open in it first. `tools` are more buttons beside that one. */
+export function MetricPanel({ label, tools, onClose, children }: { label?: string; tools?: React.ReactNode; onClose: () => void; children: React.ReactNode }) {
   useEffect(() => {
-    const esc = (e: KeyboardEvent) => e.key === "Escape" && onClose();
-    document.addEventListener("keydown", esc);
-    return () => document.removeEventListener("keydown", esc);
+    const esc = (e: KeyboardEvent) => e.key === "Escape" && !document.querySelector(".tov-panel .hm-pop") && onClose();
+    // Before the card's own listener, which takes it away.
+    document.addEventListener("keydown", esc, true);
+    return () => document.removeEventListener("keydown", esc, true);
   }, [onClose]);
   return (
     <aside className="tov-panel" aria-label="Metric details">
       <div className="tov-panel-bar">
-        <span className="ap-muted ap-small">{label}</span>
+        {label && <span className="ap-muted ap-small">{label}</span>}
+        {tools}
         <button type="button" className="tov-panel-x" aria-label="Close" title="Close" onClick={onClose}>
           ×
         </button>
@@ -771,7 +765,7 @@ function MetricDetail({
   const u = USAGE.find((x) => x.id === id);
   const m = sv?.matched;
   return (
-    <article className="tov-detail">
+    <article className={mt && m ? "tu-wd" : "tov-detail"} aria-label={mt?.label}>
       {mt && m ? (
         (() => {
           const a = mt.of(m.advice, wholeOf(sv!, "advice"));
@@ -783,62 +777,52 @@ function MetricDetail({
           const held = mt.parts(m.holdout, wholeOf(sv!, "holdout"));
           return (
             <>
-              <header className="tr-head">
-                <div className="tr-head-top">
-                  <h1 className="tr-title tov-detail-title">{mt.label}</h1>
-                  {r != null && (
-                    <div className="tr-head-pills">
-                      <span className={`tov-pill-verdict ${Math.round(100 * r) === 0 ? "" : r > 0 ? "good" : "bad"}`}>
-                        {said(mt, a!, b!)}
-                      </span>
-                    </div>
-                  )}
+              <header>
+                <div className="tu-wd-h">
+                  <h2>{mt.label}</h2>
+                  {r != null && <span className={`tov-pill-verdict ${Math.round(100 * r) === 0 ? "" : r > 0 ? "good" : "bad"}`}>{said(mt, a!, b!)}</span>}
                 </div>
-                <p className="tr-prompt">
+                <p>
                   {mt.title} {mt.better === "lower" ? "Lower" : "Higher"} is better.
                 </p>
-                <div className="tr-meta">
-                  <span>Last {sv?.days ?? 30} days</span>
-                  <span>By {step === 1 ? "day" : "week"}</span>
-                  <span>Served: {count(m.advice.sessions)} matched sessions</span>
-                  <span>Held out: {count(m.holdout.sessions)} matched sessions</span>
-                </div>
               </header>
-              <section className="tr-card" aria-labelledby="tov-d-sum">
-                <div className="tr-card-head">
-                  <h2 id="tov-d-sum">Served vs held out</h2>
+              <section>
+                <div className="tu-wd-h">
+                  <h3>With notes vs without</h3>
+                  <small>All sessions, {sv?.days ?? 30} days</small>
                 </div>
-                <div className="tov-sum">
-                  <div>
-                    <span className="tov-ab-name">Served team notes</span>
+                <div className="tu-wd-vs">
+                  <div className="with">
+                    <span>With notes</span>
                     <span>
-                      <b className="tov-ab-a">{big(a)}</b> <small>{mt.per}</small>
+                      <b>{big(a)}</b> {a != null && mt.per}
                     </span>
-                    <small className="ap-muted">over {count(m.advice.sessions)} matched sessions</small>
+                    <small>over {count(m.advice.sessions)} matched sessions</small>
                   </div>
-                  <div>
-                    <span className="tov-ab-name">Held out</span>
+                  <div className="without">
+                    <span>Without notes</span>
                     <span>
-                      <b className="tov-ab-b">{big(b)}</b> <small>{mt.per}</small>
+                      <b>{big(b)}</b> {b != null && mt.per}
                     </span>
-                    <small className="ap-muted">over {count(m.holdout.sessions)} matched sessions</small>
+                    <small>over {count(m.holdout.sessions)} matched sessions</small>
                   </div>
-                  <div className={r == null ? "" : r >= 0 ? "good" : "bad"}>
-                    <span className="tov-ab-name">Difference</span>
+                  <div className={r == null || Math.round(100 * r) === 0 ? "" : r > 0 ? "with" : "without"}>
+                    <span>Difference</span>
                     <b>{r != null ? said(mt, a!, b!) : "—"}</b>
-                    <small className="ap-muted">{mt.better === "lower" ? "Lower" : "Higher"} is better</small>
+                    <small>{mt.better === "lower" ? "Lower" : "Higher"} is better</small>
                   </div>
                 </div>
+                <p className="tu-wd-note">Only sessions a team note matched are compared: some were given it, the rest had it held back. This is not a randomized comparison, so a gap isn&apos;t proof the notes caused it.</p>
               </section>
-              <section className="tr-card" aria-labelledby="tov-d-trend">
-                <div className="tr-card-head">
-                  <h2 id="tov-d-trend">By {step === 1 ? "day" : "week"}</h2>
+              <section>
+                <div className="tu-wd-h">
+                  <h3>By {step === 1 ? "day" : "week"}</h3>
                   <div className="tov-ab-key ap-small">
                     <span>
-                      <i className="good" /> Served
+                      <i className="good" /> With notes
                     </span>
                     <span>
-                      <i className="held" /> Held out
+                      <i className="held" /> Without notes
                     </span>
                   </div>
                 </div>
@@ -847,15 +831,15 @@ function MetricDetail({
                   labels={labels}
                   show={mt.show}
                   lines={[
-                    { name: "Held out", cls: "held", values: ho, sessions: pts.map((p) => p.holdout.sessions) },
-                    { name: "Served", cls: "served", values: sa, sessions: pts.map((p) => p.advice.sessions) },
+                    { name: "Without notes", cls: "held", values: ho, sessions: pts.map((p) => p.holdout.sessions) },
+                    { name: "With notes", cls: "served", values: sa, sessions: pts.map((p) => p.advice.sessions) },
                   ]}
                 />
               </section>
-              <section className="tr-card" aria-labelledby="tov-d-table">
-                <div className="tr-card-head">
-                  <h2 id="tov-d-table">{step === 1 ? "Day" : "Week"} by {step === 1 ? "day" : "week"}</h2>
-                </div>
+              <section className="tu-wd-weeks">
+                <h3>
+                  {step === 1 ? "Day" : "Week"} by {step === 1 ? "day" : "week"}
+                </h3>
                 <Table<(typeof pts)[number]>
                   label={`${mt.label} by ${step === 1 ? "day" : "week"}`}
                   rows={pts}
@@ -863,13 +847,13 @@ function MetricDetail({
                   rowKey={(p) => String(p.from)}
                   cols={[
                     { id: "when", head: step === 1 ? "Day" : "Week", cell: (p) => spanOf(step, p.from, p.to), by: (p) => p.from },
-                    { id: "s", head: "Served", num: true, cell: (p) => big(pointOf(mt, p.advice)) },
-                    { id: "sn", head: "Served sessions", num: true, cell: (p) => count(p.advice.sessions) },
-                    { id: "h", head: "Held out", num: true, cell: (p) => big(pointOf(mt, p.holdout)) },
-                    { id: "hn", head: "Held-out sessions", num: true, cell: (p) => count(p.holdout.sessions) },
+                    { id: "s", head: "With notes", num: true, cell: (p) => <b>{big(pointOf(mt, p.advice))}</b> },
+                    { id: "sn", head: "Sessions", num: true, cell: (p) => count(p.advice.sessions) },
+                    { id: "h", head: "Without notes", num: true, cell: (p) => <b>{big(pointOf(mt, p.holdout))}</b> },
+                    { id: "hn", head: "Sessions", num: true, cell: (p) => count(p.holdout.sessions) },
                     {
                       id: "d",
-                      head: "Served vs held out",
+                      head: "Difference",
                       num: true,
                       cell: (p) => {
                         const [s, h] = [pointOf(mt, p.advice), pointOf(mt, p.holdout)];
@@ -880,15 +864,10 @@ function MetricDetail({
                   ]}
                 />
               </section>
-              <section className="tr-card" aria-labelledby="tov-d-parts">
-                <div className="tr-card-head">
-                  <h2 id="tov-d-parts">What goes into it</h2>
-                </div>
-                <p className="ap-muted ap-small tov-lede">{mt.how}</p>
-                <PartsTable
-                  rows={mt.parts(m.advice, wholeOf(sv!, "advice")).map(([l, x], i) => [l, x, held[i]?.[1] ?? "—"])}
-                  two
-                />
+              <section>
+                <h3>What goes into it</h3>
+                <p className="tu-wd-note">{mt.how}</p>
+                <PartsTable rows={mt.parts(m.advice, wholeOf(sv!, "advice")).map(([l, x], i) => [l, x, held[i]?.[1] ?? "—"])} two />
               </section>
             </>
           );
@@ -1008,8 +987,8 @@ function MetricDetail({
 }
 
 /** A small table of counts: a label and one value, or a value for each group. */
-function PartsTable({ rows, two, head }: { rows: string[][]; two?: boolean; head?: string[] }) {
-  const h = head ?? (two ? ["Count", "Served", "Held out"] : ["Count", ""]);
+export function PartsTable({ rows, two, head }: { rows: string[][]; two?: boolean; head?: string[] }) {
+  const h = head ?? (two ? ["Count", "With notes", "Without notes"] : ["Count", ""]);
   return (
     <div className="tov-scroll">
       <table className="lv-table tov-table">
@@ -1048,7 +1027,7 @@ type Col<T> = {
   by?: (r: T) => number | string;
 };
 
-function Table<T>({
+export function Table<T>({
   rows,
   cols,
   sort: first,
@@ -1124,549 +1103,201 @@ function Table<T>({
   );
 }
 
-/** A person's name, as a link to their sessions in Traces. */
-function PersonLink({ user, onUser }: { user: string; onUser?: (u: string) => void }) {
-  if (!onUser) return <span className="tov-who">{user}</span>;
-  return (
-    <button
-      type="button"
-      className="ap-link tov-who"
-      title={`${user}'s sessions`}
-      onClick={(e) => {
-        e.stopPropagation();
-        onUser(user);
-      }}
-    >
-      {user}
-    </button>
-  );
-}
+/** What `/browse {op: "taught"}` answers: one person's part of the contributors, their own to anyone. `good` and `bad`
+ * (how others' sessions given their notes went) are the org's admins' alone to read. */
+type Taught = {
+  taught: number;
+  helped: number;
+  good?: number;
+  bad?: number;
+  sessions: { id: string; title: string; at: number; helped: number; notes: number }[];
+};
 
-function Section({ id, title, lede, children }: { id: string; title: string; lede?: string; children: React.ReactNode }) {
-  return (
-    <section className="tov-sec" aria-labelledby={`tov-${id}`}>
-      <h2 id={`tov-${id}`}>{title}</h2>
-      {lede && <p className="ap-muted ap-small tov-lede">{lede}</p>}
-      {children}
-    </section>
-  );
-}
-
-export function TeamOverview({
-  sel,
-  days,
-  started,
-  q,
-  onUser,
-  onTrace,
-}: {
-  sel: Selection;
-  days: number;
-  /** Who started the sessions counted: a person (``), a script (`script`), or either (`all`). */
-  started: string;
-  /** The search: people (and sessions) whose name holds it. */
-  q: string;
-  /** Opens a person's sessions in Traces. */
-  onUser: (user: string) => void;
-  /** Opens a session's trace. */
-  onTrace: (id: string) => void;
-}) {
+/** One person's, read: nothing where the server doesn't answer it (one from before it, or a reader it refuses). */
+function useTaught(sel: Selection, days: number, user: string | undefined, on: boolean) {
   const scope = JSON.stringify([sel.org, sel.team, sel.branch]);
-  // The figure open in its side panel, if any.
-  const [open, onOpen] = useState<string | null>(null);
-  const sessions = useRead<Sessions>(`${scope}:${days}:${started}`, () =>
-    browse<Sessions>(
-      {
-        op: "agent_sessions",
-        whose: "all",
-        days,
-        limit: 1,
-        ...(started === "all" ? {} : { automated: started === "script" }),
-      },
-      sel,
-    ),
+  return useWorkedOut<Taught | null>(`taught:${scope}:${days}:${on ? (user ?? "") : "-"}`, () =>
+    on ? browse<Taught | { working: true }>({ op: "taught", days, wait: false, ...(user && { user }) }, sel) : Promise.resolve(null),
+  );
+}
+
+/** What a person's sessions taught the team, and whom it helped, on their page: beside another's where two are
+ * compared. `user`: whose, for the org's admins; the reader's own without it. */
+export function TaughtBy({ sel, days, a, b, own }: { sel: Selection; days: number; a: { user?: string; name: string }; b?: { user: string; name: string }; own?: boolean }) {
+  const mine = useTaught(sel, days, a.user, true);
+  const theirs = useTaught(sel, days, b?.user, !!b);
+  // Not theirs to read, or not known here: the page is as it was.
+  if (mine.error || (b && theirs.error)) return null;
+  const x = mine.data;
+  const y = theirs.data;
+  const title = own ? "What your sessions taught" : b ? "What their sessions taught" : `What ${a.name}'s sessions taught`;
+  const tip = `Advice the team's agents are given is learned from sessions like ${own ? "yours" : "theirs"}. A teammate's session counts as helped when it was given a note and the check on it found the note was of use. ${own ? "Your" : "Their"} own sessions don't count.`;
+  if (!x || (b && !y))
+    return (
+      <Panel title={title} tip={tip} cls="tu-w12">
+        <p className="tu-none">Working out what they taught…</p>
+      </Panel>
+    );
+  const well = (t: Taught) => {
+    const of = (t.good ?? 0) + (t.bad ?? 0);
+    return of >= RATE_MIN ? pct(t.good!, of) : null;
+  };
+  const figures: [string, (t: Taught) => string | null, string][] = [
+    ["Notes taught", (t) => n0(t.taught), "Team notes learned at least partly from these sessions, whenever they were."],
+    ["Teammates' sessions helped", (t) => n0(t.helped), `Over the last ${days} days. A note several people taught counts for each of them.`],
+    ["Went well when given one", well, "Of teammates' sessions given one of these notes, those that went well. Shown once there are at least 5."],
+  ];
+  if (!b && !x.taught)
+    return (
+      <Panel title={title} tip={tip} cls="tu-w12">
+        <p className="tu-none">Nothing yet. A note is shared with the team once several people&apos;s sessions taught it.</p>
+      </Panel>
+    );
+  const list = (t: Taught) => (
+    <Leaders
+      unit="sessions"
+      more={own ? undefined : { href: helpfulLink(days, a.user), say: "See them all in Traces" }}
+      rows={t.sessions.map((s) => ({
+        key: s.id,
+        name: s.title || "(no request)",
+        line: `${day(s.at)} · ${n0(s.notes)} ${s.notes === 1 ? "note" : "notes"}`,
+        v: s.helped,
+        say: n0(s.helped),
+        title: s.title,
+        to: `#/sessions?${new URLSearchParams({ show: own ? "mine" : "all", open: s.id })}`,
+      }))}
+    />
+  );
+  return (
+    <Panel title={title} tip={tip} cls="tu-w12" end={<span className="tu-aside">Last {days} days</span>}>
+      <div className={`tu-taught${b ? " tu-taught-vs" : ""}`}>
+        <dl>
+          {b && (
+            <div className="tu-taught-h">
+              <dt />
+              <dd>{a.name}</dd>
+              <dd>{b.name}</dd>
+            </div>
+          )}
+          {figures
+            .filter(([, of]) => of(x) != null || (y && of(y) != null))
+            .map(([name, of, how]) => (
+              <div key={name} title={how}>
+                <dt>{name}</dt>
+                <dd>{of(x) ?? "—"}</dd>
+                {b && <dd>{of(y!) ?? "—"}</dd>}
+              </div>
+            ))}
+        </dl>
+        {!b && x.sessions.length > 0 && (
+          <div>
+            <h3>
+              The sessions that helped most <span className="tu-aside">Later sessions helped</span>
+            </h3>
+            {list(x)}
+          </div>
+        )}
+      </div>
+    </Panel>
+  );
+}
+
+/** Who taught the advice that helped others, for the whole org: read once for the team's table and the memory's part.
+ * Not waited on: a first read the server hasn't kept takes many seconds, so it answers `working` and is asked again. */
+export function useContributors(sel: Selection, days: number, on: boolean) {
+  const scope = JSON.stringify([sel.org, sel.team, sel.branch]);
+  return useWorkedOut<Contributors | null>(`${on ? scope : "-"}:${days}`, () =>
+    on ? call<Contributors | { working: true }>({ org: sel.org, team: sel.team }, "admin", { op: "contributors", days, wait: false }) : Promise.resolve(null),
+  );
+}
+export type Contrib = ReturnType<typeof useContributors>;
+/** Each person's part of the help advice gave teammates' sessions, 0 to 1, by their id in lower case: nothing while
+ * it isn't known, or where advice has helped no one yet. */
+export function helpShares(c: Contrib): Map<string, { share: number; taught: number }> | undefined {
+  const all = c.data?.people ?? [];
+  const credit = all.reduce((n, r) => n + r.helped, 0);
+  return credit > 0 ? new Map(all.map((r) => [r.user.toLowerCase(), { share: r.helped / credit, taught: r.taught }])) : undefined;
+}
+
+/** Whether an id is one of the figures below: a link may name any. */
+export const isFigure = (id: string) => [...METRICS, ...USAGE].some((x) => x.id === id);
+
+/** What the memory did over the page's period, for the whole org: nothing where its people's activity is off, or while
+ * it is read. `open` is the figure open in its side panel, if any: the page's to hold, as it has one panel. */
+export function MemoryWork({ sel, b, days, contrib, open, onOpen }: { sel: Selection; b: Book; days: number; contrib: Contrib; open: string | null; onOpen: (id: string | null) => void }) {
+  const scope = JSON.stringify([sel.org, sel.team, sel.branch]);
+  const sessions = useRead<Sessions>(`${scope}:${days}`, () =>
+    browse<Sessions>({ op: "agent_sessions", whose: "all", days, limit: 1, automated: false }, sel),
   );
   // The comparison of team notes against held out, as the savings report makes it, and the sessions served a note.
   const savings = useRead<Savings>(`savings:${scope}:${days}`, () => browse<Savings>({ op: "savings", days }, sel));
   const activity = useRead<Activity>(`activity:${scope}:${days}`, () =>
     call<Activity>({ org: sel.org, team: sel.team }, "admin", { op: "activity", sinceDays: days, limit: 1 }),
   );
-  // Not waited on: a first read the server hasn't kept takes many seconds, so it answers `working` and is asked again.
-  const contrib = useWorkedOut<Contributors>(`${scope}:${days}`, () =>
-    call<Contributors | { working: true }>({ org: sel.org, team: sel.team }, "admin", {
-      op: "contributors",
-      days,
-      wait: false,
-    }),
-  );
-
-  const w = q.trim().toLowerCase();
-  const keep = (user: string) => !w || user.toLowerCase().includes(w);
-  const people = (sessions.data?.by_person ?? []).filter((p) => keep(p.user));
-  const givers = (contrib.data?.people ?? []).filter((p) => keep(p.user));
-  const helpful = (contrib.data?.top_sessions ?? []).filter(
-    (s) => !w || s.user.toLowerCase().includes(w) || s.title.toLowerCase().includes(w),
-  );
-  const prs = sessions.data?.prs;
-  const reverts = (prs?.reverts ?? []).filter((r) => keep(r.user));
-
-  if (sessions.error) {
-    const off = sessions.error instanceof ApiError && /activity/i.test(sessions.error.message);
-    return off ? (
-      <p className="ap-pad ap-muted">
-        Activity is off for this org: admins see no one&rsquo;s sessions. An owner can turn it on in the org&rsquo;s
-        settings.
-      </p>
-    ) : (
-      <p className="ap-pad ap-error" role="alert">
-        {errorText(sessions.error)}{" "}
-        <button className="ap-btn2" onClick={sessions.retry}>
+  const s = sessions.data;
+  if (sessions.error && !s)
+    return (
+      <p className="tu-none tu-w12">
+        What the memory did couldn&apos;t be read: {errorText(sessions.error)}{" "}
+        <button type="button" className="tu-link tu-under" onClick={sessions.retry}>
           Try again
         </button>
       </p>
     );
-  }
-  if (!sessions.ready) return <p className="ap-pad ap-muted">Reading the team&rsquo;s sessions…</p>;
-  const s = sessions.data!;
-  if (!s.by_person) {
-    return (
-      <p className="ap-pad ap-muted">
-        This server doesn&rsquo;t sum sessions by person yet: the Overview shows once it does.
-      </p>
-    );
-  }
-  const t = s.totals;
-  const merged = prs?.merged ?? 0;
-  const withOutcome = t.with_outcome ?? 0;
-  const tiles: [string, string, string, string?][] = [
-    ["Sessions", t.sessions.toLocaleString(), `in ${s.days} days`],
-    ["People", (s.people?.length ?? 0).toLocaleString(), "active in the window"],
-    [
-      "Spend",
-      t.cost_usd != null ? money(t.cost_usd) : "—",
-      t.priced ? `over ${t.priced.toLocaleString()} priced sessions` : "no usage sent yet",
-      "At list price, over the sessions whose usage was sent and priced.",
-    ],
-    [
-      "Went well",
-      withOutcome >= RATE_MIN ? pct(t.went_well ?? 0, withOutcome) : withOutcome ? `${t.went_well} of ${withOutcome}` : "—",
-      withOutcome >= RATE_MIN
-        ? `of ${withOutcome.toLocaleString()} with an outcome`
-        : withOutcome
-          ? "with an outcome; too few for a rate"
-          : "no outcome settled yet",
-    ],
-    ["PRs merged", merged.toLocaleString(), "PRs from agent sessions"],
-    [
-      "Sessions helped",
-      contrib.data ? contrib.data.helped_sessions.toLocaleString() : "—",
-      contrib.error ? "couldn't be read" : contrib.working ? "being worked out" : "by a teammate's advice",
-      "Sessions in the window a team note helped, learned at least partly from someone else's sessions.",
-    ],
-    [
-      "Reverted",
-      (prs?.reverted ?? 0).toLocaleString(),
-      "or caused a regression",
-    ],
-  ];
-  // A figure opened in full, in place of the overview.
-  const noAdvice = contrib.data && contrib.data.notes_from_people === 0;
-  const maxDay = Math.max(0, ...(prs?.merged_by_day ?? []));
-
+  if (!s) return null;
+  const c = contrib.data;
+  const person = (id: string) => b.people.find((p) => p.user.toLowerCase() === id.toLowerCase());
+  const nameOf = (id: string) => person(id)?.name ?? id.split("@")[0]!;
+  const waiting = contrib.error ? (
+    <p className="tu-none">
+      Couldn&apos;t be read.{" "}
+      <button type="button" className="tu-link tu-under" onClick={contrib.retry}>
+        Try again
+      </button>
+    </p>
+  ) : (
+    <p className="tu-none">Working out who taught what…</p>
+  );
+  const none = <p className="tu-none">Not enough shared advice yet: a note is shared once several people&apos;s sessions taught it.</p>;
+  const taught = [...(c?.top_sessions ?? [])].sort((x, y) => y.helped - x.helped);
   return (
     <>
       {open && (
-        <MetricPanel label={USAGE.some((u) => u.id === open) ? "All memory" : "Team notes vs held out"} onClose={() => onOpen(null)}>
-          {!savings.ready || !activity.ready ? (
-            <p className="ap-pad ap-muted">Reading the figure…</p>
-          ) : (
-            <MetricDetail id={open} sv={savings.data} ac={activity.data} s={s} />
-          )}
-        </MetricPanel>
-      )}
-      <dl className="trs-tiles">
-        {tiles.map(([label, value, small, title]) => (
-          <div key={label} title={title}>
-            <dt>{label}</dt>
-            <dd>
-              <span className="trs-fig">
-                <span className="trs-value">{value}</span>
-                <small>{small}</small>
-              </span>
-            </dd>
-          </div>
-        ))}
-      </dl>
-
-      {savings.data?.matched && <Arms sv={savings.data} on={open} onOpen={onOpen} />}
-      <Usage ac={activity.data} s={s} onOpen={onOpen} />
-
-      <Section
-        id="contrib"
-        title="Contributors"
-        lede="Whose sessions taught team advice that later helped other people. A note learned from several people's sessions is shared between them, by each one's share of those sessions; a person's own sessions don't count."
-      >
-        {contrib.error ? (
-          <p className="ap-muted">
-            {contrib.error instanceof ApiError && contrib.error.status === 400
-              ? "This server doesn't credit contributors yet."
-              : errorText(contrib.error)}{" "}
-            <button className="ap-btn2" onClick={contrib.retry}>
-              Try again
-            </button>
-          </p>
-        ) : contrib.working ? (
-          <p className="ap-muted">Working out who taught what…</p>
-        ) : !contrib.ready ? (
-          <p className="ap-muted">Reading the team&rsquo;s advice…</p>
-        ) : noAdvice ? (
-          <p className="ap-muted">
-            Not enough shared advice yet. Team advice is shared once it is learned from several people&rsquo;s
-            sessions; this ranks who taught it once there is some.
-          </p>
-        ) : givers.length ? (
-          <Table<Contributor>
-            label="Contributors"
-            rows={givers}
-            sort="helped"
-            rowKey={(r) => r.user}
-            onRow={(r) => !r.imported && onUser(r.user)}
-            cols={[
-              {
-                id: "user",
-                head: "Person",
-                by: (r) => r.user,
-                cell: (r) =>
-                  r.imported ? (
-                    <span className="ap-muted" title="Runs imported as the org's, graded elsewhere">
-                      Imported runs
-                    </span>
-                  ) : (
-                    <PersonLink user={r.user} onUser={onUser} />
-                  ),
-              },
-              { id: "taught", head: "Advice taught", num: true, by: (r) => r.taught, cell: (r) => r.taught },
-              {
-                id: "ratified",
-                head: "Ratified",
-                num: true,
-                title: "Of the notes they taught, those ratified",
-                by: (r) => r.ratified,
-                cell: (r) => r.ratified,
-              },
-              {
-                id: "helped",
-                head: "Others helped",
-                num: true,
-                title: "Other people's sessions their notes helped, shared between co-teachers",
-                by: (r) => r.helped,
-                cell: (r) => credit(r.helped),
-              },
-              {
-                id: "reach",
-                head: "Reach",
-                num: true,
-                title: "Other people their notes were served to",
-                by: (r) => r.reach,
-                cell: (r) => (r.reach ? `${r.reach} ${r.reach === 1 ? "person" : "people"}` : <Dash />),
-              },
-              {
-                id: "hit",
-                head: "Hit rate",
-                num: true,
-                title: `Of others' sessions their notes were served in, the share that went well (shown past ${RATE_MIN} with an outcome)`,
-                by: (r) => (r.good + r.bad >= RATE_MIN ? r.good / (r.good + r.bad) : -1),
-                cell: (r) => rate(r.good, r.good + r.bad),
-              },
-              {
-                id: "merged",
-                head: "Helped toward a merged PR",
-                num: true,
-                title: "Of the sessions their notes helped, those that merged a PR",
-                by: (r) => r.helped_merged,
-                cell: (r) => credit(r.helped_merged),
-              },
-            ]}
-          />
-        ) : (
-          <p className="ap-muted">{w ? "No one matches." : "No one taught team advice yet."}</p>
-        )}
-      </Section>
-
-      <Section
-        id="usage"
-        title="Usage per person"
-        lede="Who runs the agent, at what cost, and how it goes. A row opens their sessions."
-      >
-        {people.length ? (
-          <Table<Person>
-            label="Usage per person"
-            rows={people}
-            sort="sessions"
-            rowKey={(r) => r.user}
-            onRow={(r) => onUser(r.user)}
-            cols={[
-              { id: "user", head: "Person", by: (r) => r.user, cell: (r) => <PersonLink user={r.user} onUser={onUser} /> },
-              { id: "sessions", head: "Sessions", num: true, by: (r) => r.sessions, cell: (r) => r.sessions.toLocaleString() },
-              {
-                id: "cost",
-                head: "Spend",
-                num: true,
-                title: "At list price, over their priced sessions",
-                by: (r) => r.cost_usd ?? -1,
-                cell: (r) => (r.cost_usd != null ? money(r.cost_usd) : <Dash />),
-              },
-              { id: "tokens", head: "Tokens", num: true, by: (r) => r.tokens, cell: (r) => (r.tokens ? count(r.tokens) : <Dash />) },
-              { id: "turns", head: "Turns", num: true, title: "Model replies", by: (r) => r.turns, cell: (r) => (r.turns ? count(r.turns) : <Dash />) },
-              { id: "tools", head: "Tool calls", num: true, by: (r) => r.tool_calls, cell: (r) => (r.tool_calls ? count(r.tool_calls) : <Dash />) },
-              {
-                id: "errors",
-                head: "Tool errors",
-                num: true,
-                title: "Of the calls whose client counted failures, those that failed",
-                by: (r) => (r.tool_calls_checked ? r.tool_errors / r.tool_calls_checked : -1),
-                cell: (r) =>
-                  r.tool_calls_checked ? (
-                    r.tool_calls_checked >= RATE_MIN ? (
-                      `${((100 * r.tool_errors) / r.tool_calls_checked).toFixed(1)}%`
-                    ) : (
-                      `${r.tool_errors} of ${r.tool_calls_checked}`
-                    )
-                  ) : (
-                    <Dash />
-                  ),
-              },
-              {
-                id: "well",
-                head: "Went well",
-                num: true,
-                title: `Of their sessions with an outcome (a share past ${RATE_MIN})`,
-                by: (r) => (r.with_outcome >= RATE_MIN ? r.went_well / r.with_outcome : -1),
-                cell: (r) => rate(r.went_well, r.with_outcome),
-              },
-              {
-                id: "kinds",
-                head: "Top task types",
-                cell: (r) =>
-                  r.kinds.length ? (
-                    <span className="ap-small tov-kinds">
-                      {r.kinds.map((k) => k.situation || k.category || k.key).join(", ")}
-                    </span>
-                  ) : (
-                    <Dash />
-                  ),
-              },
-              {
-                id: "last",
-                head: "Last active",
-                by: (r) => r.last_at,
-                cell: (r) => (
-                  <span className="ap-muted ap-small" title={when(r.last_at)}>
-                    {day(r.last_at)}
-                  </span>
-                ),
-              },
-            ]}
-          />
-        ) : (
-          <p className="ap-muted">{w ? "No one matches." : `No sessions in the last ${s.days} days.`}</p>
-        )}
-      </Section>
-
-      <Section
-        id="helpful"
-        title="Most helpful sessions"
-        lede="Sessions team advice was learned from, by how many later sessions of other people that advice helped. Each opens its trace."
-      >
-        {contrib.data && !noAdvice ? (
-          helpful.length ? (
-            <Table<Helpful>
-              label="Most helpful sessions"
-              rows={helpful}
-              sort="helped"
-              rowKey={(r) => r.id}
-              onRow={(r) => onTrace(r.id)}
-              cols={[
-                {
-                  id: "title",
-                  head: "Session",
-                  cell: (r) => (
-                    <span className="tov-title" title={r.title}>
-                      {r.title || "(no request)"}
-                    </span>
-                  ),
-                },
-                {
-                  id: "user",
-                  head: "Whose",
-                  by: (r) => r.user,
-                  cell: (r) => <PersonLink user={r.user} onUser={r.user === "imported" ? undefined : onUser} />,
-                },
-                {
-                  id: "at",
-                  head: "When",
-                  by: (r) => r.at,
-                  cell: (r) => (
-                    <span className="ap-muted ap-small" title={when(r.at)}>
-                      {day(r.at)}
-                    </span>
-                  ),
-                },
-                { id: "notes", head: "Notes learned", num: true, by: (r) => r.notes, cell: (r) => r.notes },
-                { id: "helped", head: "Later sessions helped", num: true, by: (r) => r.helped, cell: (r) => r.helped },
-                {
-                  id: "merged",
-                  head: "With a merged PR",
-                  num: true,
-                  by: (r) => r.helped_merged,
-                  cell: (r) => r.helped_merged,
-                },
-              ]}
-            />
-          ) : (
-            <p className="ap-muted">
-              {w ? "Nothing matches." : `No session's advice helped someone else in the last ${s.days} days.`}
-            </p>
-          )
-        ) : (
-          <p className="ap-muted">
-            {contrib.data
-              ? "Not enough shared advice yet."
-              : contrib.error
-                ? "Couldn't be read."
-                : contrib.working
-                  ? "Working out who taught what…"
-                  : "Reading…"}
-          </p>
-        )}
-      </Section>
-
-      <Section
-        id="prs"
-        title="PRs from agent sessions"
-        lede="The PRs agents opened or pushed to, as their transcripts show, and what GitHub said became of them. A PR several sessions touched counts once (once per person in the table)."
-      >
-        <div className="tov-two">
-          <div>
-            <h3>Merged per day</h3>
-            {merged ? (
-              <>
-                <div className="tov-cols" role="img" aria-label="PRs merged each day">
-                  {(prs?.merged_by_day ?? []).map((n, i) => (
-                    <span
-                      key={i}
-                      title={`${n} merged`}
-                      style={{ height: maxDay ? `${Math.max(n ? 6 : 1, (100 * n) / maxDay)}%` : undefined }}
-                    />
-                  ))}
-                </div>
-                <p className="ap-muted ap-small tov-axis">
-                  <span>{s.days} days ago</span>
-                  <span>today · {merged.toLocaleString()} merged</span>
-                </p>
-              </>
-            ) : (
-              <p className="ap-muted">No PR from an agent session merged in the last {s.days} days.</p>
-            )}
-          </div>
-          <div>
-            <h3>Recent reverts and regressions</h3>
-            {reverts.length ? (
-              <Table<Revert>
-                label="Recent reverts and regressions"
-                rows={reverts}
-                sort="at"
-                rowKey={(r) => `${prName(r)}:${r.kind}`}
-                onRow={(r) => onTrace(r.session)}
-                cols={[
-                  { id: "pr", head: "PR", cell: (r) => <span className="trs-mono">{prName(r)}</span> },
-                  { id: "user", head: "Whose", cell: (r) => <PersonLink user={r.user} onUser={onUser} /> },
-                  {
-                    id: "what",
-                    head: "What happened",
-                    cell: (r) =>
-                      r.kind === "reverted"
-                        ? `Reverted${r.by != null ? ` by #${r.by}` : ""}`
-                        : `Regression${r.by != null ? `, fixed by #${r.by}` : ""}`,
-                  },
-                  {
-                    id: "at",
-                    head: "When",
-                    by: (r) => r.at,
-                    cell: (r) => (
-                      <span className="ap-muted ap-small" title={when(r.at)}>
-                        {day(r.at)}
-                      </span>
-                    ),
-                  },
-                ]}
-              />
-            ) : (
-              <p className="ap-muted">None in the last {s.days} days.</p>
-            )}
-          </div>
+        <div className="studio ap lr ad trc tu-detail">
+          <MetricPanel label="What the memory did" onClose={() => onOpen(null)}>
+            {!savings.ready || !activity.ready ? <p className="ap-pad ap-muted">Reading the figure…</p> : <MetricDetail id={open} sv={savings.data} ac={activity.data} s={s} />}
+          </MetricPanel>
         </div>
-        <h3 className="tov-gap">Per person</h3>
-        {people.some((p) => p.prs.opened) ? (
-          <Table<Person>
-            label="PRs per person"
-            rows={people.filter((p) => p.prs.opened)}
-            sort="merged"
-            rowKey={(r) => r.user}
-            onRow={(r) => onUser(r.user)}
-            cols={[
-              { id: "user", head: "Person", by: (r) => r.user, cell: (r) => <PersonLink user={r.user} onUser={onUser} /> },
-              { id: "opened", head: "Opened", num: true, by: (r) => r.prs.opened, cell: (r) => r.prs.opened },
-              { id: "merged", head: "Merged", num: true, by: (r) => r.prs.merged, cell: (r) => r.prs.merged },
-              {
-                id: "rate",
-                head: "Merge rate",
-                num: true,
-                title: `Merged ÷ (merged + closed unmerged); still-open PRs are left out (a share past ${RATE_MIN})`,
-                by: (r) => {
-                  const d = r.prs.merged + r.prs.closed;
-                  return d >= RATE_MIN ? r.prs.merged / d : -1;
-                },
-                cell: (r) => rate(r.prs.merged, r.prs.merged + r.prs.closed),
-              },
-              {
-                id: "standing",
-                head: "Stood 14 days",
-                num: true,
-                title: "Merged at least 14 days ago, with no revert or regression since",
-                by: (r) => r.prs.standing,
-                cell: (r) => r.prs.standing,
-              },
-              { id: "reverted", head: "Reverted", num: true, by: (r) => r.prs.reverted, cell: (r) => r.prs.reverted },
-              {
-                id: "ttm",
-                head: "Median to merge",
-                num: true,
-                title: "From their first session on a PR to its merge",
-                by: (r) => r.prs.median_hours_to_merge ?? Infinity,
-                cell: (r) => (r.prs.median_hours_to_merge != null ? hours(r.prs.median_hours_to_merge) : <Dash />),
-              },
-              {
-                id: "spm",
-                head: "Spend per merge",
-                num: true,
-                title: "Their spend ÷ their merged PRs",
-                by: (r) => (r.prs.merged && r.cost_usd != null ? r.cost_usd / r.prs.merged : -1),
-                cell: (r) => (r.prs.merged && r.cost_usd != null ? money(r.cost_usd / r.prs.merged) : <Dash />),
-              },
-              {
-                id: "repos",
-                head: "Repos",
-                cell: (r) => <span className="ap-small tov-kinds">{r.prs.repos.join(", ")}</span>,
-              },
-            ]}
+      )}
+      <Used
+        ac={activity.data}
+        s={s}
+        helped={[c ? n0(c.helped_sessions) : "—", c ? "" : contrib.error ? "couldn't be read" : "being worked out"]}
+        onOpen={onOpen}
+      />
+      {savings.data?.matched ? <Arms sv={savings.data} on={open} onOpen={onOpen} /> : <Panel title="With a team note, and without" cls="tu-w8"><p className="tu-none">{savings.ready ? "Nothing to compare yet." : "Reading…"}</p></Panel>}
+      <Panel
+        title="Sessions the team learned most from"
+        cls="tu-w12"
+        tip="Sessions team advice was learned from, by how many later sessions of other people that advice helped. Select one to open it."
+        end={<span className="tu-aside">Later sessions helped</span>}
+      >
+        {!c ? waiting : !taught.length ? none : (
+          <Leaders
+            unit="sessions"
+            more={{ href: helpfulLink(days), say: "See them all in Traces" }}
+            rows={taught.map((r) => ({
+              key: r.id,
+              name: r.title || "(no request)",
+              line: [r.user === "imported" ? "Imported" : nameOf(r.user), day(r.at), `${n0(r.notes)} ${r.notes === 1 ? "note" : "notes"}`, r.helped_merged > 0 && `${n0(r.helped_merged)} led to a merged PR`].filter(Boolean).join(" · "),
+              v: r.helped,
+              say: n0(r.helped),
+              title: r.title,
+              to: `#/sessions?${new URLSearchParams({ show: "all", open: r.id })}`,
+            }))}
           />
-        ) : (
-          <p className="ap-muted">
-            {w ? "No one matches." : `No PR from an agent session in the last ${s.days} days.`}
-          </p>
         )}
-      </Section>
+      </Panel>
     </>
   );
 }

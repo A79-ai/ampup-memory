@@ -687,24 +687,58 @@ impl OrgAnswer {
     }
 }
 
-/// What `store` holds now, as [`Inventory`]. Totals come from each table's snapshot summary (no data
-/// read); the counts by type and connector read the episodes' `source` column alone, every scope's.
-pub async fn inventory(store: &crate::Store) -> anyhow::Result<Inventory> {
-    Ok(holdings(store).await?.0)
+/// Every scope's episodes by type and connector as last counted, each of the snapshot it was counted from: a scope whose
+/// episodes haven't changed since isn't read again. Kept between counts and from one process to the next
+/// (`server::reports`), as a count of every scope reads every file of every episodes table.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Counted {
+    /// What decided each source's type and connector ([`Counted::rule`]): counts made by another rule aren't used.
+    rule: String,
+    /// By namespace.
+    scopes: std::collections::BTreeMap<String, SourceCounts>,
 }
 
-/// [`inventory`], and the facts and bytes (of the episode and fact data files, from the same snapshot summaries)
+/// One scope's, of snapshot `snapshot` of its episodes table `table`: a table made again under the name has another id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SourceCounts {
+    table: String,
+    snapshot: Option<i64>,
+    by_type: Counts<EpisodeKind>,
+    by_connector: Counts<Connector>,
+}
+
+impl Counted {
+    /// The prefixes sources are told apart by, as this build has them.
+    fn rule() -> String {
+        let known = crate::episode_types::known();
+        let engine = crate::episode_types::ENGINE_SOURCES;
+        format!("{known} | {engine:?} | {:?}", Connector::PREFIXES)
+    }
+}
+
+/// What `store` holds now, as [`Inventory`], and the facts and bytes (of the episode and fact data files, from the same snapshot summaries)
 /// each org holds, over its scopes (a person's own memory, no org's, under `crate::usage::SYSTEM`): the gauges
 /// `usage` reports. A scope that doesn't read (an org deleted meanwhile, or half-deleted: its catalog entries
 /// left, their files gone) is left out and said, so one scope never stops the count of all the others; an error
-/// only when no scope read.
-pub async fn holdings(store: &crate::Store) -> anyhow::Result<(Inventory, crate::usage::Gauges)> {
+/// only when no scope read. Totals come from each table's snapshot summary (no data read); the counts by type and
+/// connector read the episodes' `source` column alone, of the scopes whose episodes changed since `counted`, which is
+/// left holding these scopes' counts and no other's.
+pub async fn holdings(
+    store: &crate::Store,
+    counted: &mut Counted,
+) -> anyhow::Result<(Inventory, crate::usage::Gauges)> {
+    let rule = Counted::rule();
+    let before = match std::mem::take(counted) {
+        c if c.rule == rule => c.scopes,
+        _ => Default::default(),
+    };
+    counted.rule = rule;
     let mut inv = Inventory::default();
     let mut by_org = crate::usage::Gauges::new();
     let mut failed = Failed::default();
     for scope in store.scopes().await? {
         let mut one = Inventory::default();
-        let bytes = match scope_holdings(store, &scope, &mut one).await {
+        let bytes = match scope_holdings(store, &scope, &before, counted, &mut one).await {
             Ok(b) => b,
             Err(e) => {
                 failed.left_out("inventory", &scope, e);
@@ -812,6 +846,8 @@ fn add_inventory(to: &mut Inventory, one: Inventory) {
 async fn scope_holdings(
     store: &crate::Store,
     scope: &crate::Scope,
+    before: &std::collections::BTreeMap<String, SourceCounts>,
+    counted: &mut Counted,
     inv: &mut Inventory,
 ) -> anyhow::Result<u64> {
     use crate::Scope;
@@ -830,16 +866,35 @@ async fn scope_holdings(
     );
     if store.has_table(&ident).await? {
         let table = store.catalog().load_table(&ident).await?;
-        for b in crate::scan_rows(&table, Some(&["source"]), None).await? {
-            for source in crate::strings(&b, "source") {
-                *inv.episodes_by_type
-                    .entry(EpisodeKind::of(&source))
-                    .or_default() += 1;
-                *inv.episodes_by_connector
-                    .entry(Connector::of(&source))
-                    .or_default() += 1;
+        let (id, snapshot) = (
+            table.metadata().uuid().to_string(),
+            table.metadata().current_snapshot_id(),
+        );
+        let counts = match before.get(&ns) {
+            Some(c) if c.table == id && c.snapshot == snapshot => c.clone(),
+            _ => {
+                let mut c = SourceCounts {
+                    table: id,
+                    snapshot,
+                    by_type: Default::default(),
+                    by_connector: Default::default(),
+                };
+                for b in crate::scan_rows(&table, Some(&["source"]), None).await? {
+                    for source in crate::strings(&b, "source") {
+                        *c.by_type.entry(EpisodeKind::of(&source)).or_default() += 1;
+                        *c.by_connector.entry(Connector::of(&source)).or_default() += 1;
+                    }
+                }
+                c
             }
+        };
+        for (k, n) in &counts.by_type {
+            *inv.episodes_by_type.entry(*k).or_default() += n;
         }
+        for (k, n) in &counts.by_connector {
+            *inv.episodes_by_connector.entry(*k).or_default() += n;
+        }
+        counted.scopes.insert(ns.clone(), counts);
     }
     match store.schema(scope, crate::MAIN).await? {
         None => inv.schemas.none += 1,

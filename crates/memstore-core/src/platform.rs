@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
+use futures::StreamExt;
 use futures::stream::BoxStream;
 use iceberg::io::{
     FileMetadata, FileRead, FileWrite, InputFile, OutputFile, Storage, StorageConfig,
@@ -46,7 +47,7 @@ pub async fn catalog_from_env() -> Result<Arc<dyn Catalog>> {
     }
     let (c, lasts) = open_from_env().await?;
     Ok(Arc::new(Fresh {
-        held: tokio::sync::Mutex::new((c, reopen_at(lasts))),
+        held: tokio::sync::Mutex::new(Opened::now(c, lasts)),
     }))
 }
 
@@ -58,9 +59,18 @@ const FRESH_FOR: std::time::Duration = std::time::Duration::from_secs(45 * 60);
 /// minute a cached table handle may still be used after it ([`crate::Store::hard_staleness`]).
 const BEFORE_EXPIRY: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// How long opening a catalog again may take: under the time a read of a table waits for an answer
+/// ([`crate::loads`]), so a read given the catalog held meanwhile, or the failure, still has some of its time left.
+const REOPEN_WITHIN: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// After opening a catalog again failed, how long until it is tried again. Nor is one opened with a token about to run
+/// out opened again sooner ([`reopen_after`]).
+const REOPEN_AGAIN: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// When a catalog opened now is opened again: after [`FRESH_FOR`], or two minutes before its token runs out when the
 /// token says how long it has left. A metadata server hands out its cached token with whatever life it has left
-/// (minutes, at times), so an hour can't be assumed from the moment of opening.
+/// (minutes, at times), so an hour can't be assumed from the moment of opening. With less than those two minutes left,
+/// after [`REOPEN_AGAIN`] or when it runs out, not at each call.
 fn reopen_at(lasts: Option<std::time::Duration>) -> std::time::Instant {
     std::time::Instant::now() + reopen_after(FRESH_FOR, lasts)
 }
@@ -70,7 +80,7 @@ fn reopen_after(
     lasts: Option<std::time::Duration>,
 ) -> std::time::Duration {
     match lasts {
-        Some(t) => fresh.min(t.saturating_sub(BEFORE_EXPIRY)),
+        Some(t) => fresh.min(t.saturating_sub(BEFORE_EXPIRY).max(REOPEN_AGAIN.min(t))),
         None => fresh,
     }
 }
@@ -80,27 +90,69 @@ fn reopen_after(
 /// hour). `serve` replaces its whole store on a timer as well.
 #[derive(Debug)]
 struct Fresh {
-    /// The catalog, and when it is opened again.
-    held: tokio::sync::Mutex<(Arc<dyn Catalog>, std::time::Instant)>,
+    held: tokio::sync::Mutex<Opened>,
+}
+
+#[derive(Debug)]
+struct Opened {
+    catalog: Arc<dyn Catalog>,
+    /// When its token runs out: an hour after it was opened, where the token doesn't say.
+    lasts_until: std::time::Instant,
+    /// When it is opened again.
+    reopen: std::time::Instant,
+    /// Why it couldn't be opened again, when it was last tried.
+    failed: Option<String>,
+}
+
+impl Opened {
+    fn now(catalog: Arc<dyn Catalog>, lasts: Option<std::time::Duration>) -> Self {
+        let hour = std::time::Duration::from_secs(3600);
+        Self {
+            catalog,
+            lasts_until: std::time::Instant::now() + lasts.unwrap_or(hour),
+            reopen: reopen_at(lasts),
+            failed: None,
+        }
+    }
 }
 
 impl Fresh {
+    /// The catalog, opened again when due. Every call of the catalog waits here meanwhile, so that has a limit
+    /// ([`REOPEN_WITHIN`]). Where it fails, the one held serves while its token lasts; after that the failure is
+    /// everyone's until the next try ([`REOPEN_AGAIN`]), so those waiting don't each try in turn.
     async fn get(&self) -> iceberg::Result<Arc<dyn Catalog>> {
         let mut held = self.held.lock().await;
-        if std::time::Instant::now() >= held.1 {
-            let (c, lasts) = open_from_env().await.map_err(|e| {
-                iceberg::Error::new(
-                    iceberg::ErrorKind::Unexpected,
-                    format!("opening the catalog again for fresh credentials: {e:#}"),
-                )
-            })?;
-            eprintln!(
-                "memstore: catalog opened again for fresh credentials (its token has {}s left)",
-                lasts.map_or("unknown".into(), |t| t.as_secs().to_string())
-            );
-            *held = (c, reopen_at(lasts));
+        if std::time::Instant::now() >= held.reopen {
+            let opened = tokio::time::timeout(REOPEN_WITHIN, open_from_env())
+                .await
+                .unwrap_or_else(|_| {
+                    Err(anyhow::anyhow!(
+                        "connection error: not opened in {} s",
+                        REOPEN_WITHIN.as_secs()
+                    ))
+                });
+            match opened {
+                Ok((c, lasts)) => {
+                    eprintln!(
+                        "memstore: catalog opened again for fresh credentials (its token has {}s left)",
+                        lasts.map_or("unknown".into(), |t| t.as_secs().to_string())
+                    );
+                    *held = Opened::now(c, lasts);
+                }
+                Err(e) => {
+                    eprintln!("memstore: opening the catalog again failed: {e:#}");
+                    held.failed = Some(format!("{e:#}"));
+                    held.reopen = std::time::Instant::now() + REOPEN_AGAIN;
+                }
+            }
         }
-        Ok(held.0.clone())
+        match &held.failed {
+            Some(e) if std::time::Instant::now() >= held.lasts_until => Err(iceberg::Error::new(
+                iceberg::ErrorKind::Unexpected,
+                format!("opening the catalog again for fresh credentials: {e}"),
+            )),
+            _ => Ok(held.catalog.clone()),
+        }
     }
 }
 
@@ -215,7 +267,7 @@ async fn open_from_env() -> Result<(Arc<dyn Catalog>, Option<std::time::Duration
     let mut lasts = None;
     let props = match platform.as_str() {
         "gcp" => {
-            let (token, ttl) = gcp_token_lasting()?;
+            let (token, ttl) = off_async(gcp_token_lasting).await?;
             lasts = ttl;
             gcp_props_with(&env("GCP_PROJECT")?, &env("GCS_BUCKET")?, token, ttl)
         }
@@ -314,9 +366,7 @@ pub async fn rest(name: &str, props: HashMap<String, String>) -> Result<Arc<dyn 
         cloud_build_needed(w)?;
     }
     let catalog = RestCatalogBuilder::default()
-        .with_storage_factory(Arc::new(BoundedStorageFactory(
-            OpenDalResolvingStorageFactory::new(),
-        )))
+        .with_storage_factory(by_location())
         .load(name, props)
         .await?;
     Ok(Arc::new(catalog))
@@ -431,6 +481,7 @@ async fn turn() -> Turn {
     let permit = STORAGE_REQUESTS.acquire().await.unwrap();
     *HOLDERS.lock().unwrap().entry(who).or_default() += 1;
     waited_turn(who, asked.elapsed());
+    crate::loops::moved();
     Turn {
         _permit: permit,
         _of_loops: of_loops,
@@ -522,6 +573,11 @@ fn by_count(counts: &HashMap<&'static str, usize>) -> String {
             .collect::<Vec<_>>()
             .join(", "),
     }
+}
+
+/// The storage of a catalog whose tables say where they are: one per table location, behind [`BoundedStorage`].
+pub fn by_location() -> Arc<dyn StorageFactory> {
+    Arc::new(BoundedStorageFactory(OpenDalResolvingStorageFactory::new()))
 }
 
 /// Builds the inner factory's storage behind [`BoundedStorage`].
@@ -665,8 +721,150 @@ impl Storage for OwnTokenStorage {
     }
 }
 
+/// Tables' manifests as read, by path: a manifest never changes once written, and a table loaded again (each look-up
+/// among an application's stored spans loads it) read every one of its manifests again, a request each: hundreds on a
+/// table that gains one with each commit. A manifest is asked for only by a manifest list that names it, so one no
+/// snapshot names any more is answered to nobody. One deleted here is dropped; one deleted by another process is held
+/// for [`manifests::TTL`] at most.
+mod manifests {
+    use std::sync::LazyLock;
+    use std::time::{Duration, Instant};
+
+    use bytes::Bytes;
+
+    /// How long a manifest read is answered from memory.
+    const TTL: Duration = Duration::from_secs(3600);
+    /// The most bytes the manifests held take.
+    const CAPACITY: u64 = 8 << 20;
+    /// The largest one held: the small ones are the many.
+    const LARGEST: usize = 64 << 10;
+
+    /// A manifest, and when it was read.
+    type Held = (Instant, Bytes);
+
+    #[derive(Clone)]
+    struct Weigh;
+    impl quick_cache::Weighter<String, Held> for Weigh {
+        fn weight(&self, k: &String, v: &Held) -> u64 {
+            (k.len() + v.1.len()).max(1) as u64
+        }
+    }
+
+    static HELD: LazyLock<quick_cache::sync::Cache<String, Held, Weigh>> =
+        LazyLock::new(|| quick_cache::sync::Cache::with_weighter(1_024, CAPACITY, Weigh));
+
+    /// Whether `path` is a manifest's: not a manifest list's (`snap-..`), which each commit writes anew.
+    fn is(path: &str) -> bool {
+        path.rsplit_once("/metadata/")
+            .is_some_and(|(_, name)| name.ends_with(".avro") && !name.starts_with("snap-"))
+    }
+
+    /// The manifest at `path`, read less than [`TTL`] ago.
+    pub(super) fn get(path: &str) -> Option<Bytes> {
+        if !is(path) {
+            return None;
+        }
+        let (at, held) = HELD.get(path)?;
+        if at.elapsed() < TTL {
+            return Some(held);
+        }
+        HELD.remove(path);
+        None
+    }
+
+    /// Holds `read`, just read at `path`, if it is a manifest.
+    pub(super) fn put(path: &str, read: &Bytes) {
+        if is(path) && read.len() <= LARGEST {
+            // Copied: what was read may be a part of a larger buffer, which it would keep.
+            let held = Bytes::copy_from_slice(read);
+            HELD.insert(path.to_string(), (Instant::now(), held));
+        }
+    }
+
+    /// Drops the manifest at `path`: deleted.
+    pub(super) fn forget(path: &str) {
+        HELD.remove(path);
+    }
+
+    /// Drops every manifest under `prefix`: deleted.
+    pub(super) fn forget_under(prefix: &str) {
+        HELD.retain(|path, _| !path.starts_with(prefix));
+    }
+}
+
+/// The file `path` names, where it is on a disk (`file://`, or a plain path), as the resolving storage finds it.
+fn on_disk(path: &str) -> Option<std::path::PathBuf> {
+    let rest = match path.split_once(":/") {
+        Some((scheme, rest)) => scheme.eq_ignore_ascii_case("file").then_some(rest)?,
+        None => path,
+    };
+    Some(std::path::Path::new("/").join(rest.trim_start_matches('/')))
+}
+
+/// Where the bytes of a table's file (`<table>/<folder>/<name>`) on a disk that several servers may write to are written
+/// before they take its name: `<table>/.writing`, in the table's folder, so a delete of the table takes it, and in none of
+/// the folders its files are listed in.
+fn beside(file: &std::path::Path) -> Option<std::path::PathBuf> {
+    Some(file.parent()?.parent()?.join(".writing"))
+}
+
+/// Has what a server that stopped halfway left beside `path`, a table's file on a disk, deleted once it is old enough
+/// ([`crate::whole_files::clear_later`]): asked the first time this process reaches a file of the table.
+fn clear_beside(path: &str) {
+    static SEEN: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
+    > = std::sync::LazyLock::new(Default::default);
+    if let Some(writing) = on_disk(path).as_deref().and_then(beside)
+        && SEEN.lock().unwrap().insert(writing.clone())
+    {
+        tokio::task::spawn_blocking(move || crate::whole_files::clear_later(writing));
+    }
+}
+
+/// The folder the files of `table` are written in before they take their names ([`beside`]), where it is on a disk.
+pub(crate) fn unfinished_beside(table: &iceberg::table::Table) -> Option<std::path::PathBuf> {
+    let at = located(
+        table.metadata().location(),
+        table.file_io().config().props(),
+    );
+    Some(on_disk(&at)?.join(".writing"))
+}
+
+/// Deletes what is in `dirs` ([`unfinished_beside`]): a text among it, which a purge may not leave. A write under way on
+/// another server then fails, and leaves the file it was to replace as it was.
+pub(crate) fn clear_unfinished(dirs: &[std::path::PathBuf]) -> Result<()> {
+    for dir in dirs {
+        crate::whole_files::clear_all(dir)
+            .with_context(|| format!("delete the unfinished files in {}", dir.display()))?;
+    }
+    Ok(())
+}
+
+/// Puts `bs` at `to` (`path`) whole, by way of `writing` ([`crate::whole_files::replace`]).
+async fn put_whole(
+    writing: std::path::PathBuf,
+    to: std::path::PathBuf,
+    path: &str,
+    bs: Bytes,
+) -> iceberg::Result<()> {
+    // One step that no caller can leave halfway: a future dropped meanwhile doesn't stop it.
+    let done = tokio::task::spawn_blocking(move || {
+        crate::whole_files::replace(&writing, &to, &bs, false, || {
+            #[cfg(debug_assertions)]
+            tokio::runtime::Handle::current()
+                .block_on(crate::pause_here("pause_before_rename"))
+                .map_err(std::io::Error::other)?;
+            Ok(())
+        })
+    })
+    .await;
+    done.unwrap_or_else(|e| Err(std::io::Error::other(e)))
+        .map_err(|e| io_error(format!("write {path}"), e))
+}
+
 /// A storage whose every request waits for a [`STORAGE_REQUESTS`] permit. Readers, writers and the input and
-/// output files it hands out go through it too.
+/// output files it hands out go through it too. On a disk it replaces a file in one step ([`beside`]), as an object store
+/// does.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct BoundedStorage(Arc<dyn Storage>);
 
@@ -684,13 +882,21 @@ impl Storage for BoundedStorage {
     }
 
     async fn read(&self, path: &str) -> iceberg::Result<Bytes> {
+        if let Some(held) = manifests::get(path) {
+            return Ok(held);
+        }
+        clear_beside(path);
         let _turn = turn().await;
         let read = self.0.read(path).await;
         crate::loads::read(path, read.as_ref().map_or(0, |b| b.len()));
+        if let Ok(b) = &read {
+            manifests::put(path, b);
+        }
         read
     }
 
     async fn reader(&self, path: &str) -> iceberg::Result<Box<dyn FileRead>> {
+        clear_beside(path);
         let _turn = turn().await;
         Ok(Box::new(BoundedRead {
             inner: self.0.reader(path).await?,
@@ -701,26 +907,36 @@ impl Storage for BoundedStorage {
 
     async fn write(&self, path: &str, bs: Bytes) -> iceberg::Result<()> {
         let _turn = turn().await;
-        self.0.write(path, bs).await
+        let Some((to, writing)) = on_disk(path).and_then(|to| beside(&to).map(|w| (to, w))) else {
+            return self.0.write(path, bs).await;
+        };
+        let done = put_whole(writing.clone(), to, path, bs).await;
+        // What another server left there since: it may be the only one that reached this table before.
+        tokio::task::spawn_blocking(move || crate::whole_files::clear_later(writing));
+        done
     }
 
+    // In parts, for a table's new files: each has a name of its own, which no reader knows until the table names it.
     async fn writer(&self, path: &str) -> iceberg::Result<Box<dyn FileWrite>> {
         let _turn = turn().await;
         Ok(Box::new(BoundedWrite(self.0.writer(path).await?)))
     }
 
     async fn delete(&self, path: &str) -> iceberg::Result<()> {
+        manifests::forget(path);
         let _turn = turn().await;
         self.0.delete(path).await
     }
 
     async fn delete_prefix(&self, path: &str) -> iceberg::Result<()> {
+        manifests::forget_under(path);
         let _turn = turn().await;
         self.0.delete_prefix(path).await
     }
 
     async fn delete_stream(&self, paths: BoxStream<'static, String>) -> iceberg::Result<()> {
         let _turn = turn().await;
+        let paths = paths.inspect(|p| manifests::forget(p)).boxed();
         self.0.delete_stream(paths).await
     }
 
@@ -910,14 +1126,17 @@ pub fn databricks_props(
     Ok(props)
 }
 
-/// Local filesystem catalog for tests and development.
+/// Local filesystem catalog for tests and development. A file is replaced in one step, as in [`local_dir`]: an episode's
+/// text is read and put again by whatever changes who may read it, two at a time too, and a half-written one read then
+/// would be put back as the text.
 pub async fn local(warehouse: &str) -> Result<Arc<dyn Catalog>> {
+    let files = Moved {
+        now: warehouse.trim_end_matches('/').to_string(),
+        from: vec![],
+    };
     let catalog = MemoryCatalogBuilder::default()
-        .with_storage_factory(Arc::new(OpenDalStorageFactory::Fs))
-        .load(
-            "local",
-            HashMap::from([(MEMORY_CATALOG_WAREHOUSE.into(), warehouse.into())]),
-        )
+        .with_storage_factory(Arc::new(LocalStorageFactory))
+        .load("local", files.props())
         .await?;
     Ok(Arc::new(catalog))
 }
@@ -965,27 +1184,55 @@ pub async fn local_dir(dir: &std::path::Path) -> Result<Arc<dyn Catalog>> {
             .create_namespace(&iceberg::NamespaceIdent::from_strs(ns)?, props.clone())
             .await?;
     }
+    let mut without_namespace = vec![];
     for t in &saved.tables {
-        let ident = iceberg::TableIdent::new(
-            iceberg::NamespaceIdent::from_strs(&t.namespace)?,
-            t.name.clone(),
-        );
-        inner
-            .register_table(&ident, t.metadata_location.clone())
-            .await
-            .with_context(|| format!("reopen table {}", t.name))?;
+        let ident = t.ident()?;
+        if !saved.namespaces.iter().any(|(ns, _)| *ns == t.namespace) {
+            without_namespace.push((ident, t.metadata_location.clone()));
+            continue;
+        }
+        let opened = inner.register_table(&ident, t.metadata_location.clone());
+        if let Err(e) = opened.await {
+            let e = anyhow::Error::from(e);
+            let ns = ident.namespace().to_url_string();
+            // An org's or a team's, whose metadata file is gone: the others are opened all the same. The in-memory catalog
+            // has entered it before it read the file, so it is listed, no table can be made in its place, what needs it is
+            // refused until the file is back ([`crate::missing`]), and a delete of the org takes it.
+            if crate::retry::is_swept(&e) && crate::missing::is_an_orgs(&ns) {
+                eprintln!("{}", crate::missing::said(&ns, &t.name));
+                continue;
+            }
+            return Err(e).with_context(|| cannot_open(&dir, &ident, &t.metadata_location));
+        }
     }
-    let catalog = LocalDirCatalog {
+    let catalog = Arc::new(LocalDirCatalog {
         inner,
         file,
         saved: std::sync::Mutex::new(saved),
+        dropping: Default::default(),
         _lock: lock,
-    };
+    });
+    if !without_namespace.is_empty() {
+        catalog
+            .forget_deleted(&dir, &moved, &without_namespace)
+            .await?;
+    }
     // Kept from the first open after a move on, so a table written before it is found again after the next one.
     if recorded {
         catalog.save(|_| {})?;
     }
-    Ok(Arc::new(catalog))
+    Ok(catalog)
+}
+
+/// What a start says of a table that stops it.
+fn cannot_open(dir: &std::path::Path, table: &iceberg::TableIdent, metadata: &str) -> String {
+    format!(
+        "{}: table {}.{} can't be opened. Nothing was changed. Put its files back from a backup of this directory (its \
+         metadata file is {metadata}), then start again",
+        dir.display(),
+        table.namespace().to_url_string(),
+        table.name()
+    )
 }
 
 /// A local store's file IO property: its warehouse now (`file://<dir>/warehouse`).
@@ -1037,7 +1284,7 @@ impl Moved {
         })
     }
 
-    /// Where a file's bytes are written before they take its name ([`replace_file`]): in the warehouse, so on its disk.
+    /// Where a file's bytes are written before they take its name ([`crate::whole_files`]): in the warehouse, so on its disk.
     fn writing(&self) -> std::path::PathBuf {
         std::path::Path::new(self.now.trim_start_matches("file://")).join(".writing")
     }
@@ -1045,7 +1292,8 @@ impl Moved {
     /// Deletes what a write that never finished left in [`Moved::writing`].
     fn clear_writing(&self) -> iceberg::Result<()> {
         let dir = self.writing();
-        clear_writing(&dir).map_err(|e| io_error(format!("clear {}", dir.display()), e))
+        crate::whole_files::clear_all(&dir)
+            .map_err(|e| io_error(format!("clear {}", dir.display()), e))
     }
 
     fn props(&self) -> HashMap<String, String> {
@@ -1146,63 +1394,12 @@ impl StorageFactory for LocalStorageFactory {
     }
 }
 
-/// The files [`replace_file`] is writing now.
-static WRITING: LazyLock<std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>> =
-    LazyLock::new(Default::default);
-
-/// Puts `bytes` at `to` in one step: written under a name of its own in `writing`, on the same disk, and renamed. A
-/// reader finds the file as it was or as it is now, whole.
-fn replace_file(
-    writing: &std::path::Path,
-    to: &std::path::Path,
-    bytes: &[u8],
-) -> std::io::Result<()> {
-    std::fs::create_dir_all(writing)?;
-    if let Some(dir) = to.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let part = writing.join(uuid::Uuid::new_v4().to_string());
-    WRITING.lock().unwrap().insert(part.clone());
-    let done = std::fs::write(&part, bytes).and_then(|()| {
-        #[cfg(debug_assertions)]
-        tokio::runtime::Handle::current()
-            .block_on(crate::pause_here("pause_before_rename"))
-            .map_err(std::io::Error::other)?;
-        std::fs::rename(&part, to)
-    });
-    if done.is_err() {
-        // What can't be deleted now goes with the next delete or start ([`clear_writing`]).
-        let _ = std::fs::remove_file(&part);
-    }
-    WRITING.lock().unwrap().remove(&part);
-    done
-}
-
-/// Deletes the files in `writing` that no write under way here is of: one process has a local store ([`own`]).
-fn clear_writing(writing: &std::path::Path) -> std::io::Result<()> {
-    let files = match std::fs::read_dir(writing) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        files => files?,
-    };
-    for file in files {
-        let path = file?.path();
-        if WRITING.lock().unwrap().contains(&path) {
-            continue;
-        }
-        match std::fs::remove_file(&path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
 fn io_error(what: String, e: std::io::Error) -> iceberg::Error {
     iceberg::Error::new(iceberg::ErrorKind::Unexpected, what).with_source(e)
 }
 
 /// A local store's files, each at its path under the store's directory now ([`Moved::reach`]), replaced in one step
-/// ([`replace_file`]); a path outside it is refused.
+/// ([`crate::whole_files`]); a path outside it is refused.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct MovedStorage {
     moved: Moved,
@@ -1231,11 +1428,7 @@ impl Storage for MovedStorage {
     async fn write(&self, path: &str, bs: Bytes) -> iceberg::Result<()> {
         let path = self.moved.reach(path)?;
         let to = std::path::PathBuf::from(path.trim_start_matches("file://"));
-        let writing = self.moved.writing();
-        // One step that no caller can leave halfway: a future dropped meanwhile doesn't stop it.
-        let done = tokio::task::spawn_blocking(move || replace_file(&writing, &to, &bs)).await;
-        done.unwrap_or_else(|e| Err(std::io::Error::other(e)))
-            .map_err(|e| io_error(format!("write {path}"), e))
+        put_whole(self.moved.writing(), to, &path, bs).await
     }
 
     // In parts, for a table's new files: each has a name of its own, which no reader knows until the table names it.
@@ -1327,11 +1520,20 @@ struct SavedTable {
     metadata_location: String,
 }
 
+impl SavedTable {
+    fn ident(&self) -> iceberg::Result<iceberg::TableIdent> {
+        let ns = iceberg::NamespaceIdent::from_strs(&self.namespace)?;
+        Ok(iceberg::TableIdent::new(ns, self.name.clone()))
+    }
+}
+
 #[derive(Debug)]
 struct LocalDirCatalog {
     inner: Arc<dyn Catalog>,
     file: std::path::PathBuf,
     saved: std::sync::Mutex<SavedCatalog>,
+    /// Held to write by a drop of a namespace, and to read by whatever puts a table in one.
+    dropping: tokio::sync::RwLock<()>,
     /// Held for the process's life: see [`own`].
     _lock: std::fs::File,
 }
@@ -1379,6 +1581,62 @@ impl LocalDirCatalog {
                 .retain(|t| !(t.namespace == namespace && t.name == ident.name()))
         })
     }
+
+    /// Takes `tables`, whose namespaces this directory has no more, out of catalog.json: a delete before
+    /// [`Catalog::drop_namespace`] refused one with tables left them. Only where the directory of people says that each
+    /// one's org or team was deleted, and has none of its name now; else none goes. No file is deleted.
+    async fn forget_deleted(
+        self: &Arc<Self>,
+        dir: &std::path::Path,
+        moved: &Moved,
+        tables: &[(iceberg::TableIdent, String)],
+    ) -> Result<()> {
+        let store = crate::Store::new(self.clone());
+        let people = crate::people::directory::Directory::fresh(&store).await;
+        let mut left = vec![];
+        for (table, metadata) in tables {
+            let cannot = || cannot_open(dir, table, metadata);
+            let people = match &people {
+                Ok(people) => people,
+                Err(e) => anyhow::bail!("{}: {e:#}", cannot()),
+            };
+            let ns = table.namespace().to_url_string();
+            anyhow::ensure!(crate::offboard::is_deleted(people, &ns), cannot());
+            let at = moved.reach(metadata)?;
+            let at = std::path::Path::new(at.trim_start_matches("file://"));
+            let folder = at.parent().and_then(std::path::Path::parent);
+            let folder = folder.with_context(cannot)?.to_path_buf();
+            left.push((table, files_under(&folder).with_context(cannot)?, folder));
+        }
+        for (table, files, folder) in left {
+            self.forget_table(table)?;
+            eprintln!(
+                "table {}.{} of a deleted org or team is out of {}: its namespace was gone. {files} files are left in {}",
+                table.namespace().to_url_string(),
+                table.name(),
+                self.file.display(),
+                folder.display()
+            );
+        }
+        Ok(())
+    }
+}
+
+/// How many files are under `dir`.
+fn files_under(dir: &std::path::Path) -> std::io::Result<usize> {
+    let entries = match std::fs::read_dir(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        entries => entries?,
+    };
+    let mut files = 0;
+    for entry in entries {
+        let entry = entry?;
+        files += match entry.file_type()?.is_dir() {
+            true => files_under(&entry.path())?,
+            false => 1,
+        };
+    }
+    Ok(files)
 }
 
 #[async_trait::async_trait]
@@ -1423,7 +1681,17 @@ impl Catalog for LocalDirCatalog {
             s.namespaces.push((key, props));
         })
     }
+    /// Refused while it has a table, as other catalogs do: the in-memory catalog would drop the table with it, and leave
+    /// its files and its entry in catalog.json, which then can't be opened again.
     async fn drop_namespace(&self, ns: &iceberg::NamespaceIdent) -> iceberg::Result<()> {
+        let _dropping = self.dropping.write().await;
+        let tables = self.inner.list_tables(ns).await?.len();
+        if tables > 0 {
+            return Err(iceberg::Error::new(
+                iceberg::ErrorKind::PreconditionFailed,
+                format!("namespace {ns:?} still has {tables} tables"),
+            ));
+        }
         self.inner.drop_namespace(ns).await?;
         let key = ns.clone().inner();
         self.save(|s| s.namespaces.retain(|(n, _)| *n != key))
@@ -1439,6 +1707,7 @@ impl Catalog for LocalDirCatalog {
         ns: &iceberg::NamespaceIdent,
         creation: iceberg::TableCreation,
     ) -> iceberg::Result<iceberg::table::Table> {
+        let _dropping = self.dropping.read().await;
         let t = self.inner.create_table(ns, creation).await?;
         self.remember_table(&t)?;
         Ok(t)
@@ -1470,6 +1739,7 @@ impl Catalog for LocalDirCatalog {
         src: &iceberg::TableIdent,
         dest: &iceberg::TableIdent,
     ) -> iceberg::Result<()> {
+        let _dropping = self.dropping.read().await;
         self.inner.rename_table(src, dest).await?;
         self.forget_table(src)?;
         let t = self.inner.load_table(dest).await?;
@@ -1480,6 +1750,7 @@ impl Catalog for LocalDirCatalog {
         ident: &iceberg::TableIdent,
         metadata_location: String,
     ) -> iceberg::Result<iceberg::table::Table> {
+        let _dropping = self.dropping.read().await;
         let t = self.inner.register_table(ident, metadata_location).await?;
         self.remember_table(&t)?;
         Ok(t)
@@ -1534,16 +1805,13 @@ fn gcp_token_lasting() -> Result<(String, Option<std::time::Duration>)> {
     Ok((String::from_utf8(out.stdout)?.trim().to_string(), None))
 }
 
+/// How long the metadata server has to take a connection, and then for each read of its answer (the whole answer has
+/// no limit here): it is on the same machine, and answers in milliseconds.
+const METADATA_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What the metadata server says at `path`. Blocking: from async code, through [`off_async`].
 fn metadata(path: &str) -> Result<String> {
-    use std::io::{Read, Write};
-    let mut s = std::net::TcpStream::connect("metadata.google.internal:80")
-        .with_context(|| format!("the metadata server, for {path}"))?;
-    write!(
-        s,
-        "GET /computeMetadata/v1/{path} HTTP/1.0\r\nHost: metadata.google.internal\r\nMetadata-Flavor: Google\r\n\r\n"
-    )?;
-    let mut resp = String::new();
-    s.read_to_string(&mut resp)?;
+    let resp = metadata_answer(path).with_context(|| format!("the metadata server, for {path}"))?;
     Ok(resp
         .split("\r\n\r\n")
         .nth(1)
@@ -1551,8 +1819,39 @@ fn metadata(path: &str) -> Result<String> {
         .to_string())
 }
 
-fn metadata_token() -> Result<String> {
-    Ok(metadata_token_lasting()?.0)
+fn metadata_answer(path: &str) -> std::io::Result<String> {
+    use std::io::{Read, Write};
+    use std::net::{TcpStream, ToSocketAddrs};
+    let mut s = Err(std::io::Error::other("no address for it"));
+    for addr in "metadata.google.internal:80".to_socket_addrs()? {
+        s = TcpStream::connect_timeout(&addr, METADATA_WITHIN);
+        if s.is_ok() {
+            break;
+        }
+    }
+    let mut s = s?;
+    s.set_read_timeout(Some(METADATA_WITHIN))?;
+    s.set_write_timeout(Some(METADATA_WITHIN))?;
+    write!(
+        s,
+        "GET /computeMetadata/v1/{path} HTTP/1.0\r\nHost: metadata.google.internal\r\nMetadata-Flavor: Google\r\n\r\n"
+    )?;
+    let mut resp = String::new();
+    s.read_to_string(&mut resp)?;
+    Ok(resp)
+}
+
+async fn metadata_token() -> Result<String> {
+    off_async(metadata_token_lasting).await.map(|t| t.0)
+}
+
+/// `ask`, a blocking question to the metadata server or gcloud, off the async threads.
+async fn off_async<T: Send + 'static>(
+    ask: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(ask)
+        .await
+        .map_err(crate::crash::stopped)?
 }
 
 /// The service account's token from the metadata server, and the life it has left (`expires_in`): the server hands
@@ -1655,10 +1954,12 @@ fn own_token_from(
     let (token, lasts) = match fetched {
         Ok(t) => t,
         Err(e) => {
-            // The token held, while it lasts, rather than no storage at all; asked again after ASK_AGAIN.
-            if let Some((t, _)) = held.as_ref()
+            // The token held, while it lasts, rather than no storage at all; asked again ASK_AGAIN from now, however
+            // long this failure took, so those waiting don't each wait through one.
+            if let Some((t, asked)) = held.as_mut()
                 && t.expires > chrono::Utc::now()
             {
+                *asked = std::time::Instant::now();
                 eprintln!(
                     "memstore: taking a new storage token failed (keeping the one held): {e:#}"
                 );
@@ -1690,7 +1991,8 @@ fn own_token_from(
 pub async fn cloud_run_verifies_callers() -> Result<(bool, Vec<String>)> {
     let service = env("K_SERVICE")?;
     // "projects/<number>/regions/<region>"
-    let region = metadata("instance/region")?
+    let region = off_async(|| metadata("instance/region"))
+        .await?
         .rsplit('/')
         .next()
         .unwrap_or_default()
@@ -1699,7 +2001,7 @@ pub async fn cloud_run_verifies_callers() -> Result<(bool, Vec<String>)> {
         "https://run.googleapis.com/v2/projects/{}/locations/{region}/services/{service}",
         env("GCP_PROJECT")?
     );
-    let token = metadata_token()?;
+    let token = metadata_token().await?;
     let client = reqwest::Client::new();
     let get = |u: String| client.get(u).bearer_auth(&token).send();
     let svc: serde_json::Value = get(url.clone()).await?.error_for_status()?.json().await?;
@@ -1833,7 +2135,7 @@ pub async fn bigquery_dml(sql: &str, params: &[(&str, &str, serde_json::Value)])
         .post(format!(
             "https://bigquery.googleapis.com/bigquery/v2/projects/{project}/queries"
         ))
-        .bearer_auth(metadata_token()?)
+        .bearer_auth(metadata_token().await?)
         .json(&body)
         .send()
         .await?;
@@ -1859,7 +2161,7 @@ pub async fn gemini(model: &str, prompt: &str) -> Result<String> {
         .post(format!(
             "https://aiplatform.googleapis.com/v1/projects/{project}/locations/global/publishers/google/models/{model}:generateContent"
         ))
-        .bearer_auth(metadata_token()?)
+        .bearer_auth(metadata_token().await?)
         .json(&serde_json::json!({"contents": [{"role": "user", "parts": [{"text": prompt}]}]}))
         .send()
         .await?;
@@ -1904,7 +2206,7 @@ pub async fn google_groups(email: &str) -> Result<Vec<String>> {
             ),
             ("pageSize", "500".into()),
         ])
-        .bearer_auth(metadata_token()?)
+        .bearer_auth(metadata_token().await?)
         .send()
         .await?;
     let status = resp.status();
@@ -2004,11 +2306,13 @@ mod tests {
             super::reopen_after(fresh, Some(Duration::from_secs(11 * 60))),
             Duration::from_secs(9 * 60)
         );
-        // Under two minutes left: opened again on the next call.
+        // Under two minutes left: opened again shortly, never after it runs out.
         assert_eq!(
             super::reopen_after(fresh, Some(Duration::from_secs(90))),
-            Duration::ZERO
+            super::REOPEN_AGAIN
         );
+        let last = Duration::from_secs(2);
+        assert_eq!(super::reopen_after(fresh, Some(last)), last);
     }
 
     use super::google_caller;

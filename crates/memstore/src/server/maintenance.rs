@@ -323,6 +323,13 @@ impl Config {
 /// what it did as counts for the night's line. Whatever it returns, or however long it takes, the rewrite and the
 /// sweep run after it ([`run_dream`] catches its failure).
 pub async fn dream_step(store: &Store, scope: &Scope, budget: Duration) -> Result<Value> {
+    // What a forget that stopped left of the suggestions about a note, whether or not anything dreams here: no model call.
+    if let Err(e) = crate::dream_notes::settle(store, scope, None, false).await {
+        eprintln!("dream notes {scope}: suggestions about notes that are gone not deleted: {e:#}");
+    }
+    if let Err(e) = crate::dream_notes::settle_changes(store, scope).await {
+        eprintln!("dream notes {scope}: changes that quote what is gone not deleted: {e:#}");
+    }
     if !crate::dream::internal_scheduler() {
         return Ok(json!({"result":"external_scheduler"}));
     }
@@ -343,6 +350,17 @@ pub async fn dream_step(store: &Store, scope: &Scope, budget: Duration) -> Resul
             // restart midway) is gone on with.
             gate.window = running();
             Ok(crate::dream::tick(store, scope, &ex, &gate).await?.counts())
+        }
+        // Where the dream is off, the team's standing rules are still tidied (`AMPUP_MEMORY_DREAM_RULES`): rewordings
+        // and conflicts stood, and were handed, for as long as nothing named the scope.
+        (false, Some(ex)) if crate::settings::DREAM_RULES.get() => {
+            let mut gate = crate::dream::Gate::from_env();
+            gate.budget.until = Some(Instant::now() + budget.mul_f64(0.85));
+            gate.window = running();
+            Ok(
+                json!({"result": "rules_only", "rules": crate::dream::rules_step(store, scope, &ex, &gate).await,
+                    "notes": crate::dream::notes_step(store, scope, &ex, &gate).await}),
+            )
         }
         _ => Ok(json!({"result": "none"})),
     }
@@ -516,6 +534,17 @@ async fn turn(
                 o.insert("usage_days_pruned".into(), v);
             }
         }
+        // Only a warning: failing to work it out is no failure of the night's.
+        match crate::local_usage::quiet(store, scope).await {
+            Ok(0) => {}
+            Ok(n) => {
+                o.insert("usage_totals_missing".into(), json!(n));
+            }
+            Err(e) => eprintln!(
+                "usage totals missing in {scope}: not worked out: {}",
+                super::writer::redacted(&e)
+            ),
+        }
     }
     // 2. The rewrites, each table past its threshold, each only with budget left. The age triggers are read as of
     // the window's close: a table compacted at this hour last night is due again tonight.
@@ -556,6 +585,8 @@ async fn turn(
         }
     }
     let mut purged_episodes = false;
+    // The purge's tables whose replaced files were kept ([`crate::offboard::KeptReplaced`]).
+    let mut kept: Vec<&str> = vec![];
     for &table in &tables {
         if left().is_zero() {
             ended = ended.and(Ended::OutOfBudget);
@@ -574,6 +605,9 @@ async fn turn(
                     && crate::offboard::ERASED_TABLES.contains(&table)
                 {
                     erasure.stop();
+                    if e.is::<crate::offboard::KeptReplaced>() {
+                        kept.push(table);
+                    }
                 }
                 failed(&mut ended, &e)
             }
@@ -609,9 +643,12 @@ async fn turn(
             v["finished"] = json!(false);
             v["left_for_later"] = json!(left + waiting);
         }
-        if took > 0 || failed || left > 0 || waiting > 0 {
+        if !kept.is_empty() {
+            v["replaced_files_kept"] = json!(kept);
+        }
+        if took > 0 || failed || left > 0 || waiting > 0 || !kept.is_empty() {
             let detail = format!(
-                "scheduled purge (deleted at the source or past retention for over {}s): {}{}{}",
+                "scheduled purge (deleted at the source or past retention for over {}s): {}{}{}{}",
                 c.purge_grace.as_secs(),
                 serde_json::to_string(&e.counts).unwrap_or_default(),
                 match waiting {
@@ -626,6 +663,14 @@ async fn turn(
                     (_, 0) => String::new(),
                     (_, n) => format!(
                         ": unfinished ({n} record(s) were written again while it ran and are left for the next night)"
+                    ),
+                },
+                match kept.is_empty() {
+                    true => String::new(),
+                    false => format!(
+                        ": the files that {} had before were kept, as the table didn't read back as it should, and may \
+                         hold what was deleted: a later purge may leave them, so someone has to look",
+                        kept.join(", ")
                     ),
                 }
             );
@@ -776,7 +821,7 @@ async fn delete_unnamed(
     if let Some(scope) = scope
         && !done.due_done.is_empty()
     {
-        let names: Vec<&str> = done.due_done.iter().map(|t| t.name()).collect();
+        let names: Vec<&str> = done.due_done.iter().map(|(t, _)| t.name()).collect();
         let detail = format!(
             "clean-up after a forget or a purge finished: no data file or manifest from before it is left that {} doesn't name",
             names.join(", ")
@@ -786,8 +831,8 @@ async fn delete_unnamed(
             return Some(v);
         }
     }
-    for ident in &done.due_done {
-        if let Err(e) = store.cleared_due(ident).await {
+    for (ident, at) in &done.due_done {
+        if let Err(e) = store.cleared_due(ident, *at).await {
             v["mark_error"] = json!(super::writer::redacted(&e));
         }
     }

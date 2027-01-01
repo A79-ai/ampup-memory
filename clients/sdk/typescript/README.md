@@ -172,7 +172,9 @@ export OTEL_SERVICE_NAME=support-agent
 - An app with its own OpenTelemetry passes `{ tracerProvider }`: spans go through it, under the span the run was
   started in. Nothing else needs OpenTelemetry installed.
 - An app with its own `query` (one a library wrapped) traces that: `instrument().wrap(query)`.
-- Set `OPENINFERENCE_HIDE_INPUTS=true` and `OPENINFERENCE_HIDE_OUTPUTS=true` to keep message text out of the spans.
+- Set `OPENINFERENCE_HIDE_INPUTS=true` and `OPENINFERENCE_HIDE_OUTPUTS=true` to keep message text out of the spans. What
+  another backend was sent stays there: no forget, purge or org delete in AmpUp Memory reaches it. Delete it in that
+  backend, or have it expire there.
 
 Tokens and messages come from the transcripts Claude Code writes on the machine it runs on. A run that keeps none
 (`persistSession: false`) is traced from the messages it gave the app, with tokens it doesn't say call by call in one

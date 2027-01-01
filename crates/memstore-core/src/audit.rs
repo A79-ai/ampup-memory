@@ -302,8 +302,9 @@ pub fn route(path: &str) -> &'static str {
 }
 
 /// The server's MCP tools (every one its `tools/call` runs), and the path a call of each is recorded under.
-const MCP_TOOLS: [(&str, &str); 21] = [
+const MCP_TOOLS: [(&str, &str); 22] = [
     ("search_sessions", "/mcp search_sessions"),
+    ("resume_session", "/mcp resume_session"),
     ("query_memory", "/mcp query_memory"),
     ("get_entity", "/mcp get_entity"),
     ("search_memory", "/mcp search_memory"),
@@ -348,7 +349,7 @@ pub const MCP_WRITES: [&str; 9] = [
 /// `memstore_http_requests_total` and the slow-request line), so a latency dashboard tells the console's pages and
 /// the hooks apart. Not in [`ROUTES`]: the audit log's routes are what analytics reads (the control plane's
 /// funnel counts `other` as a hook's call and `/document` as an upload), so they stay as they are.
-const METRIC_ROUTES: [&str; 33] = [
+const METRIC_ROUTES: [&str; 34] = [
     "/mcp/hook",
     "/lessons",
     "/facts",
@@ -370,6 +371,7 @@ const METRIC_ROUTES: [&str; 33] = [
     "/turns/sessions",
     "/turns/search",
     "/turns/read",
+    "/turns/resume",
     "/feedback",
     "/traces/feedback",
     "/traces/sets",

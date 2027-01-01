@@ -276,6 +276,20 @@ async fn forgotten_memory_leaves_the_training_log() {
         BTreeSet::from([b_id.clone(), c_id.clone()])
     );
 
+    // Two more calls that read `c`, each under readers of its own: the sweep judges each by its own readers, though
+    // their markers are listed one after another and name the same episode.
+    let scope_dir = std::fs::read_dir(log.join("v1/default/_by"))
+        .unwrap()
+        .map(|d| d.unwrap().path().join("episode").join(&c_id))
+        .find(|d| d.is_dir())
+        .expect("c's markers");
+    let of_reader = |call: &str| log.join(format!("v1/default/extract/{}/{call}", &call[..2]));
+    for (call, reader) in [("00carol", "user:carol"), ("00bob", "user:bob")] {
+        std::fs::create_dir_all(of_reader(call)).unwrap();
+        std::fs::write(of_reader(call).join("record.json"), "{}").unwrap();
+        let body = serde_json::json!({"scope": default.to_string(), "acl": [reader]});
+        std::fs::write(scope_dir.join(format!("extract.{call}")), body.to_string()).unwrap();
+    }
     // An ACL narrowed to someone who wasn't a reader leaves no original reader of the episode: its calls go too.
     store
         .change_acl(
@@ -287,6 +301,15 @@ async fn forgotten_memory_leaves_the_training_log() {
         .await
         .unwrap();
     memstore::train_data::sweep(&store, None).await.unwrap();
+    assert!(
+        !of_reader("00carol").join("record.json").exists(),
+        "a call whose reader can no longer read the episode is kept"
+    );
+    assert!(
+        of_reader("00bob").join("record.json").exists(),
+        "a call whose reader still reads the episode is gone"
+    );
+    std::fs::remove_dir_all(of_reader("00bob")).unwrap();
     assert_eq!(logged(&default).await, BTreeSet::from([b_id.clone()]));
 
     // What the server does when `forget_memory` forgets one: purge its calls on the spot.
@@ -772,15 +795,36 @@ async fn an_acl_narrowed_since_closes_the_export() {
         BTreeSet::from([id.clone()]),
         "shared with everyone when it was read"
     );
-    store
-        .change_acl(
-            &scope,
-            "alice",
-            &AclTarget::Episode(id.clone()),
-            &["user:alice".to_string()],
-        )
-        .await
-        .unwrap();
+
+    // Three dreams' calls that showed the episode, as they were once kept: an audience in the record, no ACL on the marker.
+    let log = dir.path().join("log/v1/default");
+    let by = std::fs::read_dir(log.join("_by")).unwrap().next().unwrap();
+    let marks = by.unwrap().path().join("episode").join(&id);
+    let dreamt = [("*", "aa01"), ("user:alice", "bb02"), ("user:bob", "cc03")];
+    for (audience, call) in dreamt {
+        let at = log.join("dream_sweep").join(&call[..2]).join(call);
+        std::fs::create_dir_all(&at).unwrap();
+        let record = serde_json::json!({"id": call, "role": "dream_sweep", "scope": scope.to_string(),
+            "refs": {"audience": audience, "also_read": [&id]}});
+        std::fs::write(at.join("record.json"), record.to_string()).unwrap();
+        let marker = serde_json::json!({"scope": scope.to_string(), "acl": null});
+        let name = format!("dream_sweep.{call}");
+        std::fs::write(marks.join(name), marker.to_string()).unwrap();
+    }
+    let kept = || dreamt.map(|(_, c)| log.join("dream_sweep").join(&c[..2]).join(c).exists());
+    memstore::train_data::sweep(&store, None).await.unwrap();
+    assert_eq!(kept(), [true; 3], "every audience may read it");
+    // The org's now, by its group and no longer by name: where the directory admits every reader, each holds it.
+    extract::readers_through_directory();
+    let episode = AclTarget::Episode(id.clone());
+    let org = format!("group:{}.all", scope.org_name().unwrap());
+    (store.change_acl(&scope, "alice", &episode, &[org]).await).unwrap();
+    memstore::train_data::sweep(&store, None).await.unwrap();
+    assert_eq!(kept(), [true; 3], "alice and bob read what the org shares");
+    let alice = ["user:alice".to_string()];
+    (store.change_acl(&scope, "alice", &episode, &alice).await).unwrap();
+    memstore::train_data::sweep(&store, None).await.unwrap();
+    assert_eq!(kept(), [false, true, false], "only alice may read it now");
     let (ids, report) = exported(&store, &scope, false, &file).await;
     assert!(ids.is_empty(), "alice's alone now: {report:?}");
     assert_eq!(report.left_out["read what not every reader may"], 1);
@@ -966,4 +1010,82 @@ async fn a_call_that_cannot_be_marked_is_not_logged() {
         .unwrap();
     extract::run(&store, &Scope::Org, &ex, 100).await.unwrap();
     assert!(train_log::calls(&Scope::Org).await.unwrap().is_empty());
+}
+
+/// A write that never finished leaves nothing of its call in the log: one that fails takes its file along, and one cut
+/// off by a server that stopped goes at the next start, forget or sweep, or once it is old enough to be no one's.
+#[tokio::test]
+async fn what_an_unfinished_write_left_goes_with_a_forget() {
+    if !crate::own_process("train_log::what_an_unfinished_write_left_goes_with_a_forget") {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log");
+    let beside = log.join(".tmp");
+    std::fs::create_dir_all(&beside).unwrap();
+    unsafe {
+        std::env::set_var("AMPUP_MEMORY_TRAIN_LOG", &log);
+        std::env::set_var("AMPUP_MEMORY_TEST", "left_for_secs=4");
+    }
+    let left = |name: &str, secs: u64| {
+        let f = std::fs::File::create_new(beside.join(name)).unwrap();
+        std::io::Write::write_all(&mut &f, b"xleft").unwrap();
+        let at = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
+        f.set_modified(at).unwrap();
+    };
+    let there = || {
+        let files = std::fs::read_dir(&beside).unwrap();
+        let mut names: Vec<_> =
+            (files.map(|f| f.unwrap().file_name().into_string().unwrap())).collect();
+        names.sort();
+        names
+    };
+    // At the start: an older server's, and one of a name no write here gives.
+    left("record.json.aB3dE6g8", 60);
+    left("notes", 60);
+    assert!(train_log::enabled());
+    assert_eq!(there(), ["notes"]);
+
+    // With each path that takes calls out, even where it finds none of its own.
+    let store = crate::local_store(&dir.path().join("store")).await;
+    let scope = Scope::parse("org:acme").unwrap();
+    store.ensure_scope(&scope).await.unwrap();
+    let mine = "0b7a3b1e-6a55-4c0e-9d5e-0d6a4f1c2b3a";
+    for by in ["forget", "purge", "delete", "sweep"] {
+        left(mine, 60);
+        match by {
+            "forget" => drop(
+                train_log::purge_ref(&scope, "episode", "none")
+                    .await
+                    .unwrap(),
+            ),
+            "purge" => drop(train_log::purge_scope(&scope).await.unwrap()),
+            "delete" => train_log::purge_org("acme").await.unwrap(),
+            _ => drop(memstore::train_data::sweep(&store, None).await.unwrap()),
+        }
+        assert_eq!(there(), ["notes"], "{by}");
+    }
+
+    // One that may be another process's still stays, and goes by itself.
+    left(mine, 0);
+    train_log::purge_ref(&scope, "episode", "none")
+        .await
+        .unwrap();
+    assert_eq!(there(), [mine, "notes"]);
+    tokio::time::sleep(std::time::Duration::from_secs(7)).await;
+    assert_eq!(there(), ["notes"]);
+
+    // A write that can't be put in place.
+    let files = memstore::whole_files::Folder::open(log.to_str().unwrap()).unwrap();
+    files
+        .put("v1/a/one", b"xleft".to_vec(), false)
+        .await
+        .unwrap();
+    let mode = |m| std::fs::set_permissions(log.join("v1/a"), std::fs::Permissions::from_mode(m));
+    mode(0o555).unwrap();
+    let put = files.put("v1/a/two", b"xleft".to_vec(), false).await;
+    mode(0o755).unwrap();
+    assert!(put.is_err());
+    assert_eq!(there(), ["notes"]);
 }

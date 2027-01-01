@@ -69,6 +69,9 @@ pub struct Request {
     /// `write`: the note is the asker's own (`edit_own_advice`), written in their space, not the team's.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub own: bool,
+    /// `ratify`: asked by a person who taught the notes, not an admin ([`crate::advice::check_taught`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub member: bool,
 }
 
 /// How often the writer looks for queued requests.

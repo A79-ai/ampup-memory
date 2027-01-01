@@ -11,10 +11,17 @@
 //!   counts once, at their largest share. `served` and `reach` count the sessions and the other people their notes
 //!   were served to, helped or not; `good` and `bad` how those sessions went ([`crate::sessions::settled`]), for a
 //!   hit rate the page shows only past a minimum. `helped_merged` is the helped credit of sessions with a merged PR.
+//!   `helped_sessions` counts the sessions they helped at all, whole: what people's credits, split, don't sum to.
 //! - **Most helpful sessions** (`top_sessions`): each session notes were learned from, by the later sessions of
 //!   other people those notes helped, most first.
 //! - Counts alone, and `notes` (how many team notes there are): with no note learned from people yet, the page says
 //!   so rather than ranking zeros.
+//!
+//! - **One person's** (`/browse {op: "taught", days?, wait?, user?}`, [`one`]), a person's Usage page: the reader's own,
+//!   so anyone reads what their sessions taught, and with `user`, that person's, for those who read everyone's sessions
+//!   ([`crate::browse::Reader::every_session`]). Never another person's name or session: how many of others' sessions
+//!   their notes helped, and their own sessions those notes came from. How others' sessions went (`good`, `bad`) is
+//!   never told the person themselves: counts over one window less another's would say how one teammate's session went.
 //!
 //! Kept as `agent_sessions` is ([`crate::kept_answers`]): by the reader, the window, main's state and the answer log.
 //!
@@ -39,6 +46,8 @@ use crate::{Principal, Scope, Store, now_micros};
 pub const MAX_DAYS: u64 = 365;
 /// How many of the most helpful sessions the answer lists.
 const TOP_SESSIONS: usize = 20;
+/// How many of one person's own sessions [`one`] lists.
+const OWN_SESSIONS: usize = 5;
 /// The longest title a session carries, in characters.
 const TITLE: usize = 200;
 /// Who an imported run credits.
@@ -47,6 +56,110 @@ const DAY_MICROS: i64 = 86_400_000_000;
 
 /// The answer to `/admin {op: "contributors", days?}` in `scope`, for `who` (an admin the server checked).
 pub async fn run(store: &Store, scope: &Scope, who: &Principal, req: &Value) -> Result<Value> {
+    let (days, wait) = asked(req)?;
+    Ok(match answer(store, scope, who, days, wait, None).await? {
+        Some(kept) => {
+            let mut v = (*kept).clone();
+            if let Some(o) = v.as_object_mut() {
+                o.remove(BY_PERSON);
+                o.remove(HELPED_BY);
+            }
+            v
+        }
+        None => json!({"working": true, "days": days}),
+    })
+}
+
+/// Where [`work`] holds each person's own most helpful sessions, for [`one`]: never answered as it is.
+const BY_PERSON: &str = "by_person";
+
+/// Where [`work`] holds how many later sessions of others each session's notes helped, for [`helped_by`]: never
+/// answered as it is.
+const HELPED_BY: &str = "helped_by";
+
+/// How many later sessions of other people, over the last `days`, the notes learned from each session helped, by the
+/// session's id: those that helped any. For one who reads everyone's sessions (the caller checks), as
+/// `agent_sessions` lists them most helpful first.
+pub(crate) async fn helped_by(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    days: u64,
+) -> Result<BTreeMap<String, i64>> {
+    let all = kept(store, scope, who, days, None).await?;
+    Ok(all[HELPED_BY]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(id, n)| Some((id.clone(), n.as_i64()?)))
+        .collect())
+}
+
+/// The answer to `/browse {op: "taught"}`: the reader's own, or `user`'s for one who reads everyone's sessions
+/// (`every`, the server's to say). Only while the org shows its people's activity, as the figures come of others'
+/// sessions.
+pub async fn one(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    every: bool,
+    req: &Value,
+) -> Result<Value> {
+    let (days, wait) = asked(req)?;
+    let me = crate::auth::acl::norm_id(who.user());
+    let user = match &req["user"] {
+        Value::Null => me.clone(),
+        v => crate::auth::acl::norm_id(
+            v.as_str()
+                .filter(|u| !u.is_empty())
+                .ok_or_else(|| crate::browse::bad("user is a person's id"))?,
+        ),
+    };
+    if user != me && !every {
+        return Err(crate::browse::bad(
+            "you read only what your own sessions taught",
+        ));
+    }
+    let shown = match scope.org_name() {
+        Some(org) => store.directory().await?.dir.shows_activity(org),
+        None => true,
+    };
+    if !shown {
+        return Err(crate::browse::bad(
+            "this org keeps each person's activity to themselves (its activity setting is off)",
+        ));
+    }
+    // One who reads everyone's is answered from the answer kept for them; anyone else's holds their own alone.
+    let own = (!every).then_some(me.as_str());
+    let Some(kept) = answer(store, scope, who, days, wait, own).await? else {
+        return Ok(json!({"working": true, "days": days}));
+    };
+    Ok(match own {
+        Some(_) => (*kept).clone(),
+        None => person(&kept, &user, false),
+    })
+}
+
+/// `user`'s own part of [`work`]'s answer. `own`: they read it themselves.
+fn person(all: &Value, user: &str, own: bool) -> Value {
+    let row = all["people"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|p| p["user"] == user);
+    let n = |k: &str| row.map_or(json!(0), |r| r[k].clone());
+    let mut v = json!({"days": all["days"], "user": user, "taught": n("taught"),
+                       "helped": n("helped_sessions"),
+                       "sessions": all[BY_PERSON].get(user).cloned().unwrap_or(json!([]))});
+    if !own {
+        v["good"] = n("good");
+        v["bad"] = n("bad");
+    }
+    v
+}
+
+/// The window and whether to wait, as a request says them.
+fn asked(req: &Value) -> Result<(u64, bool)> {
     let days = match &req["days"] {
         Value::Null => 30,
         v => v
@@ -60,14 +173,22 @@ pub async fn run(store: &Store, scope: &Scope, who: &Principal, req: &Value) -> 
             .as_bool()
             .ok_or_else(|| crate::browse::bad("wait is true or false"))?,
     };
-    let kept = match wait {
-        true => kept(store, scope, who, days).await?,
-        false => match at_once(store, scope, who, days).await? {
-            Some(kept) => kept,
-            None => return Ok(json!({"working": true, "days": days})),
-        },
-    };
-    Ok((*kept).clone())
+    Ok((days, wait))
+}
+
+/// The answer kept, or `None` while it is worked out for a read asked not to wait. `own`: the reader's part alone.
+async fn answer(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    days: u64,
+    wait: bool,
+    own: Option<&str>,
+) -> Result<Option<Arc<Value>>> {
+    match wait {
+        true => kept(store, scope, who, days, own).await.map(Some),
+        false => at_once(store, scope, who, days, own).await,
+    }
 }
 
 /// How long a read asked not to wait waits for its answer before it says it is being worked out: a kept one answers
@@ -111,19 +232,27 @@ async fn at_once(
     scope: &Scope,
     who: &Principal,
     days: u64,
+    own: Option<&str>,
 ) -> Result<Option<Arc<Value>>> {
     let ns = scope.namespace();
-    let key = format!("{ns}\n{}\n{days}", crate::kept_answers::reader_key(who));
+    let key = format!(
+        "{ns}\n{}\n{days}\n{own:?}",
+        crate::kept_answers::reader_key(who)
+    );
     let start = || {
         let (losses, generation) = (crate::losses(&ns), crate::kept_answers::generation(&ns));
         let (store, scope, who) = (store.clone(), scope.clone(), who.clone());
+        let own = own.map(String::from);
         // As the request's own reads are made: its loads counted as its, served past endings as it is.
         let read = crate::loads::by(
             crate::loads::caller(),
             crate::lagging_past_endings(
                 crate::lags_past_endings(),
                 crate::phases::carry("", async move {
-                    (kept(&store, &scope, &who, days).await, Instant::now())
+                    (
+                        kept(&store, &scope, &who, days, own.as_deref()).await,
+                        Instant::now(),
+                    )
                 }),
             ),
         );
@@ -188,6 +317,15 @@ static KEPT: std::sync::LazyLock<crate::kept_answers::Kept<Value>> =
             .sized("contributors", crate::kept_answers::value_bytes)
     });
 
+/// The answers kept for people reading their own alone ([`one`]): apart, so they push out none of the admins', which
+/// take as long to work out again.
+static OWN: std::sync::LazyLock<crate::kept_answers::Kept<Value>> =
+    std::sync::LazyLock::new(|| {
+        crate::kept_answers::Kept::new(32)
+            .however_old()
+            .sized("contributors_own", crate::kept_answers::value_bytes)
+    });
+
 /// [`work`], kept by the reader, the window, main's state and the answer log, as `agent_sessions` keeps everyone's:
 /// once a session was logged since, the last answer while the next is worked out; never past a loss.
 async fn kept(
@@ -195,6 +333,7 @@ async fn kept(
     scope: &Scope,
     who: &Principal,
     days: u64,
+    own: Option<&str>,
 ) -> Result<std::sync::Arc<Value>> {
     let mark = crate::kept_answers::Mark::read(store, scope).await?;
     let now = store.lagging_visibility(scope, crate::MAIN).await?;
@@ -206,10 +345,20 @@ async fn kept(
     crate::phases::mark("contributors state");
     let key = format!("{}\n{days}", crate::kept_answers::reader_key(who));
     let (store2, scope2, who2) = (store.clone(), scope.clone(), who.clone());
-    KEPT.get(&scope.namespace(), &key, at, true, || async move {
-        work(&store2, &scope2, &who2, days).await
-    })
-    .await
+    let user = own.map(String::from);
+    let answers = match own {
+        Some(_) => &OWN,
+        None => &KEPT,
+    };
+    answers
+        .get(&scope.namespace(), &key, at, true, || async move {
+            let all = work(&store2, &scope2, &who2, days).await?;
+            Ok(match user {
+                Some(user) => person(&all, &user, true),
+                None => all,
+            })
+        })
+        .await
 }
 
 /// Whose a run or session is, as the credit names them.
@@ -398,7 +547,8 @@ async fn work(store: &Store, scope: &Scope, who: &Principal, days: u64) -> Resul
             let bad = t.sessions.values().filter(|c| c.ok == Some(false)).count();
             json!({"user": user, "imported": user == IMPORTED, "taught": t.taught, "ratified": t.ratified,
                    "served": t.sessions.len(), "helped": round2(helped), "reach": reach.len(),
-                   "good": good, "bad": bad, "helped_merged": round2(helped_merged)})
+                   "good": good, "bad": bad, "helped_merged": round2(helped_merged),
+                   "helped_sessions": t.sessions.values().filter(|c| c.help > 0.0).count()})
         })
         .collect();
     people.sort_by(|a, b| {
@@ -418,6 +568,18 @@ async fn work(store: &Store, scope: &Scope, who: &Principal, days: u64) -> Resul
     }
     let mut top: Vec<(&str, usize)> = later.iter().map(|(id, s)| (*id, s.len())).collect();
     top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let mut by_person: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for (id, n) in &top {
+        let l = by_id[id];
+        let theirs = by_person.entry(whose(l)).or_default();
+        if theirs.len() < OWN_SESSIONS {
+            theirs.push(
+                json!({"id": id, "title": title(l), "at": l.asked_at, "helped": n,
+                               "notes": taught_in.get(id).copied().unwrap_or_default()}),
+            );
+        }
+    }
+    let helped_by: BTreeMap<&str, usize> = top.iter().copied().collect();
     let top_sessions: Vec<Value> = top
         .into_iter()
         .take(TOP_SESSIONS)
@@ -439,5 +601,7 @@ async fn work(store: &Store, scope: &Scope, who: &Principal, days: u64) -> Resul
         "helped_sessions": helped_sessions.len(),
         "people": people,
         "top_sessions": top_sessions,
+        (BY_PERSON): by_person,
+        (HELPED_BY): helped_by,
     }))
 }

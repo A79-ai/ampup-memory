@@ -179,7 +179,7 @@ def workspace_deps():
 
 # What a directory snapshot is made of (crates/memstore-core/src/people/directory.rs): a snapshot of an older format
 # would load as the wrong state, so a change to any of these bumps SNAPSHOT_FORMAT (docs/design/directory.md §4).
-SNAPSHOT_PIN = (24, "1edf105fc08843b2")
+SNAPSHOT_PIN = (25, "de28231e75ad53ef")
 SNAPSHOT_ITEMS = (r"struct SnapOrg\b", r"struct SnapKey\b", r"pub fn apply_events\b")
 
 

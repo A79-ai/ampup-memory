@@ -45,6 +45,12 @@ pub fn mine(scope: &Scope) -> bool {
     scope.org_name().map_or(DEFAULT, of_org) == me()
 }
 
+/// Whether any scope filed under `org` is this cell's ([`mine`]): the org's own, or a person's, filed under the default
+/// org.
+pub fn mine_in(org: &str) -> bool {
+    of_org(org) == me() || (org == crate::DEFAULT_ORG && is_default())
+}
+
 /// Whether `org` is another cell's, here on the default cell: never served or loaded here, only sent to that
 /// cell ([`forward`], [`forward_read`]) or refused ([`unavailable`]).
 pub fn elsewhere(org: &str) -> bool {
@@ -195,6 +201,7 @@ pub(super) const ADMIN_READS: &[&str] = &[
     "get_proposal",
     "entity_graph",
     "list_conflicts",
+    "list_resolutions",
     "dream_decisions",
 ];
 

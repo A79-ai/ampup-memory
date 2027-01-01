@@ -18,7 +18,7 @@
 //! after the person's signature), chosen from the person's own map so far and grown when nothing fits, so a
 //! person's notes read as folders, not as one list. A note the person's notes already say isn't kept again.
 //!
-//! What at least [`people`] people (the scope's `share_people`, 3 by default, never below 2) said the same of is
+//! What at least [`people`] people (the scope's `share_people`, 2 by default, never below 2) said the same of is
 //! shared with everyone in the scope ([`share`]): a preference typed or a rule set alike, since both are kept notes.
 //! The sentence shared holds only words (up to their inflection: [`checked`]) that at least that many of those
 //! people's notes use, so no one's own detail reaches anyone else.
@@ -57,12 +57,13 @@ pub fn on() -> bool {
 }
 
 /// How many people must have said the same thing, each in their own memory, before everyone in the scope reads it,
-/// where the scope doesn't say ([`people`]).
-pub const SHARED_AT: usize = 3;
+/// where the scope doesn't say ([`people`]). At 3, a team's rule came after the repeat it was for: of one team's 178
+/// corrections a colleague had given before, 18 had 3 or more people behind them by then, and 70 had 2.
+pub const SHARED_AT: usize = 2;
 
-/// How many people must each show the same thing in their own memory before everyone in `scope` reads it: a kept
-/// note ([`share`]) or a fact of a predicate the schema marks `share` ([`crate::facts_share`]). Its team's or org's
-/// `share_people` setting, else [`SHARED_AT`]; never below 2, so one person's memory never crosses.
+/// How many people must each have kept the same note in their own memory before everyone in `scope` reads it
+/// ([`share`]). Its team's or org's `share_people` setting, else [`SHARED_AT`]; never below 2, so one person's memory
+/// never crosses. An org fact takes its own default ([`crate::facts_share::SHARED_AT`]).
 pub fn people(dir: Option<&crate::people::directory::Directory>, scope: &crate::Scope) -> usize {
     dir.and_then(|d| d.share_people(scope))
         .unwrap_or(SHARED_AT)
@@ -1620,10 +1621,16 @@ pub(crate) fn stems(text: &str) -> HashSet<String> {
 /// How many of each a session is handed: the newest.
 pub(crate) const HANDED: usize = 20;
 /// The most of the team's shared rules read for a session, newest first: each is checked against its task
-/// ([`bearing_on`]), not only the newest [`HANDED`]. A rule older than the newest 20 was never handed.
-pub(crate) const TEAM_READ: usize = 100;
+/// ([`bearing_on`]), not only the newest [`HANDED`]. A rule older than the newest 20 was never handed. At 100, a
+/// team with 120 rules never had its oldest 20 checked: replayed on its repeated corrections, 34 of 178 needed one
+/// of them. The rules are asked [`crate::decide::QUESTIONS_PER_REQUEST`] to a request, all requests at once.
+pub(crate) const TEAM_READ: usize = 300;
 /// The longest note of their own a session is handed: a session's own note (a hook's) is longer, and isn't one.
 pub(crate) const HANDED_CHARS: usize = 600;
+/// What a rule an admin set for the team ([`crate::origin::RULE`]) starts with as handed, after its day.
+const RULE_MARK: &str = "Team rule: ";
+/// The most of [`NOTES`] the team's rules take, in characters, before the user's own notes: one of the longest fits.
+const RULES_ROOM: usize = 800;
 
 /// One thing a session's start hands a person of their own: its words, when it was last said, and the notes that say
 /// it.
@@ -1712,13 +1719,15 @@ pub async fn with_about(
     // Each step, for a slow start's line.
     crate::phases::mark("notes: rows");
     let (mut mine, mut team): (HashMap<String, i64>, HashMap<String, i64>) = Default::default();
+    // The rules an admin set for the team ([`crate::origin::RULE`]).
+    let mut rules: HashMap<String, i64> = HashMap::new();
     // Their profile's newest version (`crate::profile`): by the server, under their own source, theirs alone.
     let mut profile: Option<(String, i64)> = None;
     // Their About you's newest version (`crate::about`): by the server, under their own source, theirs alone.
     let mut about: Option<(String, i64)> = None;
-    // Only their own rows and the share pass's are read: every one this keeps has one of those sources. Each row's
-    // source is compared where it lies, and only those rows' other columns are copied, not every row's (251k on a
-    // busy deployment, 0.7 s and more a start).
+    // Only their own rows, the share pass's and the team's rules are read: every one this keeps is one of those. Each
+    // row's source is compared where it lies, and only those rows' other columns are copied, not every row's (251k on
+    // a busy deployment, 0.7 s and more a start).
     use arrow_array::Array as _;
     use arrow_array::cast::AsArray as _;
     let batches: Vec<_> = snap
@@ -1742,7 +1751,9 @@ pub async fn with_about(
         let documents = b.column_by_name("document").map(|d| d.as_string::<i32>());
         for i in 0..b.num_rows() {
             let source = sources.value(i);
-            if !source.starts_with(&own) && source != shared_source {
+            let rule = crate::profile::author_of(source)
+                .is_some_and(|(_, rest)| crate::origin::rule(rest));
+            if !rule && !source.starts_with(&own) && source != shared_source {
                 continue;
             }
             // Their sessions, transcripts and runs (most of a busy person's rows) are neither a note nor their
@@ -1760,12 +1771,13 @@ pub async fn with_about(
             let commit = commits.value(i);
             let at = (!at.is_null(i)).then(|| at.value(i));
             let document = documents.filter(|d| !d.is_null(i)).map(|d| d.value(i));
-            // What the share pass wrote: under its own author, which no caller is ([`SHARER`]), for everyone.
-            let to = if source == shared_source {
+            // What the share pass wrote: under its own author, which no caller is ([`SHARER`]), for everyone. And the
+            // rules an admin set.
+            let to = if rule || source == shared_source {
                 if vis.acls.get(id).map(Vec::as_slice) != Some(&["*".to_string()][..]) {
                     continue;
                 }
-                &mut team
+                if rule { &mut rules } else { &mut team }
             } else if source.strip_prefix(&own) == Some(crate::about::SOURCE_TAIL) {
                 let t = at.unwrap_or_default();
                 if crate::about::theirs(vis, who.user(), one_caller, id, document, commit)
@@ -1831,13 +1843,17 @@ pub async fn with_about(
         Some(_) => vec![],
         None => newest(mine, HANDED),
     };
+    // A rule found to conflict with a newer standing one waits for review unhanded: the newer is handed alone
+    // ([`crate::dream_rules::waiting`]). Undo the newer, and the older is handed again.
+    for (old, new) in crate::dream_rules::waiting(store, session.scope()).await {
+        if team.contains_key(&new) {
+            team.remove(&old);
+        }
+    }
     let team = newest(team, TEAM_READ);
-    let bodies = store
-        .episode_bodies(
-            session.scope(),
-            raw.iter().chain(&team).map(|(id, _)| id.clone()).collect(),
-        )
-        .await?;
+    let rules = newest(rules, TEAM_READ);
+    let ids = raw.iter().chain(&team).chain(&rules).map(|(id, _)| id);
+    let bodies = session.held_bodies(store, who, ids).await?;
     crate::phases::mark("notes: bodies");
     let day = |at: i64| {
         chrono::DateTime::from_timestamp_micros(at)
@@ -1973,10 +1989,19 @@ pub async fn with_about(
         })
         .collect();
     let mut ids = SharedIds::default();
-    let team = checked(team, TEAM_READ)
-        .await
-        .into_iter()
-        .map(|(_, t, _, id)| {
+    // The rules first, each in its admin's words.
+    let rules = rules.iter().filter_map(|(id, at)| {
+        let t = String::from_utf8_lossy(bodies.get(id)?).trim().to_string();
+        Some((format!("({}) {RULE_MARK}{t}", day(*at)), Some(id.clone())))
+    });
+    let team = rules
+        .chain(
+            checked(team, TEAM_READ)
+                .await
+                .into_iter()
+                .map(|(_, t, _, id)| (t, id)),
+        )
+        .map(|(t, id)| {
             if let Some(id) = id {
                 ids.0.insert(t.clone(), id);
             }
@@ -2020,6 +2045,7 @@ pub async fn own_matching(
                 !s.starts_with("run:")
                     && (!s.starts_with("memstore:")
                         || crate::origin::added(s)
+                        || crate::origin::rule(s)
                         || crate::origin::recorded(s))
             });
             let record = sources[i]
@@ -2139,8 +2165,10 @@ const BROAD: [&str; 8] = [
 /// ([`GENERIC`]: "each", "make"), a number (a note's day, a "top 10"), or a word too broad to tie the two
 /// ([`BROAD`]).
 fn shares_words(task: &HashSet<String>, note: &str) -> bool {
-    let mut words = topic(undated(note));
-    words.extend(short_names(undated(note)));
+    let note = undated(note);
+    let note = note.strip_prefix(RULE_MARK).unwrap_or(note);
+    let mut words = topic(note);
+    words.extend(short_names(note));
     words.iter().any(|w| task.contains(w))
 }
 
@@ -2188,7 +2216,20 @@ pub async fn bearing_on(
         false => None,
     };
     let (kept_mine, kept_team) = match judgement {
-        Some(k) => k,
+        // The team's that apply, the likeliest first: newest first, the right rule passed the judge and was cut
+        // behind newer ones that passed too. Replayed on a team's repeated corrections, the rule each one expected
+        // passed in 72 of 163 and was handed in 16; in 12 of the rest it was the likeliest of all.
+        Some((mine_kept, likely)) => {
+            let mut applies: Vec<(f64, String)> = likely
+                .into_iter()
+                .zip(team)
+                .filter(|(p, _)| *p >= APPLIES_AT)
+                .collect();
+            // Stable: of two as likely, the newer first.
+            applies.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let team = applies.into_iter().map(|(_, t)| t).take(BEARING).collect();
+            return (pick_newest(mine, &mine_kept), team);
+        }
         None => {
             let words = task_words(task);
             let by_words = |notes: &[String]| -> Vec<bool> {
@@ -2197,16 +2238,18 @@ pub async fn bearing_on(
             (by_words(&mine), by_words(&team))
         }
     };
-    let pick = |notes: Vec<String>, keep: &[bool]| -> Vec<String> {
-        notes
-            .into_iter()
-            .zip(keep)
-            .filter(|(_, k)| **k)
-            .map(|(n, _)| n)
-            .take(BEARING)
-            .collect()
-    };
-    (pick(mine, &kept_mine), pick(team, &kept_team))
+    (pick_newest(mine, &kept_mine), pick_newest(team, &kept_team))
+}
+
+/// Of `notes`, the newest [`BEARING`] that `keep` keeps, in their order.
+fn pick_newest(notes: Vec<String>, keep: &[bool]) -> Vec<String> {
+    notes
+        .into_iter()
+        .zip(keep)
+        .filter(|(_, k)| **k)
+        .map(|(n, _)| n)
+        .take(BEARING)
+        .collect()
 }
 
 /// What the decisions model is asked of each note ([`judged`]), the note after it. Asked whether the agent "should
@@ -2245,7 +2288,7 @@ const JUDGE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// ([`APPLIES`]), as a decisions model judges them; none with no model, or when it fails or is slow. Only the
 /// decisions model on the route extraction takes reads them ([`crate::decide::Decider::on_extraction_route`]): a
 /// person's own notes go where the organization's other data goes, never to another provider because its key is set.
-async fn judged(task: &str, mine: &[String], team: &[String]) -> Option<(Vec<bool>, Vec<bool>)> {
+async fn judged(task: &str, mine: &[String], team: &[String]) -> Option<(Vec<bool>, Vec<f64>)> {
     let d = match crate::decide::Decider::on_extraction_route() {
         Ok(d) => d?,
         Err(e) => {
@@ -2298,7 +2341,9 @@ async fn judged(task: &str, mine: &[String], team: &[String]) -> Option<(Vec<boo
             };
             Some((
                 passed("note", mine.len(), BEARS_AT),
-                passed("rule", team.len(), APPLIES_AT),
+                (0..team.len())
+                    .map(|i| a.get(&format!("rule{i}")).map_or(0.0, |a| a.likely()))
+                    .collect(),
             ))
         }
         Ok(Err(e)) => {
@@ -2332,12 +2377,13 @@ pub fn newest((mine, team): (Vec<String>, Vec<String>)) -> (Vec<String>, Vec<Str
 pub const NOTES: usize = 1_200;
 
 /// Of `notes` (the user's own and the team's, newest first), the ones that fit in `room` characters, each counted
-/// with the few its line adds: the user's own first, then the team's. One too long for what is left is passed over
-/// for a shorter one.
+/// with the few its line adds: the rules an admin set for the team first, in at most [`RULES_ROOM`] (the user's own notes
+/// can't crowd them out), then the user's own, then what else the team shares. One too long for what is left is passed
+/// over for a shorter one.
 pub fn within(room: usize, (mine, team): (Vec<String>, Vec<String>)) -> (Vec<String>, Vec<String>) {
-    let mut left = room;
-    let mut take = |notes: Vec<String>| -> Vec<String> {
-        notes
+    let take = |notes: Vec<String>, room: usize| -> (Vec<String>, usize) {
+        let mut left = room;
+        let fit = notes
             .into_iter()
             .filter(|n| {
                 let cost = n.chars().count() + 3;
@@ -2347,10 +2393,16 @@ pub fn within(room: usize, (mine, team): (Vec<String>, Vec<String>)) -> (Vec<Str
                 }
                 fits
             })
-            .collect()
+            .collect();
+        (fit, room - left)
     };
-    let mine = take(mine);
-    (mine, take(team))
+    let (rules, team): (Vec<_>, Vec<_>) = team
+        .into_iter()
+        .partition(|n| undated(n).starts_with(RULE_MARK));
+    let (mut handed, rules_took) = take(rules, room.min(RULES_ROOM));
+    let (mine, mine_took) = take(mine, room - rules_took);
+    handed.extend(take(team, room - rules_took - mine_took).0);
+    (mine, handed)
 }
 
 /// `mine` with their About you (`about`, [`with_about`]) before it, each line once.

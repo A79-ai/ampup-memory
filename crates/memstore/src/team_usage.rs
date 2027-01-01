@@ -13,7 +13,8 @@
 //! repository is the empty name), and each person's cells point at them by position:
 //!
 //! - `use`: `[day, model, repo, harness, tokens, cost_usd, calls]`, a day being its position in the window (0 the
-//!   first). `cost_usd` is at list price, null for a model the price table doesn't name.
+//!   first): the day the calls were made, as a session may go on for days and begin before the window (one whose client
+//!   didn't say is all of the day it began). `cost_usd` is at list price, null for a model the price table doesn't name.
 //! - `runs`: `[day, repo, harness, sessions, with_outcome, went_well, graded, stepped_in, lookups, lookups_again,
 //!   tool_calls, tool_calls_checked, tool_errors, with_usage]`. `stepped_in` (corrected requests, interrupts and mid-turn
 //!   messages) is over the `graded` sessions alone (those of an agent whose hooks record it), and `tool_errors` over the `tool_calls_checked` (the calls of
@@ -22,7 +23,9 @@
 //!   answer who touched it (count each once where people are summed), `{day, repo, harness}` of the first session
 //!   that touched it, `state` (`open`, `merged`, `closed`, `reverted`, `regression`), `merged`, `hours` from that
 //!   session to the merge, `standing` (merged and not undone for [`crate::session_prs::STANDING_DAYS`] days), and
-//!   `rounds` and `ci_green` where its merge reported its reviews and first-push CI.
+//!   `rounds` and `ci_green` where its merge reported its reviews and first-push CI. One on GitHub whose number is
+//!   known says which it is (`pr`, `owner/repo#12`, lower case) and whether a session of theirs opened it (`opened`):
+//!   the sessions saw only some merges, and a console that reads GitHub finds the rest by who wrote these.
 //! - `last_at`: when they last took a step in a session, and `sessions`, `with_usage` (those whose use is known).
 //! - `tools` (their most-called, with failures) and `kinds` (their most frequent kinds of task).
 
@@ -32,7 +35,7 @@ use serde_json::{Value, json};
 
 use crate::agent_sessions::Stepped;
 use crate::session_prs::Pr;
-use crate::session_usage::{ToolUse, Usage};
+use crate::session_usage::{ModelUsage, ToolUse, Usage};
 
 const DAY_MICROS: i64 = 86_400_000_000;
 /// The most tools, and kinds of task, listed for a person.
@@ -97,6 +100,10 @@ struct Seen {
     undone: Option<&'static str>,
     rounds: Option<u32>,
     ci: Option<bool>,
+    /// It is on GitHub, and its number is known.
+    github: bool,
+    /// A session of theirs opened it, not only pushed to it or spoke of it.
+    opened: bool,
 }
 
 #[derive(Default)]
@@ -123,6 +130,8 @@ pub(crate) struct Session<'a> {
     pub repo: Option<&'a str>,
     pub harness: Option<&'a str>,
     pub usage: Option<&'a Usage>,
+    /// Of it, each model's use on each day of the window, as its position.
+    pub used: &'a [(u32, String, ModelUsage)],
     pub went_well: Option<bool>,
     pub stepped: Option<&'a Stepped>,
     /// Its kind of task's key, where one was found.
@@ -147,13 +156,46 @@ pub(crate) struct Tally {
 }
 
 impl Tally {
-    pub(crate) fn add(&mut self, s: Session<'_>) {
-        let repo = self.repos.id(s.repo.map(str::trim).unwrap_or_default());
+    /// The positions of a session's repository and agent among the names.
+    fn place(&mut self, repo: Option<&str>, harness: Option<&str>) -> (u32, u32) {
         // A program's run of an agent (`claude-code:sdk`) is that agent's.
-        let harness = self.harnesses.id(s
-            .harness
-            .and_then(|h| h.split(':').next())
-            .unwrap_or_default());
+        let agent = harness.and_then(|h| h.split(':').next());
+        (
+            self.repos.id(repo.map(str::trim).unwrap_or_default()),
+            self.harnesses.id(agent.unwrap_or_default()),
+        )
+    }
+
+    /// What `user`'s session used on days of the window ([`Session::used`]).
+    pub(crate) fn used(
+        &mut self,
+        user: &str,
+        repo: Option<&str>,
+        harness: Option<&str>,
+        used: &[(u32, String, ModelUsage)],
+    ) {
+        if used.is_empty() {
+            return;
+        }
+        let (repo, harness) = self.place(repo, harness);
+        let p = self.people.entry(user.to_string()).or_default();
+        for (day, m, x) in used {
+            let e = p
+                .used
+                .entry((*day, self.models.id(m), repo, harness))
+                .or_default();
+            e.tokens = e.tokens.saturating_add(x.tokens());
+            e.calls = e.calls.saturating_add(x.calls);
+            match crate::pricing::model_cost(m, x) {
+                Some(c) => e.cost += c,
+                None => e.unpriced = true,
+            }
+        }
+    }
+
+    pub(crate) fn add(&mut self, s: Session<'_>) {
+        let (repo, harness) = self.place(s.repo, s.harness);
+        self.used(s.user, s.repo, s.harness, s.used);
         let p = self.people.entry(s.user.to_string()).or_default();
         p.sessions += 1;
         p.last = p.last.max(s.last);
@@ -188,18 +230,6 @@ impl Tally {
                 e.calls = e.calls.saturating_add(x.calls);
                 e.errors = e.errors.saturating_add(x.errors);
             }
-            for (m, x) in &u.models {
-                let e = p
-                    .used
-                    .entry((s.day, self.models.id(m), repo, harness))
-                    .or_default();
-                e.tokens = e.tokens.saturating_add(x.tokens());
-                e.calls = e.calls.saturating_add(x.calls);
-                match crate::pricing::model_cost(m, x) {
-                    Some(c) => e.cost += c,
-                    None => e.unpriced = true,
-                }
-            }
         }
         for pr in s.prs {
             let name = crate::agent_sessions::pr_id(pr);
@@ -214,7 +244,10 @@ impl Tally {
                 undone: None,
                 rounds: None,
                 ci: None,
+                github: pr.host.is_none() && pr.number.is_some(),
+                opened: false,
             });
+            e.opened |= pr.how == "created";
             if s.at < e.first {
                 (e.first, e.repo, e.harness) = (s.at, repo, harness);
             }
@@ -286,8 +319,8 @@ impl Tally {
                     .collect();
                 let prs: Vec<Value> = p
                     .prs
-                    .values()
-                    .map(|e| {
+                    .iter()
+                    .map(|(name, e)| {
                         let day = (e.first - first_day)
                             .div_euclid(DAY_MICROS)
                             .clamp(0, n_days as i64 - 1);
@@ -296,13 +329,18 @@ impl Tally {
                             (None, true) => "closed",
                             (None, false) => "open",
                         });
-                        json!({
+                        let mut v = json!({
                             "id": e.id, "day": day, "repo": e.repo, "harness": e.harness, "state": state,
                             "merged": e.merged.is_some(),
                             "hours": e.merged.map(|m| (m - e.first).max(0) as f64 / 3.6e9),
                             "standing": e.undone.is_none() && e.merged.is_some_and(|m| now - m >= stood),
                             "rounds": e.rounds, "ci_green": e.ci,
-                        })
+                        });
+                        if e.github {
+                            v["pr"] = json!(name);
+                            v["opened"] = json!(e.opened);
+                        }
+                        v
                     })
                     .collect();
                 json!({"user": user, "sessions": p.sessions, "with_usage": p.with_usage, "last_at": p.last,

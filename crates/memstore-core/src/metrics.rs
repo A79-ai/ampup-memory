@@ -11,8 +11,8 @@
 //! the public port to the operator's admin key only: never to anyone else.
 
 use prometheus::{
-    Encoder, Histogram, HistogramOpts, IntCounter, IntCounterVec, IntGauge, Opts, Registry,
-    TextEncoder,
+    Encoder, Histogram, HistogramOpts, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts,
+    Registry, TextEncoder,
 };
 
 /// The directory's own metrics: kept with the directory a server holds (so they outlive a store
@@ -317,6 +317,21 @@ pub static NOTES_LEFT_OUT: std::sync::LazyLock<IntCounterVec> = std::sync::LazyL
     )
     .unwrap()
 });
+
+/// Orgs a table of which, or of a team of theirs, has no metadata file ([`crate::missing`]), by the table: what needs it
+/// is refused meanwhile.
+pub static ORGS_MISSING_A_TABLE: std::sync::LazyLock<IntGaugeVec> = std::sync::LazyLock::new(
+    || {
+        IntGaugeVec::new(
+            Opts::new(
+                "memstore_orgs_missing_a_table",
+                "Orgs one of whose tables, or of a team's of theirs, has no metadata file, by table: what needs it is answered 503",
+            ),
+            &["table"],
+        )
+        .unwrap()
+    },
+);
 
 /// Tables a purge dropped whose metadata files it then couldn't delete (`Store::purge_tables`).
 pub static PURGED_TABLE_METADATA_LEFT: std::sync::LazyLock<IntCounter> = std::sync::LazyLock::new(
@@ -895,6 +910,11 @@ impl Metrics {
         self.register(Box::new(LANCE_CACHE_EVICTED_BYTES.clone()));
         self.register(Box::new(MEMORY_PRESSURE.clone()));
         self.register(Box::new(MEMORY_SHED.clone()));
+        self.register(Box::new(crate::silence::SILENT.clone()));
+        self.register(Box::new(crate::loops::SILENT.clone()));
+        self.register(Box::new(crate::loops::STUCK.clone()));
+        self.register(Box::new(crate::silence::GIVEN_UP.clone()));
+        self.register(Box::new(crate::own_rows::GIVEN_UP.clone()));
     }
 
     /// Set what is read when scraped: the memory in use and the limit.

@@ -2396,7 +2396,8 @@ async fn a_conflict_reaches_only_readers_of_both_facts_and_goes_with_either() {
 /// An org admin reviews the dream's decisions over the whole org's memory (`/admin dream_decisions`, `view` `org`),
 /// whoever's memory each rests on, and their own only (`view` `mine`, the default) as a member reads them. A dream
 /// pass over acme ends a team-wide value and, in Bob's own pass, his older private value. Alice, acme's admin, lists
-/// the team's ending in both views and Bob's only in the org's, and may undo it there; Bob, a member, lists neither.
+/// the team's ending in both views and Bob's only in the org's, and may undo it there. Bob, a member, lists and
+/// reviews his own alone; the team's, the org's view and a pass are refused him, and his own is refused Carol.
 /// A decision the model was unsure of waits for a person; once it has waited `AMPUP_MEMORY_DREAM_WAIT_DAYS` with no
 /// one reviewing it, the sweep applies it, recorded as reviewed by the engine (`auto`, the days it waited), so Review
 /// shows who and when, and an admin may still undo it.
@@ -2427,6 +2428,7 @@ async fn a_dream_decision_left_waiting_applies_on_its_own() {
         std::env::set_var("AMPUP_MEMORY_LLM_MODEL", "stand-in");
     }
     let (_dir, store, s, issuer) = crate::dream_prune::serve_acme().await;
+    crate::dream_prune::extracts(&s, true).await;
     let acme = Scope::org("acme").unwrap();
     let everyone = format!("group:{}", auth::acl::org_wide("acme"));
     for (day, value) in [("2026-03-02", "gke-a"), ("2026-06-10", "gke-b")] {
@@ -2559,6 +2561,7 @@ async fn the_dream_step_applies_what_waited_once_a_night() {
     use memstore::dream::Gate;
     use memstore::server::dream_review::AUTO_BY;
     let (_dir, store, s, issuer) = crate::dream_prune::serve_acme().await;
+    crate::dream_prune::extracts(&s, true).await;
     let acme = Scope::org("acme").unwrap();
     let everyone = format!("group:{}", auth::acl::org_wide("acme"));
     let alice = crate::isolation::id_token(&issuer, "alice@acme.com");
@@ -2684,6 +2687,42 @@ async fn the_dream_step_applies_what_waited_once_a_night() {
         .await
         .unwrap();
     assert!(r.waited.is_none(), "{r:?}");
+
+    // With extraction off, one waiting is neither applied nor listed, and those applied still are; what rests on a
+    // forgotten note is let go all the same.
+    let r = deploys("2026-11-01", "gke-d").await;
+    assert_eq!(r.waiting, 1, "{r:?}");
+    review(2, 1).await;
+    crate::dream_prune::extracts(&s, false).await;
+    review(2, 0).await;
+    let newer = store
+        .current_episodes(&acme)
+        .await
+        .unwrap()
+        .into_values()
+        .find(|e| e.source == "note:2026-09-01")
+        .unwrap();
+    store
+        .change_acl(
+            &acme,
+            "admin",
+            &memstore::AclTarget::Episode(newer.episode_id),
+            &[memstore::FORGOTTEN.to_string()],
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let off = Gate {
+        waited: Some(0),
+        ..never
+    };
+    let r = memstore::dream::tick(&store, &acme, &ex, &off)
+        .await
+        .unwrap();
+    let why = memstore::dream::EXTRACTION_OFF;
+    assert_eq!(r.waited.as_ref().unwrap()["skipped_for"], why, "{r:?}");
+    assert_eq!((r.skipped_for, r.calls), (Some(why), 0), "{r:?}");
+    assert!(r.released > 0, "{r:?}");
 }
 
 /// An ending of acme for each of `things` that waits for a person: of what an older note says of `thing-<i>` by a newer
@@ -2758,6 +2797,7 @@ async fn decisions_that_waited_apply_together_each_once_and_none_with_another() 
     }
     use memstore::server::dream_review::{AUTO_BY, apply_waited, apply_waited_by};
     let (_dir, store, s, issuer) = crate::dream_prune::serve_acme().await;
+    crate::dream_prune::extracts(&s, true).await;
     let acme = Scope::org("acme").unwrap();
     let alice = crate::isolation::id_token(&issuer, "alice@acme.com");
     let ask = |req: Value| {
@@ -2966,6 +3006,7 @@ async fn a_dream_decision_waiting_behind_many_newer_ones_still_applies() {
         std::env::set_var("AMPUP_MEMORY_LLM_MODEL", "stand-in");
     }
     let (_dir, store, s, issuer) = crate::dream_prune::serve_acme().await;
+    crate::dream_prune::extracts(&s, true).await;
     let acme = Scope::org("acme").unwrap();
     let everyone = format!("group:{}", auth::acl::org_wide("acme"));
     for (day, value) in [("2026-03-02", "gke-a"), ("2026-06-10", "gke-b")] {
@@ -3059,9 +3100,9 @@ async fn a_dream_decision_waiting_behind_many_newer_ones_still_applies() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_org_admin_reviews_the_whole_orgs_dream_and_a_member_none() {
+async fn an_org_admin_reviews_the_whole_orgs_dream_and_a_member_their_own() {
     if !crate::own_process(
-        "access_flow::an_org_admin_reviews_the_whole_orgs_dream_and_a_member_none",
+        "access_flow::an_org_admin_reviews_the_whole_orgs_dream_and_a_member_their_own",
     ) {
         return;
     }
@@ -3075,6 +3116,7 @@ async fn an_org_admin_reviews_the_whole_orgs_dream_and_a_member_none() {
         std::env::set_var("AMPUP_MEMORY_LLM_MODEL", "stand-in");
     }
     let (_dir, store, s, issuer) = crate::dream_prune::serve_acme().await;
+    crate::dream_prune::extracts(&s, true).await;
     let acme = Scope::org("acme").unwrap();
     let everyone = format!("group:{}", auth::acl::org_wide("acme"));
     let bob_acl = "user:bob@acme.com";
@@ -3192,14 +3234,74 @@ async fn an_org_admin_reviews_the_whole_orgs_dream_and_a_member_none() {
             "{view:?}: {l} beside {org}"
         );
     }
-    // Bob, a member, reviews no one's: refused in either view, his own included.
-    for view in [None, Some("mine"), Some("org")] {
+    // Bob, a member, reviews his own: the ending of his private value, never the team's, though he reads its facts.
+    for view in [None, Some("mine")] {
         let (status, l) = list(bob.clone(), view).await;
-        assert_ne!(status, 200, "{view:?}: {l}");
-        assert!(
-            !l.to_string().contains("gke-") && !l.to_string().contains("bobsecret"),
-            "{l}"
+        assert_eq!(status, 200, "{view:?}: {l}");
+        assert!(!bobs(&l).is_empty(), "{view:?}: {l}");
+        assert!(!l.to_string().contains("gke-"), "{view:?}: {l}");
+        assert_eq!(
+            l["result"]["counts"]["applied"].as_u64(),
+            Some(bobs(&l).len() as u64),
+            "{view:?}: {l}"
         );
+    }
+    // The org's view, and the passes' outcomes over it, are its admins'.
+    let (status, l) = list(bob.clone(), Some("org")).await;
+    assert_ne!(status, 200, "{l}");
+    assert!(
+        !l.to_string().contains("gke-") && !l.to_string().contains("bobsecret"),
+        "{l}"
+    );
+    let ask = |bearer: String, req: Value| {
+        let s = s.clone();
+        async move { crate::isolation::post(&format!("{s}/admin"), &bearer, &req).await }
+    };
+    for req in [
+        json!({"op": "dream_decisions", "org": "acme", "passes": 1}),
+        json!({"op": "dream_now", "org": "acme"}),
+    ] {
+        let (status, body) = ask(bob.clone(), req.clone()).await;
+        assert_ne!(status, 200, "{req}: {body}");
+    }
+    // Carol, another member, finds nothing of Bob's, and is refused his decision as one that isn't there. Bob is
+    // refused the team's the same way.
+    let carol = crate::isolation::id_token(&issuer, "carol@acme.com");
+    let (_, l) = list(carol.clone(), None).await;
+    assert!(
+        !l.to_string().contains("gke-") && !l.to_string().contains("bobsecret"),
+        "{l}"
+    );
+    let teams = org["result"]["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d.to_string().contains("gke-a"))
+        .unwrap()["id"]
+        .clone();
+    let his = bobs(&org)[0]["id"].clone();
+    for (who, id) in [(&carol, &his), (&bob, &teams)] {
+        for op in [
+            "undo_dream_decision",
+            "dismiss_dream_decision",
+            "apply_dream_decision",
+        ] {
+            let (status, body) = ask(who.clone(), json!({"op": op, "org": "acme", "id": id})).await;
+            assert_ne!(status, 200, "{op}: {body}");
+            assert!(
+                !body.contains("bobsecret") && !body.contains("gke-"),
+                "{body}"
+            );
+        }
+    }
+    // Bob takes back his own, and applies it again.
+    for (op, stands) in [
+        ("undo_dream_decision", "\"undone\""),
+        ("apply_dream_decision", "\"applied\""),
+    ] {
+        let (status, body) = ask(bob.clone(), json!({"op": op, "org": "acme", "id": his})).await;
+        assert_eq!(status, 200, "{op}: {body}");
+        assert!(body.contains(stands), "{op}: {body}");
     }
     let (status, l) = list(alice.clone(), Some("everyone")).await;
     assert_ne!(status, 200, "an unknown view: {l}");
@@ -3213,13 +3315,12 @@ async fn an_org_admin_reviews_the_whole_orgs_dream_and_a_member_none() {
     .await;
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("\"undone\""), "{body}");
-    let (status, body) = crate::isolation::post(
-        &format!("{s}/admin"),
-        &bob,
-        &json!({"op": "apply_dream_decision", "org": "acme", "id": id}),
-    )
-    .await;
-    assert_ne!(status, 200, "bob, a member, applied a decision: {body}");
+    // Undone by an admin, it is still Bob's to apply again, and no one else's.
+    let apply = json!({"op": "apply_dream_decision", "org": "acme", "id": id});
+    let (status, body) = ask(carol, apply.clone()).await;
+    assert_ne!(status, 200, "carol applied bob's decision: {body}");
+    let (status, body) = ask(bob, apply).await;
+    assert_eq!(status, 200, "{body}");
 }
 
 /// One pull request filed under two spellings of its id (`pr:acme_webapp_412`, as a chat thread's extraction wrote
@@ -3347,6 +3448,8 @@ async fn a_dream_merges_an_id_spelled_two_ways_for_its_audience_alone() {
         .await
         .unwrap();
     assert!(asked.lock().unwrap().is_empty(), "the model was asked");
+    // Review lists what waits, and applies it, only where extraction is on.
+    crate::dream_prune::extracts(&s, true).await;
     // The pull request, at once; the billing topic waits for a person; the two search topics are named apart.
     assert_eq!((r.merged, r.waiting), (1, 1), "{r:?}");
     assert_eq!(r.refused_by.get("merge.names"), Some(&1), "{r:?}");

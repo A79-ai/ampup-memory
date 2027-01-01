@@ -3,6 +3,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ApiError, browse, call, keep, keptAs } from "./api";
 import { plain, usd } from "./format";
 import { InfoTip } from "./InfoTip";
+import { AGAIN_TRIES, againIn } from "./poll";
 import { needsMe, review, type DreamList } from "./review-api";
 import type { Branch, Child, Focus, Listing, Selection } from "./types";
 import { EmptyState, ErrorState, Icon } from "./ui";
@@ -26,10 +27,8 @@ const FACT_SAMPLE = 200;
 export type HrefOf = (f: Focus, options?: Record<string, string>) => string;
 
 export interface HomeProps {
-  /** Its tabs (Overview, Usage), above the rest. */
-  tabs?: React.ReactNode;
   sel: Selection;
-  /** The team the memory read is of, named under the tabs; empty for the whole org, which goes unnamed. */
+  /** The team the memory read is of, named first; empty for the whole org, which goes unnamed. */
   scope: string;
   /** The reader, as the memory names them. */
   me?: string;
@@ -78,8 +77,6 @@ export interface HomeSummary {
     sessions: number;
     served?: number;
     of?: number;
-    /** Sessions, runs and answers begun on each of the last 30 days (UTC day start, µs), oldest first. */
-    by_day?: [number, number][];
   } | null;
   /** The facts that took effect on each of the last 30 days (UTC day start, µs), oldest first (with `week`). */
   month?: { facts: [number, number][] } | null;
@@ -136,6 +133,43 @@ interface ConnectorAnswers {
   usd: number | null;
   connectors: ConnectorPaid[];
 }
+
+/** The skills list's totals (`skills {op: "list"}`), as the Skills page counts them. */
+interface SkillTotals {
+  total?: number;
+  attention_total?: number;
+  origin_totals?: { imported?: number };
+}
+
+/** The month's sessions as Traces lists them: how many, and by the day they ran (UTC day start, µs). */
+interface MonthTraces {
+  sessions?: number;
+  byDay?: [number, number][];
+  refreshing?: boolean;
+}
+
+/** Everyone's, from the answer Traces' own list is a page of. */
+const everyTrace = async (sel: Selection): Promise<MonthTraces> => {
+  const a = await browse<{
+    of?: string;
+    totals?: { sessions: number };
+    by_day?: { day: string; sessions: number }[];
+    refreshing?: boolean;
+  }>({ op: "agent_sessions", whose: "all", days: MONTH_DAYS, limit: 1, automated: false }, sel);
+  // A server before `whose` answers the reader's own.
+  if (a.of !== "everyone") return {};
+  return {
+    sessions: a.totals?.sessions,
+    byDay: a.by_day?.map((d) => [Date.parse(d.day) * 1000, d.sessions]),
+    refreshing: a.refreshing,
+  };
+};
+
+/** The reader's own, with every agent. */
+const ownTraces = async (sel: Selection): Promise<MonthTraces> => {
+  const u = await browse<{ people: { sessions: number }[] }>({ op: "team_usage", days: MONTH_DAYS }, sel);
+  return { sessions: u.people.reduce((n, p) => n + p.sessions, 0) };
+};
 
 /** How many times Home asks again for a part still worked out (an ask that failed included), before it leaves it
  * out. */
@@ -250,7 +284,8 @@ type Got<T> = { key: string; data?: T; failed?: boolean };
 
 /**
  * One read for Home, again when `key` changes; none when `on` is false. A failure leaves its numbers out. `done`:
- * it answered, failed, or isn't made. With a `name`, what this page last read under it shows until then.
+ * it answered, failed, or isn't made. With a `name`, what this page last read under it shows until then. An answer the
+ * server is working out again (`refreshing`) is read again shortly.
  */
 function useGot<T>(key: string, on: boolean, load: () => Promise<T>, name?: string): { data?: T; done: boolean } {
   const as = name && `home:${name}:${key}`;
@@ -258,12 +293,22 @@ function useGot<T>(key: string, on: boolean, load: () => Promise<T>, name?: stri
   useEffect(() => {
     if (!on) return;
     let live = true;
-    (as ? keep(as, load) : load()).then(
-      (data) => live && setGot({ key, data }),
-      () => live && setGot({ key, failed: true }),
-    );
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const ask = (tries: number) =>
+      (as ? keep(as, load) : load()).then(
+        (data) => {
+          if (!live) return;
+          setGot({ key, data });
+          if ((data as { refreshing?: boolean } | null)?.refreshing && tries < AGAIN_TRIES)
+            timer = setTimeout(() => void ask(tries + 1), againIn(tries));
+        },
+        // A read again that fails leaves the last answer.
+        () => live && !tries && setGot({ key, failed: true }),
+      );
+    void ask(0);
     return () => {
       live = false;
+      clearTimeout(timer);
     };
   }, [key, on]);
   const last = as && on ? keptAs<T>(as) : undefined;
@@ -378,7 +423,6 @@ export function Home({
   connect,
   onSummary,
   waiting,
-  tabs,
 }: HomeProps) {
   const key = JSON.stringify([sel.org, sel.team, sel.branch]);
 
@@ -551,21 +595,34 @@ export function Home({
         ? undefined
         : { total: one.conflicts }
       : conflictsGot.data;
-  // The dream's (an org admin's): its last pass, what waits, and what it applied this week, from one decision's read.
-  const dreamGot = useGot(key, each && admin && can.review, () =>
-    review.dream(sel, { status: "applied", since, limit: 1 }),
+  // The dream's: its last pass, what waits, and what it applied this week, from one decision's read. The whole org's
+  // for an admin; a member's is what it decided over their own memory (a server from before that refuses them: none).
+  const dreamGot = useGot(key, each && can.review, () =>
+    review.dream(sel, { view: admin ? "org" : "mine", status: "applied", since, limit: 1 }),
   );
-  const dream = !(admin && can.review) ? undefined : one ? (one.dream ?? undefined) : dreamGot.data;
-  // The skills the dream revised that wait on an admin, which Org review counts beside the dream's decisions: only how
-  // many. Its own read, not a Home part; an engine before the skills list's paging answers no count, and the row is
-  // left out.
-  const revisionsGot = useGot(
+  const dream = !can.review ? undefined : one ? (one.dream ?? undefined) : dreamGot.data;
+  // The skills as the Skills page counts them, and those the dream revised that wait on an admin, which Review's To
+  // decide counts beside the advice waiting. Its own read, not a Home part; an engine before the skills list's paging
+  // answers no count: the root's stands in, and the revisions' row is left out.
+  const skillsGot = useGot(
     key,
-    admin && can.review,
-    () => call<{ attention_total?: number }>(sel, "skills", { op: "list", attention: true, limit: 1 }),
-    "revisions",
+    can.repoSkills || (admin && can.review),
+    () => call<SkillTotals>(sel, "skills", { op: "list", attention: true, limit: 1 }),
+    "skills",
   );
-  const revisions = admin && can.review ? revisionsGot.data?.attention_total : undefined;
+  const listedSkills = can.repoSkills ? skillsGot.data : undefined;
+  const revisions = admin && can.review ? skillsGot.data?.attention_total : undefined;
+  // The episodes as the Episodes page counts them. The root's count is its folder's, which holds sessions' records and
+  // imported skills too.
+  const episodesGot = useGot(
+    key,
+    true,
+    () => browse<{ count: number }>({ op: "episodes", grouped: true, limit: 1 }, sel),
+    "episodes",
+  );
+  // The month's sessions as Traces opens on them: everyone's for an admin, else the reader's own.
+  const tracesGot = useGot(`${key}:${admin}`, true, () => (admin ? everyTrace(sel) : ownTraces(sel)), "traces");
+  const traces = tracesGot.data;
 
   const count = (name: string) => counts?.[name] ?? 0;
   // Empty only once counted: a folder the server is still counting has no count, and never reads as 0.
@@ -654,35 +711,44 @@ export function Home({
     dream !== undefined && {
       key: "dream",
       short: ["dream decision", "dream decisions"],
-      // The whole org's, as Org review lists them.
-      href: href({ kind: "review" }, { tab: "org" }),
-      n: dream.counts.waiting,
-      one: "dream decision waits for the org's review",
-      many: "dream decisions wait for the org's review",
+      // An admin's: the whole org's, as Review's Dream tab lists them under Everyone. A member's: their own.
+      href: href({ kind: "review" }, admin ? { tab: "dream", who: "all" } : { tab: "dream" }),
+      // The decisions about facts: the edits to advice among them are To decide's, their own row below.
+      n: dream.counts.waiting - (dream.counts.waiting_advice ?? 0),
+      one: admin ? "dream decision waits for the org's review" : "dream decision waits for you",
+      many: admin ? "dream decisions wait for the org's review" : "dream decisions wait for you",
+    },
+    dream !== undefined && {
+      key: "advice-edits",
+      short: ["advice edit", "advice edits"],
+      href: href({ kind: "review" }, { tab: "decide" }),
+      n: dream.counts.waiting_advice ?? 0,
+      one: admin ? "edit to advice waits for the org's review" : "edit to your advice waits for you",
+      many: admin ? "edits to advice wait for the org's review" : "edits to your advice wait for you",
     },
     revisions !== undefined && {
       key: "revisions",
       short: ["skill revision", "skill revisions"],
-      // Org review lists them beside the dream's decisions, each with a way to its review on the Skills page.
-      href: href({ kind: "review" }, { tab: "org" }),
+      // Review's To decide lists them, each opening its review there.
+      href: href({ kind: "review" }, { tab: "decide" }),
       n: revisions,
       one: "skill revision waits for the org's review",
       many: "skill revisions wait for the org's review",
     },
     conflicts !== undefined && {
       key: "conflicts",
-      short: ["conflict on what you own", "conflicts on what you own"],
+      short: ["conflict to settle", "conflicts to settle"],
       href: href({ kind: "review" }, { tab: "conflicts", mine: "1" }),
       n: conflicts.total,
-      one: "conflict on what you own",
-      many: "conflicts on what you own",
+      one: "conflict is yours to settle",
+      many: "conflicts are yours to settle",
     },
     admin &&
       !!served && {
         key: "advice",
         short: ["advice to ratify", "advice to ratify"],
-        // Advice's Needs review, over the same week the count is.
-        href: href({ kind: "advice" }, { filter: "review", days: "7" }),
+        // Review's To decide lists them, over the same week the count is.
+        href: href({ kind: "review" }, { tab: "decide" }),
         n: served.waiting,
         one: "piece of team advice served this week waits for ratifying",
         many: "pieces of team advice served this week wait for ratifying",
@@ -693,10 +759,11 @@ export function Home({
   // A day a bar over the last 30 days, for the Served figure: the sessions begun (the org's admins), else the facts
   // learned (everyone who reads the memory). From a server before the month was counted, none.
   const daily = useMemo(() => {
-    const by = admin && one?.activity?.by_day?.length ? one.activity.by_day : one?.month?.facts;
+    if (admin && !tracesGot.done) return null;
+    const by = traces?.byDay?.length ? traces.byDay : one?.month?.facts;
     if (!by?.length) return null;
     return { what: by === one?.month?.facts ? "new facts" : "sessions", days: by };
-  }, [one, admin]);
+  }, [one, admin, tracesGot.done, traces]);
 
   // The month's advice by use, the most used first: what led agents' work.
   const used = useMemo(
@@ -713,7 +780,6 @@ export function Home({
 
   const header = (
     <header className="hm-head">
-      {tabs}
       <div className="hm-title">
         {(scope || updating || (why && kept)) && (
           <p className="hm-scope">
@@ -783,11 +849,13 @@ export function Home({
               {counts ? (
                 <InMemory
                   advice={count("advice")}
-                  skills={count("skills")}
+                  skills={listedSkills?.total ?? count("skills")}
+                  imported={listedSkills?.origin_totals?.imported ?? 0}
                   adviceAt={adviceAt}
                   skillsAt={skillsAt}
-                  traces={counts.sessions ?? undefined}
-                  episodes={counts.sources ?? undefined}
+                  traces={traces?.sessions}
+                  tracesAt={href({ kind: "folder", path: ["sessions"] }, { days: String(MONTH_DAYS), source: "sessions" })}
+                  episodes={episodesGot.data?.count}
                   entities={counts.entities ?? undefined}
                   weekFacts={weekFacts?.count}
                   episodesAt={href({ kind: "episodes" })}
@@ -816,7 +884,7 @@ export function Home({
                         <b>
                           {asked.served.toLocaleString()} of {asked.of.toLocaleString()}
                         </b>{" "}
-                        sessions ({Math.round((asked.served / asked.of) * 100)}%), across {asked.people}{" "}
+                        sessions that reached memory ({Math.round((asked.served / asked.of) * 100)}%), across {asked.people}{" "}
                         {asked.people === 1 ? "teammate" : "teammates"}
                       </>
                     ) : null}
@@ -984,7 +1052,7 @@ function ByReuse({ r }: { r: Reuse }) {
             </p>
           )}
           {r.recall.reads > 0 && (
-            <p>Hooks also recalled {r.recall.facts_served.toLocaleString()} facts unasked; not counted.</p>
+            <p>Hooks also recalled {r.recall.facts_served.toLocaleString()} {r.recall.facts_served === 1 ? "fact" : "facts"} unasked; not counted.</p>
           )}
         </InfoTip>
       </span>
@@ -1212,9 +1280,11 @@ function BoxSkeleton() {
 function InMemory({
   advice,
   skills,
+  imported,
   adviceAt,
   skillsAt,
   traces,
+  tracesAt,
   episodes,
   entities,
   weekFacts,
@@ -1223,9 +1293,12 @@ function InMemory({
 }: {
   advice: number;
   skills: number;
+  /** How many of the skills were imported, not learned here. */
+  imported: number;
   adviceAt: string;
   skillsAt: string;
   traces?: number;
+  tracesAt: string;
   episodes?: number;
   entities?: number;
   weekFacts?: number;
@@ -1254,22 +1327,26 @@ function InMemory({
         <a href={skillsAt}>
           <span className="hm-key hm-key-s" aria-hidden="true" />
           <b className="hm-fig">{skills.toLocaleString()}</b> {skills === 1 ? "skill" : "skills"}
+          {imported > 0 && ` (${imported.toLocaleString()} imported)`}
         </a>
       </p>
       {traces != null && (
         <p className="hm-line">
-          Learned from <b>{traces.toLocaleString()}</b> {traces === 1 ? "trace" : "traces"}
+          <a href={tracesAt}>
+            <b>{traces.toLocaleString()}</b> {traces === 1 ? "session" : "sessions"}
+          </a>{" "}
+          in the last {MONTH_DAYS} days
         </p>
       )}
       <p className="hm-small">
         {episodes != null && (
           <>
-            {episodesAt ? <a href={episodesAt}>{episodes.toLocaleString()} episodes</a> : `${episodes.toLocaleString()} episodes`}
+            {episodesAt ? <a href={episodesAt}>{episodes.toLocaleString()} {episodes === 1 ? "episode" : "episodes"}</a> : `${episodes.toLocaleString()} ${episodes === 1 ? "episode" : "episodes"}`}
             {" · "}
           </>
         )}
-        {entities != null && <a href={factsAt}>{entities.toLocaleString()} entities</a>}
-        {weekFacts != null && <> {"·"} {weekFacts.toLocaleString()} new facts this week</>}
+        {entities != null && <a href={factsAt}>{entities.toLocaleString()} {entities === 1 ? "entity" : "entities"}</a>}
+        {weekFacts != null && <> {"·"} {weekFacts.toLocaleString()} {weekFacts === 1 ? "new fact" : "new facts"} this week</>}
       </p>
     </>
   );

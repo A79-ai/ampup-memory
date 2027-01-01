@@ -34,6 +34,7 @@ import { COMPARE_MIN, count, type Arm, type ModelUse } from "./traceStats";
 import { cutAt, headline, withShortUrls } from "./urls";
 import { UrlText } from "./UrlText";
 import { WholeTranscript } from "./WholeTranscript";
+import { ChainCard, ChainTranscript, useChain } from "./Chain";
 import { SidePanelBar } from "./listKit";
 import { optionsOf } from "../memory/hashOptions";
 import { useSaved } from "../memory/saved";
@@ -1339,6 +1340,7 @@ export function Trace({
     />
   );
 
+  const chain = useChain(sel, id, !!c?.session?.thread && (!savedPage || savedPage.has("transcript", id)));
   if (got?.error)
     return (
       <div className="studio tr">
@@ -2164,6 +2166,8 @@ export function Trace({
         </section>
       )}
 
+      {chain && <ChainCard chain={chain} thread={c.session?.thread ?? ""} onOpen={onOpen} />}
+
       <section className="tr-card" aria-labelledby="tr-conv-h">
         <div className="tr-card-head">
           <h2 id="tr-conv-h">
@@ -2187,7 +2191,7 @@ export function Trace({
             )}
             {c.session?.thread && (!savedPage || savedPage.has("transcript", id)) && (
               <button type="button" className="tr-link" onClick={() => setWholeOf(whole ? null : id)}>
-                {whole ? "Back to the short record" : "Read the full transcript"}
+                {whole ? "Back to the short record" : chain ? "Read it across its agents" : "Read the full transcript"}
               </button>
             )}
           </span>
@@ -2202,7 +2206,9 @@ export function Trace({
         {!whole && convs.some((x) => x.transcript_cut) && (
           <p className="tr-muted tr-small">Its beginning is cut: the last 200,000 characters.</p>
         )}
-        {whole ? (
+        {whole && chain ? (
+          <ChainTranscript key={id} chain={chain} sel={sel} id={id} person={person} at={c.asked_at} />
+        ) : whole ? (
           <WholeTranscript key={id} sel={sel} id={id} person={person} at={c.asked_at} />
         ) : many
           ? segments.map((g, k) => (
@@ -2260,7 +2266,7 @@ export function Trace({
           <button className="tr-fold tr-more-fold" aria-expanded={details} onClick={() => setDetails(!details)}>
             <span className="tr-cost-said">
               {[
-                `${all.length} steps`,
+                plural(all.length, "step"),
                 c.session?.arm ? `arm ${c.session.arm}` : null,
                 c.reward != null ? `reward ${c.reward}` : null,
                 `${c.episodes.length} episode${c.episodes.length === 1 ? "" : "s"}`,

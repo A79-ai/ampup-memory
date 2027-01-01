@@ -18,6 +18,9 @@
 //! - the reads of every fact that a reader's listings share while they are made one after another go when memory is
 //!   erased: a listing made after it names nothing erased, though the reads are still held.
 //!
+//! - facts listed by date alone are the same, for each caller, from a server that holds every fact in memory as from
+//!   one that reads them from the table, and a fact taken back or a record deleted is gone from both.
+//!
 //! `isolation` drives the same two paths over HTTP for every caller and selection.
 
 use memstore::extract;
@@ -952,4 +955,108 @@ async fn reads_held_between_listings_name_nothing_erased() {
     // The state the reads were made at still stands: only the tables say what was erased.
     let after = list(json!({"op": "ls", "path": ["entities", "deal"], "facts": true})).await;
     assert!(!after.contains("plum") && after.contains("fig"), "{after}");
+}
+
+/// Every fact by date alone, as `who`, from `warm` (which holds the facts decoded) and from `cold` (which doesn't): the
+/// same answer from both, and how many it has.
+async fn dated_alike(warm: &memstore::Store, cold: &memstore::Store, who: &Principal) -> Value {
+    let ns = Scope::Org.namespace();
+    let day = |d: i64| (1_700_000_000 + d * 86_400) * US;
+    let mut all = Value::Null;
+    for req in [
+        json!({"valid_from": {"gte": day(0)}}),
+        json!({"valid_from": {"gt": day(1), "lte": day(3)}}),
+        json!({"valid_from": {"gte": day(2)}, "status": "open", "order": "oldest", "limit": 1, "by_day": true}),
+        json!({"valid_from": {"lt": day(2)}, "notes": false, "text": "LOST"}),
+    ] {
+        facts(warm, who, json!({})).await;
+        assert_eq!(
+            (warm.fact_rows_held(&ns), cold.fact_rows_held(&ns)),
+            (true, false),
+            "{req}"
+        );
+        let (w, c) = (
+            facts(warm, who, req.clone()).await,
+            facts(cold, who, req.clone()).await,
+        );
+        assert_eq!(w, c, "{req}");
+        if all.is_null() {
+            all = w;
+        }
+    }
+    all
+}
+
+#[tokio::test]
+async fn facts_by_date_are_the_same_from_memory_and_only_the_callers() {
+    let dir = tempfile::tempdir().unwrap();
+    // The same writes to both: one process at a time may own a local store.
+    let warm = crate::local_store(&dir.path().join("warm")).await;
+    let cold = crate::local_store(&dir.path().join("cold")).await;
+    let (alice, bob) = (Principal::new("alice", &[]), Principal::new("bob", &[]));
+    let chat = Episode::sourced(
+        "mcp:remember_memory:alice:session:1",
+        b"won",
+        &["user:alice"],
+    );
+    let slack = Episode::sourced("slack:acme:thread:1", b"pat", &["user:alice", "user:bob"]);
+    let call = Episode::sourced("ampup:meeting:1", b"lost", &["user:alice", "user:bob"]);
+    let fact = |entity: &str, value: &str, eps: &[&Episode], day: i64| {
+        let mut f = Fact::new(entity, "stage", value).from_episodes(eps);
+        f.valid_from = (1_700_000_000 + day * 86_400) * US;
+        f
+    };
+    let secret = fact("deal:1", "won", &[&chat], 4);
+    // Drawn from a record bob may read and one he may not: not his.
+    let mixed = fact("deal:3", "won", &[&chat, &slack], 3);
+    let open = fact("deal:4", "open", &[&slack], 2);
+    let mut lost = fact("deal:2", "lost", &[&call], 1);
+    lost.valid_to = Some((1_700_000_000 + 9 * 86_400) * US);
+    let open_id = open.fact_id.clone();
+    let call_id = call.episode_id.clone();
+    let (eps, stated) = ([chat, slack, call], [secret, mixed, open, lost]);
+    for s in [&warm, &cold] {
+        s.ensure_scope(&Scope::Org).await.unwrap();
+        s.commit(&Scope::Org, "test", &eps, &stated).await.unwrap();
+    }
+
+    let of = |v: &Value| {
+        names(v)
+            .iter()
+            .map(|n| n.replace(" stage", ""))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        of(&dated_alike(&warm, &cold, &alice).await),
+        ["deal:1", "deal:3", "deal:4", "deal:2"]
+    );
+    assert_eq!(
+        of(&dated_alike(&warm, &cold, &bob).await),
+        ["deal:4", "deal:2"]
+    );
+
+    // Taken back, and its record deleted: gone from memory's answer too.
+    for s in [&warm, &cold] {
+        s.retract_facts(&Scope::Org, "test", Some(&open_id), None)
+            .await
+            .unwrap();
+    }
+    assert_eq!(of(&dated_alike(&warm, &cold, &bob).await), ["deal:2"]);
+    for s in [&warm, &cold] {
+        s.retract_episodes(
+            &Scope::Org,
+            "test",
+            &memstore::AclTarget::Episode(call_id.clone()),
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        of(&dated_alike(&warm, &cold, &bob).await),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        of(&dated_alike(&warm, &cold, &alice).await),
+        ["deal:1", "deal:3"]
+    );
 }

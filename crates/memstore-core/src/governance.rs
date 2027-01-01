@@ -892,16 +892,16 @@ impl Store {
             .collect::<Result<_>>()?;
         // What each proposal's base reaches: walked once a base, by number ([`Ledger::reach`]) for a read that only
         // shows governance. A publication check keeps the walk of the ledger.
-        enum Before {
+        enum Before<'a> {
             Numbered(Reach),
-            Named(HashSet<String>),
+            Named(HashSet<&'a str>),
         }
         let held = HELD.try_with(|_| ()).is_ok();
         let mut bases: HashMap<&[String], Before> = HashMap::new();
         for p in &open {
             bases.entry(&p.base).or_insert_with(|| match held {
                 true => Before::Numbered(reach_of(ledger, &p.base)),
-                false => Before::Named(ledger.reachable(&p.base)),
+                false => Before::Named(ledger.reached(&p.base)),
             });
         }
         // Whether main made `commit` since the base of proposal `n`.
@@ -1373,10 +1373,12 @@ impl Store {
         }
         // Most commits touch nothing an owner holds, which is told from the commits' own rows; only those it can't
         // tell are weighed against the scope's whole history. No owner, no change and no evidence either way.
-        if self
-            .touches_nothing_owned(scope, commits, published, state)
-            .await?
-        {
+        let in_full = self
+            .needs_full_check(scope, commits, published, state)
+            .await?;
+        if let Some(why) = in_full {
+            crate::phases::mark(why);
+        } else {
             if governance_oracle() {
                 let full = self
                     .governance_impact_full(scope, commits, published, state)
@@ -1408,12 +1410,9 @@ impl Store {
         published: &HashSet<String>,
         state: &State,
     ) -> Result<Impact> {
-        let mut out = Impact::default();
         if state.owners.is_empty() {
-            return Ok(out);
+            return Ok(Impact::default());
         }
-        let all_owners: BTreeSet<_> = state.owners.values().map(|o| o.user.clone()).collect();
-        let owned: HashSet<&str> = state.owners.keys().map(String::as_str).collect();
         // Every table the check reads, fresh, at once: each is a catalog round trip, and this runs inside the ledger's
         // compare-and-set, where every second spent lets another writer's append make the commit try again.
         let started = Instant::now();
@@ -1434,12 +1433,63 @@ impl Store {
             self.governance_rows(scope, SCHEMAS),
             self.governance_rows(scope, FACTS),
         )?;
-        let loaded = started.elapsed();
+        crate::phases::mark("full check: tables read");
+        let tables = ImpactTables {
+            episodes: episode_rows,
+            closures: closure_rows,
+            aggregates: aggregate_rows,
+            quotes: quote_rows,
+            retractions: retraction_rows,
+            schemas: schema_rows,
+            facts: fact_rows,
+        };
+        // Passes over whole tables, seconds of them in a large scope: not on an async worker, which would hold up
+        // every other request on it.
+        crate::running::cpu(true, || {
+            tables.impact(scope, commits, published, state, started)
+        })
+    }
+}
+
+/// The tables [`Store::governance_impact_full`] weighs commits against, each read fresh for the check.
+struct ImpactTables {
+    episodes: Arc<Vec<RecordBatch>>,
+    closures: Arc<Vec<RecordBatch>>,
+    aggregates: Arc<Vec<RecordBatch>>,
+    quotes: Arc<Vec<RecordBatch>>,
+    retractions: Arc<Vec<RecordBatch>>,
+    schemas: Arc<Vec<RecordBatch>>,
+    facts: Arc<Vec<RecordBatch>>,
+}
+
+impl ImpactTables {
+    /// What `commits` change that an owner holds. `started`: when the check began.
+    fn impact(
+        self,
+        scope: &Scope,
+        commits: &HashSet<String>,
+        published: &HashSet<String>,
+        state: &State,
+        started: Instant,
+    ) -> Result<Impact> {
+        let ImpactTables {
+            episodes: episode_rows,
+            closures: closure_rows,
+            aggregates: aggregate_rows,
+            quotes: quote_rows,
+            retractions: retraction_rows,
+            schemas: schema_rows,
+            facts: fact_rows,
+        } = self;
+        let mut out = Impact::default();
+        let all_owners: BTreeSet<_> = state.owners.values().map(|o| o.user.clone()).collect();
+        let owned: HashSet<&str> = state.owners.keys().map(String::as_str).collect();
         // Who reads each episode as main stands, and once these commits land.
         let private_before = private_episodes(&episode_rows, |c| published.contains(c));
         let private = private_episodes(&episode_rows, |c| {
             published.contains(c) || commits.contains(c)
         });
+        crate::phases::mark("full check: readers");
         // Each document version main holds: its key and the entities it is about; and each key's versions. Borrowed
         // from the rows, as read, not copied: most of a scope's episodes may be documents.
         let mut published_docs: HashMap<&str, (&str, Vec<String>)> = HashMap::new();
@@ -1466,6 +1516,7 @@ impl Store {
                 published_docs.insert(id, (key, about));
             }
         }
+        crate::phases::mark("full check: documents");
         // What these commits reach beyond their own rows: the episodes whose older versions they retire, the episodes
         // they let more than one person read, and the facts their rows name (by id, by a document key, by what an
         // aggregate cites, or by a closure on what they retire or widen).
@@ -1573,6 +1624,7 @@ impl Store {
                 }
             }
         }
+        crate::phases::mark("full check: reach");
         // The facts weighed, never the scope's whole history: those these commits write and those naming an owned
         // entity (only they carry ownership to their evidence, [`evidence_owners`]); then every version of a fact
         // weighed or named above, and those citing an episode retired or widened.
@@ -1593,11 +1645,11 @@ impl Store {
                 && (needed.contains(id)
                     || (!reached.is_empty() && sources.split(',').any(|e| reached.contains(e))))
         })?);
+        crate::phases::mark("full check: facts");
         if started.elapsed() > Duration::from_secs(1) {
             let rows: usize = fact_rows.iter().map(|b| b.num_rows()).sum();
             eprintln!(
-                "publication check in {scope}: tables read in {} ms, {rows} fact rows scanned and {} decoded by {} ms",
-                loaded.as_millis(),
+                "publication check in {scope}: {rows} fact rows scanned and {} decoded by {} ms",
                 decoded.len(),
                 started.elapsed().as_millis()
             );
@@ -1745,6 +1797,7 @@ impl Store {
                 }
             }
         }
+        crate::phases::mark("full check: owners");
         for table in [CLOSURES, QUOTES, RETRACTIONS, SCHEMAS, EPISODES, AGGREGATES] {
             let rows = match table {
                 EPISODES => episode_rows.clone(),
@@ -2024,10 +2077,13 @@ impl Store {
                 }
             }
         }
+        crate::phases::mark("full check: weighed");
         out.changes.sort_by_key(|v| v.to_string());
         Ok(out)
     }
+}
 
+impl Store {
     async fn governance_readable(
         &self,
         scope: &Scope,
@@ -4650,7 +4706,7 @@ fn reach_of(ledger: &Ledger, from: &[String]) -> Reach {
     reach
 }
 
-/// Whether a commit whose publication check found nothing owned (by [`Store::touches_nothing_owned`]) is checked
+/// Whether a commit whose publication check found nothing owned (by [`Store::needs_full_check`]) is checked
 /// again in full, and fails if the full check finds an owner (debug builds alone, so every test that commits to a
 /// scope with owners checks it).
 pub(crate) fn governance_oracle() -> bool {
@@ -4837,8 +4893,8 @@ fn rows_of<'a>(
 impl Store {
     /// Whether `commits` provably change nothing an entity owner holds, read from what each table batch was
     /// indexed to ([`BatchIndex`]) and the commits' own rows: proportional to the commits, not to the scope's
-    /// history. `false` says only that it can't tell: [`Store::governance_impact`] then decides in full. It says
-    /// `true` only where the full check finds no owner, so the verdict is the same either way
+    /// history. A reason says only that it can't tell: [`Store::governance_impact`] then decides in full. It gives
+    /// none only where the full check finds no owner, so the verdict is the same either way
     /// ([`governance_oracle`] checks it):
     ///
     /// - nothing in schemas, aggregates or retractions (each may need every owner, or reaches facts by episode);
@@ -4853,13 +4909,13 @@ impl Store {
     ///
     /// The episodes a fact naming an owned entity cites are taken from every version of every fact, not only those
     /// on main nor only those more than one person reads: more than the full check counts, never less.
-    async fn touches_nothing_owned(
+    async fn needs_full_check(
         &self,
         scope: &Scope,
         commits: &HashSet<String>,
         published: &HashSet<String>,
         state: &State,
-    ) -> Result<bool> {
+    ) -> Result<Option<&'static str>> {
         let ns = scope.namespace();
         let (schema_rows, aggregate_rows, retraction_rows) = futures::try_join!(
             self.governance_rows(scope, SCHEMAS),
@@ -4877,106 +4933,133 @@ impl Store {
         // Each episode written again under no reader (a forget): what the commits' rows of it say but their ACL, and
         // each earlier row of it with its commit, matched against main below (the set is too large to hand over).
         type Forgotten = (HashSet<EpisodeSignature>, Vec<(String, EpisodeSignature)>);
-        let verdict = tokio::task::spawn_blocking(move || -> Option<Vec<Forgotten>> {
-            let owned: HashSet<&str> = list.iter().map(String::as_str).collect();
-            for (table, rows) in [
-                (SCHEMAS, &schema_rows),
-                (AGGREGATES, &aggregate_rows),
-                (RETRACTIONS, &retraction_rows),
-            ] {
-                if !rows_of(&batch_indexes(&ns, table, rows, None), &commits).is_empty() {
-                    return None;
-                }
-            }
-            // Episodes: each new, and private unless it isn't a document; or forgotten as main holds it.
-            let episodes = batch_indexes(&ns, EPISODES, &episode_rows, None);
-            let mut written: HashMap<&str, (BTreeSet<String>, bool, HashSet<EpisodeSignature>)> =
-                HashMap::new();
-            for (b, i) in rows_of(&episodes, &commits) {
-                let id = cell(text_column(b, "episode_id"), i)?;
-                let w = written.entry(id).or_default();
-                w.0.extend(
-                    split_list(cell(text_column(b, "acl"), i).unwrap_or_default())
-                        .iter()
-                        .map(|a| auth::norm_entry(a)),
-                );
-                w.1 |= cell(text_column(b, "document"), i).is_some();
-                w.2.insert(episode_signature(b, i));
-            }
-            let nobody: BTreeSet<String> = BTreeSet::from([auth::norm_entry(FORGOTTEN)]);
-            let mut forgotten: Vec<Forgotten> = vec![];
-            for (id, (acl, document, says)) in written {
-                let earlier: Vec<(String, EpisodeSignature)> =
-                    rows_with(&episodes, "episode_id", id)
-                        .into_iter()
-                        .filter_map(|(b, i)| {
-                            let c = cell(text_column(b, "commit_id"), i).unwrap_or_default();
-                            (!commits.contains(c)).then(|| (c.to_string(), episode_signature(b, i)))
-                        })
-                        .collect();
-                if earlier.is_empty() {
-                    if document && !at_most_one_reader(&acl) {
-                        return None;
-                    }
-                    continue;
-                }
-                // Written before: only a forget, which no one reads (so it lets no one read more than before, private
-                // or not), saying all else as a row main holds does (so it changes no document, source, time or
-                // subjects). The full check finds no owner for such a row.
-                if acl != nobody {
-                    return None;
-                }
-                forgotten.push((says, earlier));
-            }
-            // Facts: the episodes ownership travels through.
-            let facts = batch_indexes(&ns, FACTS, &fact_rows, Some((&list, &owned)));
-            let mut evidence: HashSet<&str> = HashSet::new();
-            for (b, x) in &facts {
-                if let Some((_, rows)) = &x.named {
-                    for i in rows {
-                        evidence.extend(row_sources(b, *i as usize));
+        let verdict = tokio::task::spawn_blocking(
+            move || -> std::result::Result<Vec<Forgotten>, &'static str> {
+                let owned: HashSet<&str> = list.iter().map(String::as_str).collect();
+                for (table, rows) in [
+                    (SCHEMAS, &schema_rows),
+                    (AGGREGATES, &aggregate_rows),
+                    (RETRACTIONS, &retraction_rows),
+                ] {
+                    let indexes = batch_indexes(&ns, table, rows, None);
+                    let written = rows_of(&indexes, &commits);
+                    if !written.is_empty() {
+                        let retires = |b: &RecordBatch, i: usize| {
+                            b.column_by_name("superseded")
+                                .and_then(|c| {
+                                    c.as_any().downcast_ref::<arrow_array::BooleanArray>()
+                                })
+                                .is_some_and(|c| !c.is_null(i) && c.value(i))
+                        };
+                        return Err(match table {
+                            SCHEMAS => "in full: a schema",
+                            AGGREGATES => "in full: an aggregate",
+                            _ if written.iter().all(|(b, i)| retires(b, *i)) => {
+                                "in full: an older version retired"
+                            }
+                            _ => "in full: a retraction",
+                        });
                     }
                 }
-            }
-            let touches = |b: &RecordBatch, i: usize| {
-                row_names_owned(b, i, &owned) || row_sources(b, i).any(|e| evidence.contains(e))
-            };
-            // A fact id: whether it has a version (`Some`), and whether any does touch what an owner holds.
-            let versions_touch = |fid: &str| -> Option<bool> {
-                let rows = rows_with(&facts, "fact_id", fid);
-                (!rows.is_empty()).then(|| rows.iter().any(|(b, i)| touches(b, *i)))
-            };
-            for (b, i) in rows_of(&facts, &commits) {
-                let fid = cell(text_column(b, "fact_id"), i)?;
-                if touches(b, i) || versions_touch(fid) != Some(false) {
-                    return None;
+                // Episodes: each new, and private unless it isn't a document; or forgotten as main holds it.
+                let episodes = batch_indexes(&ns, EPISODES, &episode_rows, None);
+                let mut written: HashMap<
+                    &str,
+                    (BTreeSet<String>, bool, HashSet<EpisodeSignature>),
+                > = HashMap::new();
+                for (b, i) in rows_of(&episodes, &commits) {
+                    let id = cell(text_column(b, "episode_id"), i).ok_or(NO_ID)?;
+                    let w = written.entry(id).or_default();
+                    w.0.extend(
+                        split_list(cell(text_column(b, "acl"), i).unwrap_or_default())
+                            .iter()
+                            .map(|a| auth::norm_entry(a)),
+                    );
+                    w.1 |= cell(text_column(b, "document"), i).is_some();
+                    w.2.insert(episode_signature(b, i));
                 }
-            }
-            for (table, rows) in [(CLOSURES, &closure_rows), (QUOTES, &quote_rows)] {
-                for (b, i) in rows_of(&batch_indexes(&ns, table, rows, None), &commits) {
-                    let fid = cell(text_column(b, "fact_id"), i)?;
-                    if versions_touch(fid) != Some(false) {
-                        return None;
+                let nobody: BTreeSet<String> = BTreeSet::from([auth::norm_entry(FORGOTTEN)]);
+                let mut forgotten: Vec<Forgotten> = vec![];
+                for (id, (acl, document, says)) in written {
+                    let earlier: Vec<(String, EpisodeSignature)> =
+                        rows_with(&episodes, "episode_id", id)
+                            .into_iter()
+                            .filter_map(|(b, i)| {
+                                let c = cell(text_column(b, "commit_id"), i).unwrap_or_default();
+                                (!commits.contains(c))
+                                    .then(|| (c.to_string(), episode_signature(b, i)))
+                            })
+                            .collect();
+                    if earlier.is_empty() {
+                        if document && !at_most_one_reader(&acl) {
+                            return Err("in full: a new shared document");
+                        }
+                        continue;
+                    }
+                    // Written before: only a forget, which no one reads (so it lets no one read more than before, private
+                    // or not), saying all else as a row main holds does (so it changes no document, source, time or
+                    // subjects). The full check finds no owner for such a row.
+                    if acl != nobody {
+                        return Err("in full: an episode written again");
+                    }
+                    forgotten.push((says, earlier));
+                }
+                // Facts: the episodes ownership travels through.
+                let facts = batch_indexes(&ns, FACTS, &fact_rows, Some((&list, &owned)));
+                let mut evidence: HashSet<&str> = HashSet::new();
+                for (b, x) in &facts {
+                    if let Some((_, rows)) = &x.named {
+                        for i in rows {
+                            evidence.extend(row_sources(b, *i as usize));
+                        }
                     }
                 }
-            }
-            Some(forgotten)
-        })
+                let touches = |b: &RecordBatch, i: usize| {
+                    row_names_owned(b, i, &owned) || row_sources(b, i).any(|e| evidence.contains(e))
+                };
+                // A fact id: whether it has a version (`Some`), and whether any does touch what an owner holds.
+                let versions_touch = |fid: &str| -> Option<bool> {
+                    let rows = rows_with(&facts, "fact_id", fid);
+                    (!rows.is_empty()).then(|| rows.iter().any(|(b, i)| touches(b, *i)))
+                };
+                for (b, i) in rows_of(&facts, &commits) {
+                    let fid = cell(text_column(b, "fact_id"), i).ok_or(NO_ID)?;
+                    if touches(b, i) || versions_touch(fid) != Some(false) {
+                        return Err("in full: a fact near an owned entity");
+                    }
+                }
+                for (table, rows) in [(CLOSURES, &closure_rows), (QUOTES, &quote_rows)] {
+                    for (b, i) in rows_of(&batch_indexes(&ns, table, rows, None), &commits) {
+                        let fid = cell(text_column(b, "fact_id"), i).ok_or(NO_ID)?;
+                        if versions_touch(fid) != Some(false) {
+                            return Err("in full: a closure or quote near an owned entity");
+                        }
+                    }
+                }
+                Ok(forgotten)
+            },
+        )
         .await
         .map_err(crate::crash::stopped)?;
+        let forgotten = match verdict {
+            Ok(forgotten) => forgotten,
+            Err(why) => return Ok(Some(why)),
+        };
         // Each forgotten episode's rows say what one of its rows on main says.
-        Ok(verdict.is_some_and(|forgotten| {
-            forgotten.iter().all(|(says, earlier)| {
-                let held: HashSet<&EpisodeSignature> = earlier
-                    .iter()
-                    .filter(|(c, _)| published.contains(c))
-                    .map(|(_, s)| s)
-                    .collect();
-                says.iter().all(|s| held.contains(s))
-            })
-        }))
+        let as_held = forgotten.iter().all(|(says, earlier)| {
+            let held: HashSet<&EpisodeSignature> = earlier
+                .iter()
+                .filter(|(c, _)| published.contains(c))
+                .map(|(_, s)| s)
+                .collect();
+            says.iter().all(|s| held.contains(s))
+        });
+        Ok((!as_held).then_some("in full: a forget that changes more"))
     }
 }
+
+/// A row without its episode's or fact's id.
+const NO_ID: &str = "in full: a row without an id";
 
 /// What [`Store::governance_event`] refuses with when main moved between an owner's change being decided and recorded.
 const MOVED_MEANWHILE: &str = "memory changed while recording review; retry";

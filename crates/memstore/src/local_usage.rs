@@ -8,10 +8,15 @@
 //! session or account has a field, and names are held to the characters a model, an agent, a skill or a repository
 //! has. A machine names a repository only where the person's own sessions already did ([`Repos`]), and one they
 //! didn't is kept as none.
+//!
+//! A machine that couldn't work them out says at which step instead ([`failed`]): that is logged and counted, and kept
+//! nowhere.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::LazyLock;
 
 use anyhow::{Result, anyhow};
+use prometheus::IntCounterVec;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -340,7 +345,9 @@ pub async fn keep(store: &Store, scope: &Scope, who: &Principal, args: &Value) -
         }
         rows.push((PLANS.into(), serde_json::to_string(plans)?));
     }
-    let held = store.usage_days(scope).await?;
+    let org = scope.org_name().unwrap_or(crate::DEFAULT_ORG);
+    let made = since(&store.directory().await?.dir, org);
+    let held = store.usage_days(scope, made).await?;
     let machines: BTreeSet<&str> = held
         .iter()
         .filter(|r| r.person == me)
@@ -364,14 +371,166 @@ pub async fn keep(store: &Store, scope: &Scope, who: &Principal, args: &Value) -
     Ok(days)
 }
 
-/// Drops what is no longer read: days past [`KEPT_DAYS`] and those a later send replaced. For the nightly window.
+/// The agents whose use every client that sends totals counts.
+const COUNTED: [&str; 2] = ["claude-code", "codex"];
+/// How far back [`quiet`] looks for use a machine never sent.
+const QUIET_DAYS: u64 = 7;
+
+/// Warns in the log of each person whose sessions used models on a day of the last week that no machine of theirs has
+/// sent totals since; how many. Their page then shows only what the hooks saw. For the nightly window: one line a
+/// person a night. Today and yesterday don't count yet, as totals are sent at a session's start.
+pub async fn quiet(store: &Store, scope: &Scope) -> Result<usize> {
+    let Some(org) = scope.org_name() else {
+        return Ok(0);
+    };
+    let directory = store.directory().await?;
+    if matches!(scope, Scope::Team(_)) || !directory.dir.takes_local_usage(org) {
+        return Ok(0);
+    }
+    let date = |at: i64| {
+        chrono::DateTime::from_timestamp_micros(at)
+            .unwrap_or_default()
+            .date_naive()
+    };
+    let today = chrono::Utc::now().date_naive();
+    let (first, last) = (
+        today - chrono::Days::new(QUIET_DAYS),
+        today - chrono::Days::new(2),
+    );
+    // The days each person's own sessions used models on.
+    let mut used: BTreeMap<String, BTreeSet<chrono::NaiveDate>> = BTreeMap::new();
+    for l in crate::sessions::list(store, scope).await?.iter() {
+        let counted = COUNTED
+            .iter()
+            .any(|a| crate::agent_sessions::shown(l, Some(a)));
+        if !counted || crate::sessions::automated(l) || crate::sessions::backfilled(l) {
+            continue;
+        }
+        let Some(u) = l.session.as_ref().and_then(|s| s.usage.as_ref()) else {
+            continue;
+        };
+        let days = u.by_day(date(l.asked_at)).into_keys().map(|(d, _)| d);
+        used.entry(norm_id(&l.asker))
+            .or_default()
+            .extend(days.filter(|d| (first..=last).contains(d)));
+    }
+    let mut heard: HashMap<String, i64> = HashMap::new();
+    for r in store.usage_days(scope, since(&directory.dir, org)).await? {
+        let at = heard.entry(r.person).or_default();
+        *at = r.at.max(*at);
+    }
+    let mut n = 0;
+    for (person, days) in used {
+        let sent = heard.get(&person).map(|at| date(*at));
+        let missing = days.iter().filter(|d| sent.is_none_or(|s| **d > s)).count();
+        let gone = (directory.dir.orgs.get(org)).is_none_or(|o| o.removed(&person));
+        let Some(newest) = days.last().filter(|_| missing > 0 && !gone) else {
+            continue;
+        };
+        let sent = sent.map_or("never".into(), |d| d.to_string());
+        eprintln!(
+            "warning: usage totals missing: user={person} last_sent={sent} days_missing={missing} latest_missing={newest}"
+        );
+        n += 1;
+    }
+    Ok(n)
+}
+
+/// Machines that couldn't work out their person's totals, by the step that failed and their system. Served as
+/// `memstore_usage_local_failures_total`.
+pub static FAILURES: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    IntCounterVec::new(
+        prometheus::Opts::new(
+            "memstore_usage_local_failures_total",
+            "Times a person's machine couldn't work out the totals of what their coding agents used, by the step that failed and the machine's system",
+        ),
+        &["why", "os"],
+    )
+    .unwrap()
+});
+
+/// The steps that may fail, as the client names them (`Failed`, crates/memstore-client/src/usage.rs).
+const STEPS: [&str; 10] = [
+    "no_node",
+    "node_download",
+    "node_refused",
+    "node_unpack",
+    "node_start",
+    "memory",
+    "killed",
+    "time",
+    "crash",
+    "output",
+];
+
+/// A `POST /usage/local` that says why a machine sent none.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NotSent {
+    failed: String,
+    /// The client's version (`v0.1.80`).
+    client: String,
+    os: String,
+}
+
+/// Logs and counts that `who`'s machine couldn't work out its totals (`args`).
+pub fn failed(who: &Principal, args: &Value) -> Result<()> {
+    let n: NotSent =
+        serde_json::from_value(args.clone()).map_err(|e| refuse(format!("usage: {e}")))?;
+    let why = (STEPS.iter().find(|s| **s == n.failed)).ok_or_else(|| refuse("failed isn't one"))?;
+    named("client", &n.client, 60, "-_.")?;
+    let os = match n.os.as_str() {
+        "macos" => "macos",
+        "linux" => "linux",
+        "windows" => "windows",
+        _ => "other",
+    };
+    FAILURES.with_label_values(&[why, os]).inc();
+    let user = norm_id(who.user().trim());
+    eprintln!(
+        "warning: usage totals not worked out: user={user} why={why} client={} os={os}",
+        n.client
+    );
+    Ok(())
+}
+
+/// Warns in the log that a machine's send was refused, once a day for each person and reason: a client asks again at
+/// each session's start.
+pub fn log_refused(org: &str, who: &Principal, why: &str) {
+    static LOGGED: std::sync::Mutex<BTreeMap<(String, String, String), i64>> =
+        std::sync::Mutex::new(BTreeMap::new());
+    // Past a colon it may quote what was sent; `usage: ` is a body that isn't a send's.
+    let why = match why.split(':').next().unwrap_or_default() {
+        "usage" => "not the fields a send has",
+        w => w,
+    };
+    let user = norm_id(who.user().trim());
+    let now = crate::now_micros();
+    let mut logged = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+    logged.retain(|_, at| now - *at < 86_400 * 1_000_000);
+    let key = (org.to_string(), user.clone(), why.to_string());
+    if let std::collections::btree_map::Entry::Vacant(e) = logged.entry(key) {
+        eprintln!("warning: usage totals refused: user={user} why={why:?}");
+        e.insert(now);
+    }
+}
+
+/// Since when (µs) what `org`'s machines sent is its own: its making, or the last time its memory was cleared.
+pub(crate) fn since(dir: &crate::people::directory::Directory, org: &str) -> i64 {
+    dir.orgs.get(org).map_or(0, |o| o.since())
+}
+
+/// Drops what is no longer read: days past [`KEPT_DAYS`], what was sent before the org was made or cleared, and those a
+/// later send replaced. For the nightly window.
 pub async fn prune(store: &Store, scope: &Scope) -> Result<usize> {
     let oldest = chrono::Utc::now().date_naive() - chrono::Days::new(KEPT_DAYS as u64);
+    let org = scope.org_name().unwrap_or(crate::DEFAULT_ORG);
+    let made = since(&store.directory().await?.dir, org);
     store
         .prune_usage_days(
             &scope.namespace(),
             &oldest.to_string(),
-            crate::now_micros() - KEPT_DAYS * 86_400 * 1_000_000,
+            made.max(crate::now_micros() - KEPT_DAYS * 86_400 * 1_000_000),
             500,
         )
         .await
@@ -390,19 +549,6 @@ struct Person {
     /// The days their machines' totals cover, as positions in the window: from the first one sent (0 where that is
     /// before the window) to the last send's.
     covers: Option<(u32, u32)>,
-}
-
-fn add(to: &mut ModelUsage, n: &ModelUsage) {
-    for (a, b) in [
-        (&mut to.input, n.input),
-        (&mut to.cache_write, n.cache_write),
-        (&mut to.cache_write_1h, n.cache_write_1h),
-        (&mut to.cache_read, n.cache_read),
-        (&mut to.output, n.output),
-        (&mut to.calls, n.calls),
-    ] {
-        *a = a.saturating_add(b);
-    }
 }
 
 fn read(rows: Vec<UsageDay>, first: chrono::NaiveDate, days: u32) -> HashMap<String, Person> {
@@ -461,7 +607,7 @@ fn read(rows: Vec<UsageDay>, first: chrono::NaiveDate, days: u32) -> HashMap<Str
                     output: u.output,
                     calls: u.calls,
                 };
-                add(e, &n);
+                e.add(&n);
             }
         }
         for w in list("work") {
@@ -519,7 +665,7 @@ struct Counted<'a> {
 /// of the same days (`said`: tokens by model and repository, as positions).
 ///
 /// A machine counts every call its agents logged, on its day, and says the repository where it knows one (a client
-/// from before never does); a session says one, but is counted whole on the day it began, once it ends. So the days
+/// from before never does); a session says one, but an older client's is counted whole on the day it began. So the days
 /// and the totals are the machine's, and so is a repository it named. Of what it named none for, the tokens sessions
 /// tied to a repository beyond what the machine did stay with it, spread over the days as that use is. The rest names
 /// none.
@@ -599,7 +745,7 @@ pub fn add_to(usage: &mut Value, rows: Vec<UsageDay>, repos: &Repos, of: impl Fn
                 .filter(|r| repos.holds(&user, r))
                 .unwrap_or_default();
             let e = p.used.entry((day, agent, model, repo)).or_default();
-            add(e, &n);
+            e.add(&n);
         }
         let known = usage["people"]
             .as_array()

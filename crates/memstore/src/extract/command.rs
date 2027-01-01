@@ -163,6 +163,7 @@ fn workdir() -> Result<PathBuf> {
 /// asked of `codex` at low reasoning effort): the reply as an OpenAI-compatible chat completion.
 pub async fn ask(cli: &Cli, model: &str, prompt: &str, quick: bool) -> Result<Value> {
     let _slot = SLOTS.acquire().await.expect("never closed");
+    crate::loops::moved();
     let model = (model != "default").then_some(model);
     let mut cmd = match cli {
         Cli::Claude(path) => {

@@ -345,6 +345,15 @@ pub(crate) async fn serve_acme() -> (tempfile::TempDir, Store, String, String) {
     (dir, store, s, issuer)
 }
 
+/// Turns acme's `extract` setting on or off on the server at `s`: off (the default), the dream leaves its facts alone.
+pub(crate) async fn extracts(s: &str, on: bool) {
+    admin(
+        s,
+        json!({"op": "set_settings", "org": "acme", "settings": {"extract": on}}),
+    )
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pruned_version_is_served_to_no_one_undone_exactly_and_its_copy_goes_with_its_person_and_org()
  {
@@ -1942,4 +1951,874 @@ mod retired_states {
              {reacled} ACL changes made from the last state, {ahead} of them read ahead of their commit; versions {by_state:?}"
         );
     }
+}
+
+/// A delete by source takes what was written under it until then, and what is written under it later stays. Main's next
+/// state is made from the last one when the ledger's times say that a new record surely stays, and is built in full when
+/// they don't. Rows are laid down as another server's would be found: before their commit lands, with a time before the
+/// delete, on another branch. The debug build's visibility oracle compares every state made from the last one with a full
+/// build of the same tables and fails the read on any difference.
+mod deleted_sources {
+    use std::sync::Arc;
+
+    use memstore::{AclTarget, Episode, MAIN, OnConflict, Principal, SYSTEM_NS, Scope, Store};
+
+    const EXTRACTOR: &str = "extract:xq@v1";
+
+    /// How main's next state must come about.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Next {
+        Made,
+        Built,
+    }
+
+    struct At {
+        store: Store,
+        scope: Scope,
+        n: std::cell::Cell<usize>,
+        /// When the state last read goes back to a full build.
+        full_at: std::cell::Cell<Option<std::time::Instant>>,
+    }
+
+    fn text(t: &str) -> arrow_array::ArrayRef {
+        Arc::new(arrow_array::StringArray::from(vec![t.to_string()]))
+    }
+
+    impl At {
+        async fn append(&self, ns: &str, table: &str, columns: Vec<(&str, arrow_array::ArrayRef)>) {
+            let to = self.store.write_target(ns, table).await.unwrap();
+            memstore::append(&*self.store.catalog(), &to, columns, OnConflict::Recommit)
+                .await
+                .unwrap();
+        }
+
+        /// A name no other row has, in either scope: they share one ledger, where a commit's id is its alone.
+        fn name(&self, of: &str) -> String {
+            self.n.set(self.n.get() + 1);
+            format!("{of}{}-{}", self.n.get(), self.scope.namespace())
+        }
+
+        /// A row of `episode` by `commit`, whatever the ledger says of it.
+        async fn row(&self, commit: &str, episode: &str, source: &str, arrived: i64, about: &str) {
+            let columns = vec![
+                ("commit_id", text(commit)),
+                ("episode_id", text(episode)),
+                ("source", text(source)),
+                ("occurred_at", memstore::ts([Some(arrived)])),
+                ("recorded_at", memstore::ts([Some(arrived)])),
+                ("acl", text("user:alice")),
+                ("about", text(about)),
+            ];
+            self.append(&self.scope.namespace(), memstore::EPISODES, columns)
+                .await;
+        }
+
+        /// Main's rows in the ledger: commit, time, parents.
+        async fn ledger(&self) -> Vec<(String, i64, String)> {
+            use arrow_array::cast::AsArray;
+            let table = self.store.write_target(SYSTEM_NS, memstore::LEDGER).await;
+            let rows = memstore::scan_rows(&table.unwrap(), None, None).await;
+            let mut out = vec![];
+            for b in rows.unwrap() {
+                let col = |c: &str| b.column_by_name(c).unwrap().as_string::<i32>().clone();
+                let (scope, branch) = (col("scope"), col("branch"));
+                let (id, parents) = (col("commit_id"), col("parents"));
+                let at = b.column_by_name("recorded_at").unwrap();
+                let at = at
+                    .as_primitive::<arrow_array::types::TimestampMicrosecondType>()
+                    .clone();
+                for i in 0..b.num_rows() {
+                    if scope.value(i) == self.scope.namespace() && branch.value(i) == MAIN {
+                        let (id, parents) = (id.value(i), parents.value(i));
+                        out.push((id.to_string(), at.value(i), parents.to_string()));
+                    }
+                }
+            }
+            out.sort_by_key(|r| r.1);
+            out
+        }
+
+        /// The time after main's last commit.
+        async fn after(&self) -> i64 {
+            self.ledger().await.last().map_or(1, |r| r.1 + 1)
+        }
+
+        /// `commit` lands on main at `at`, made on `parents`, or on main as it is.
+        async fn land(&self, commit: &str, at: i64, parents: Option<&str>) {
+            self.land_by("agent", commit, at, parents).await
+        }
+
+        async fn land_by(&self, actor: &str, commit: &str, at: i64, parents: Option<&str>) {
+            let on = match parents {
+                Some(p) => p.to_string(),
+                None => {
+                    let rows = self.ledger().await;
+                    let named: Vec<&str> = rows.iter().flat_map(|r| r.2.split(',')).collect();
+                    let heads = rows.iter().map(|r| r.0.as_str());
+                    heads
+                        .filter(|c| !named.contains(c))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                }
+            };
+            let columns = vec![
+                ("commit_id", text(commit)),
+                ("branch", text(MAIN)),
+                ("actor", text(actor)),
+                ("scope", text(&self.scope.namespace())),
+                ("recorded_at", memstore::ts([Some(at)])),
+                ("parents", text(&on)),
+            ];
+            self.append(SYSTEM_NS, memstore::LEDGER, columns).await;
+        }
+
+        async fn deletes(&self, source: &str) {
+            let source = AclTarget::Source(source.to_string());
+            let gone = self
+                .store
+                .retract_episodes(&self.scope, "connector", &source);
+            gone.await.unwrap();
+        }
+
+        /// A source with a record written under it and deleted: its name, the commit before the delete, and the
+        /// delete's time.
+        async fn deleted(&self, source: String) -> (String, String, i64) {
+            let old = Episode::new(&source, self.name("old").as_bytes(), &["user:alice"]);
+            let before = self
+                .store
+                .commit(&self.scope, "agent", &[old], &[])
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            self.deletes(&source).await;
+            let at = self.ledger().await.last().unwrap().1;
+            self.settle().await;
+            (source, before, at)
+        }
+
+        async fn settle(&self) {
+            for _ in 0..2 {
+                let vis = self.store.fresh_visibility(&self.scope, MAIN).await;
+                self.full_at.set(Some(vis.unwrap().full_build_at()));
+            }
+        }
+
+        /// Reads main's next state: how it came about, and whether alice reads `episode` then.
+        async fn next(&self, what: &str, how: Next, episode: &str, read: bool) {
+            let what = format!("{}: {what}", self.scope.namespace());
+            // The state held before, as `settle` or the last step left it.
+            let was = self.full_at.get().expect("settled");
+            let vis = self.store.fresh_visibility(&self.scope, MAIN).await;
+            let vis = vis.unwrap_or_else(|e| panic!("{what}: {e:#}"));
+            let came = match vis.full_build_at() == was {
+                true => Next::Made,
+                false => Next::Built,
+            };
+            assert_eq!(came, how, "{what}");
+            self.full_at.set(Some(vis.full_build_at()));
+            let session = self.store.pin(&self.scope, MAIN).await.unwrap();
+            let alice = Principal::new("alice", &[]);
+            assert_eq!(session.can_read_episode(episode, &alice), read, "{what}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_record_under_a_deleted_source_is_read_only_if_it_came_after_the_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = memstore::platform::local_dir(dir.path()).await.unwrap();
+        for scope in [
+            Scope::org("xqdeleted").unwrap(),
+            Scope::team("xqdeleted", "xqteam").unwrap(),
+        ] {
+            let at = At {
+                store: Store::new(catalog.clone()),
+                scope,
+                n: Default::default(),
+                full_at: Default::default(),
+            };
+            at.store.ensure_scope(&at.scope).await.unwrap();
+            steps(&at).await;
+        }
+    }
+
+    async fn steps(at: &At) {
+        let note = |k: &str| format!("slack:thread:{k}");
+        let conversation =
+            |k: &str| format!("mcp:remember_memory:alice:memstore:session:{k}:conversation");
+        use Next::{Built, Made};
+
+        // A row whose commit hasn't landed takes no build, and none when it lands after the delete.
+        let (s, _, gone) = at.deleted(note("ahead")).await;
+        let (c, e) = (at.name("c"), at.name("e"));
+        at.row(&c, &e, &s, gone - 1, "").await;
+        at.next("a row ahead of its commit", Made, &e, false).await;
+        at.land(&c, gone + 10, None).await;
+        at.next("its commit lands", Made, &e, true).await;
+        // A row of that commit found later is a build's.
+        let late = at.name("e");
+        at.row(&c, &late, &s, gone + 10, "").await;
+        at.next("a late row of a commit held", Built, &late, true)
+            .await;
+
+        // Its commit's time says, not what it was made on.
+        for (what, by, how, read) in [
+            ("an older parent, before the delete", -1, Built, false),
+            ("an older parent, as the delete", 0, Built, false),
+            ("an older parent, after the delete", 1, Made, true),
+        ] {
+            let (s, before, gone) = at.deleted(note(&at.name("parent"))).await;
+            let (c, e) = (at.name("c"), at.name("e"));
+            at.row(&c, &e, &s, gone + 10, "").await;
+            at.land(&c, gone + by, Some(&before)).await;
+            at.next(what, how, &e, read).await;
+        }
+
+        // A conversation goes by when it arrived.
+        for (what, by, how, read) in [
+            ("a conversation from before the delete", -1, Built, false),
+            ("a conversation as the delete", 0, Built, false),
+            ("a conversation since the delete", 1, Made, true),
+        ] {
+            let (s, _, gone) = at.deleted(conversation(&at.name("s"))).await;
+            let (c, e) = (at.name("c"), at.name("e"));
+            at.row(&c, &e, &s, gone + by, "").await;
+            at.next(what, Made, &e, false).await;
+            at.land(&c, gone + 10, None).await;
+            // A read served the last state meanwhile never shows it before a state holds it.
+            let lagging = at.store.pin_lagging(&at.scope, MAIN).await.unwrap();
+            let alice = Principal::new("alice", &[]);
+            assert!(read || !lagging.can_read_episode(&e, &alice), "{what}");
+            at.next(what, how, &e, read).await;
+        }
+
+        // One held, sent again with another arrival: the same record, so any arrival by the delete takes it.
+        for (what, by, how, read) in [
+            ("sent again from before the delete", -1, Built, false),
+            ("sent again as the delete", 0, Built, false),
+            ("sent again since the delete", 2, Made, true),
+        ] {
+            let (s, _, gone) = at.deleted(conversation(&at.name("s"))).await;
+            let e = at.name("e");
+            let (first, again) = (at.name("c"), at.name("c"));
+            at.row(&first, &e, &s, gone + 1, "").await;
+            at.land(&first, gone + 10, None).await;
+            at.next("a conversation held", Made, &e, true).await;
+            at.row(&again, &e, &s, gone + by, "").await;
+            at.land(&again, gone + 20, None).await;
+            at.next(what, how, &e, read).await;
+        }
+
+        // Any row of a record counts: one that stays doesn't keep one the delete took.
+        for first in [-1, 1] {
+            let (s, _, gone) = at.deleted(conversation(&at.name("s"))).await;
+            let (c, e) = (at.name("c"), at.name("e"));
+            at.row(&c, &e, &s, gone + first, "").await;
+            at.row(&c, &e, &s, gone - first, "").await;
+            at.land(&c, gone + 10, None).await;
+            at.next("two rows, one taken", Built, &e, false).await;
+        }
+
+        // Written by another server before the delete, landed after it; then a delete among what is new.
+        let s = note("across");
+        let (c, e) = (at.name("c"), at.name("e"));
+        at.row(&c, &e, &s, 1, "").await;
+        let (s, _, gone) = at.deleted(s).await;
+        at.land(&c, gone + 10, None).await;
+        at.next("written before the delete, landed after it", Made, &e, true)
+            .await;
+        at.deletes(&s).await;
+        at.next("a delete since", Built, &e, false).await;
+
+        // An extractor's commit, withdrawn: main holds it no more, and a delete still takes its rows.
+        let (c, e) = (at.name("c"), at.name("e"));
+        at.land_by(EXTRACTOR, &c, at.after().await, None).await;
+        let (s, _, gone) = at.deleted(note("withdrawn")).await;
+        at.store
+            .retract_facts(&at.scope, "ops", None, Some(EXTRACTOR))
+            .await
+            .unwrap();
+        at.settle().await;
+        at.row(&c, &e, &s, gone + 10, "").await;
+        at.next("a late row of a withdrawn commit", Built, &e, false)
+            .await;
+        // The same record written again after the delete stays gone, though only that row says so.
+        let c = at.name("c");
+        at.row(&c, &e, &s, gone + 20, "").await;
+        at.land(&c, gone + 20, None).await;
+        at.next("and written again since", Built, &e, false).await;
+
+        // A branch's commit, made after main's state was last extended.
+        let (s, _, gone) = at.deleted(note("branch")).await;
+        let (c, e) = (at.name("c"), at.name("e"));
+        let branch = at.name("draft");
+        at.store
+            .create_branch(&at.scope, &branch, "agent")
+            .await
+            .unwrap();
+        let on = Episode::new(&note("elsewhere"), branch.as_bytes(), &["user:alice"]);
+        let drafted = at
+            .store
+            .commit_on(&at.scope, &branch, "agent", &[on], &[])
+            .await
+            .unwrap();
+        at.row(&c, &e, &s, gone + 10, "").await;
+        at.land(&c, gone + 10, None).await;
+        at.next("beside a branch", Made, &e, true).await;
+        let e = at.name("e");
+        at.row(&drafted, &e, &s, gone + 10, "").await;
+        at.next("a row of the branch's commit", Built, &e, false)
+            .await;
+
+        // A record whose text a purge took before the delete, written again since under the deleted source.
+        let (s, e) = (note("emptied"), at.name("e"));
+        let first = at.name("c");
+        at.row(&first, &e, "", 1, &format!("memstore:erased:{first}"))
+            .await;
+        at.land(&first, at.after().await, None).await;
+        let (s, _, gone) = at.deleted(s).await;
+        let c = at.name("c");
+        at.row(&c, &e, &s, gone + 10, "").await;
+        at.land(&c, gone + 10, None).await;
+        at.next("an emptied record written again", Built, &e, false)
+            .await;
+    }
+}
+
+/// Org acme on a server, as a person of it uses it, with what the dream suggested about their notes.
+struct Reviewed {
+    dir: tempfile::TempDir,
+    store: Store,
+    s: String,
+    issuer: String,
+    acme: Scope,
+}
+
+impl Reviewed {
+    fn key(&self, person: &str) -> String {
+        id_token(&self.issuer, &format!("{person}@acme.com"))
+    }
+
+    /// `person`'s notes, kept as the server keeps them, one of each of `texts`.
+    async fn keep<const N: usize>(&self, person: &str, texts: [&str; N]) -> [Episode; N] {
+        let notes = texts.map(|t| self.own(person, t));
+        self.store
+            .commit(&self.acme, "server", &notes, &[])
+            .await
+            .unwrap();
+        notes
+    }
+
+    fn own(&self, person: &str, text: &str) -> Episode {
+        Episode::sourced(
+            &format!("mcp:remember_memory:{person}@acme.com:keep:style:work"),
+            text.as_bytes(),
+            &[&format!("user:{person}@acme.com")],
+        )
+    }
+
+    /// Records a suggestion about `notes` as the dream's step does: to write `text` in place of them, or that `by`
+    /// replaced them.
+    async fn suggest(
+        &self,
+        person: &str,
+        notes: &[&Episode],
+        write: Result<&str, &Episode>,
+    ) -> String {
+        let words = |e: &Episode| String::from_utf8(e.body.clone()).unwrap();
+        let by = write.err();
+        let body = json!({
+            "kind": "own", "audience": format!("user:{person}@acme.com"), "at": memstore::now_micros(),
+            "change": if by.is_some() { "end" } else { "merge" },
+            "notes": notes.iter().map(|n| &n.episode_id).collect::<Vec<_>>(),
+            "texts": notes.iter().map(|n| words(n)).collect::<Vec<_>>(),
+            "source": notes[0].source, "text": write.ok(),
+            "by": by.map(|b| &b.episode_id), "by_text": by.map(words), "why": "",
+        });
+        let e = Episode::sourced(
+            memstore::NOTE_REVIEW_SOURCE,
+            body.to_string().as_bytes(),
+            &[memstore::dream::WAITING_ACL],
+        )
+        .without_text_index()
+        .version_of(&format!(
+            "{}{}",
+            memstore::NOTE_SUGGESTIONS,
+            notes[0].episode_id
+        ));
+        let made = std::slice::from_ref(&e);
+        self.store
+            .commit(&self.acme, "server", made, &[])
+            .await
+            .unwrap();
+        e.episode_id
+    }
+
+    /// [`Reviewed::suggest`], applied by its person: the note it wrote, which they read, as they no longer do the others.
+    async fn applied(&self, person: &str, notes: &[&Episode], text: &str) -> (String, Episode) {
+        let id = self.suggest(person, notes, Ok(text)).await;
+        assert_eq!(self.act(person, "apply", &id).await, 200);
+        let written = self.own(person, text);
+        self.reads(person, &[&written], notes).await;
+        (id, written)
+    }
+
+    /// Keeps the team's task note `key`, one version of each of `texts`: their ids.
+    async fn task_note<const N: usize>(&self, key: &str, texts: [&str; N]) -> [String; N] {
+        let doc = format!("advice/team/{key}");
+        let versions = texts.map(|t| crate::advice_versions::doc(&doc, t));
+        for v in &versions {
+            let v = std::slice::from_ref(v);
+            self.store.commit(&self.acme, "test", v, &[]).await.unwrap();
+        }
+        versions.map(|v| v.episode_id)
+    }
+
+    /// A rule of the team's.
+    async fn rule(&self, text: &str) -> String {
+        let e = Episode::sourced(
+            "mcp:remember_memory:memstore:shared",
+            text.as_bytes(),
+            &["*"],
+        );
+        let made = std::slice::from_ref(&e);
+        self.store
+            .commit(&self.acme, "server", made, &[])
+            .await
+            .unwrap();
+        e.episode_id
+    }
+
+    /// Records a change to a task note as the dream's step does: made from version `from`, whose words are `before`, and
+    /// where it is applied, `to` the one it wrote. `named`: what its item is against, as the record says it.
+    async fn change(&self, from: &str, to: Option<&str>, before: &str, named: Value) -> String {
+        let key = format!("dream/notes/task/team/x/{from}/clash");
+        let mut item = json!({"item": "two", "kind": "rule", "text": before, "why": ""});
+        let fields = named.as_object().unwrap().clone();
+        item.as_object_mut().unwrap().extend(fields);
+        let body = json!({
+            "kind": "task", "audience": "*", "at": memstore::now_micros(), "key": "team/x", "from": from, "to": to,
+            "before": before, "after": "", "items": [item], "doc": key,
+        });
+        let acl = if to.is_some() {
+            "*"
+        } else {
+            memstore::dream::WAITING_ACL
+        };
+        let source = memstore::NOTE_REVIEW_SOURCE;
+        let e = Episode::sourced(source, body.to_string().as_bytes(), &[acl])
+            .without_text_index()
+            .version_of(&key);
+        let made = std::slice::from_ref(&e);
+        self.store
+            .commit(&self.acme, "server", made, &[])
+            .await
+            .unwrap();
+        e.episode_id
+    }
+
+    async fn act(&self, person: &str, op: &str, id: &str) -> u16 {
+        let req = json!({"op": format!("{op}_dream_decision"), "org": "acme", "id": id});
+        post(&format!("{}/admin", self.s), &self.key(person), &req)
+            .await
+            .0
+    }
+
+    async fn forget(&self, person: &str, note: &Episode) -> String {
+        let id = json!({"episode_id": note.episode_id});
+        let (_, raw) = mcp_call(&self.s, "?org=acme", &self.key(person), "forget_memory", id).await;
+        tool_text(&raw).0
+    }
+
+    /// Whether `person`'s Review lists suggestion `id`.
+    async fn lists(&self, person: &str, id: &str) -> bool {
+        let req = json!({"op": "dream_decisions", "org": "acme", "limit": 200});
+        let (status, body) = post(&format!("{}/admin", self.s), &self.key(person), &req).await;
+        assert_eq!(status, 200, "{body}");
+        body.contains(id)
+    }
+
+    async fn gone_from_review(&self, person: &str, id: &str) {
+        eventually!("in Review still", {
+            (!self.lists(person, id).await, id.to_string())
+        });
+    }
+
+    /// Waits until `person` reads each of `these`, then sees that they read none of `not`.
+    async fn reads(&self, person: &str, these: &[&Episode], not: &[&Episode]) {
+        let key = self.key(person);
+        for e in these {
+            let words = String::from_utf8(e.body.clone()).unwrap();
+            eventually!("not read", {
+                let got = episode(&self.s, &key, &e.episode_id).await;
+                (got.contains(&words), format!("{words}: {got}"))
+            });
+        }
+        for e in not {
+            let words = String::from_utf8(e.body.clone()).unwrap();
+            let got = episode(&self.s, &key, &e.episode_id).await;
+            assert!(!got.contains(&words), "read still: {got}");
+        }
+    }
+
+    async fn night(&self) {
+        let step = memstore::server::maintenance::dream_step;
+        step(&self.store, &self.acme, Duration::from_secs(60))
+            .await
+            .unwrap();
+    }
+
+    /// Forgets `note` while `op` on suggestion `id` has read how everything stands and written nothing yet.
+    async fn forget_during(&self, op: &str, id: &str, note: &Episode) -> String {
+        let held = self.dir.path().join("held");
+        std::fs::create_dir_all(&held).unwrap();
+        std::fs::write(held.join("together"), "").unwrap();
+        tests_ask(&format!("hold_changes={}", held.display()));
+        let forgot = async {
+            while !held.join("together.at").exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let ids = std::collections::HashSet::from([note.episode_id.clone()]);
+            let recorded = async {
+                loop {
+                    let vis = self.store.fresh_visibility(&self.acme, MAIN).await.unwrap();
+                    let now = self.store.standing(&self.acme, &vis, &ids).await.unwrap();
+                    if now.now[&note.episode_id].forgot {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                std::fs::remove_file(held.join("together")).unwrap();
+            };
+            tokio::join!(self.forget("bob", note), recorded).0
+        };
+        let both = async { tokio::join!(self.act("bob", op, id), forgot) };
+        let (status, said) = tokio::time::timeout(Duration::from_secs(60), both)
+            .await
+            .unwrap();
+        assert_ne!(status, 200, "{op} landed over a forget");
+        assert!(said.starts_with("forgot"), "{said}");
+        std::fs::remove_file(held.join("together.at")).unwrap();
+        tests_ask("");
+        said
+    }
+}
+
+/// What the test asks of the server's debug build.
+fn tests_ask(more: &str) {
+    // SAFETY: alone in its process.
+    unsafe { std::env::set_var("AMPUP_MEMORY_TEST", more) };
+}
+
+/// The dream suggests changes to a person's notes, quoting them, and one they apply writes their words into another note.
+/// A note they forget is in none of that any more, whatever became of the suggestion, however far the forget came, and
+/// whatever they do in Review meanwhile. One that only aged out takes the suggestions with it and nothing they kept. So
+/// with a team task note, or a rule, and the changes to task notes that quote it. And forgetting a person takes the
+/// suggestions made to them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forgotten_note_is_not_kept_or_given_back_by_a_suggestion_about_it() {
+    if !crate::own_process(
+        "dream_prune::a_forgotten_note_is_not_kept_or_given_back_by_a_suggestion_about_it",
+    ) {
+        return;
+    }
+    let (dir, store, s, issuer) = serve_acme().await;
+    let acme = Scope::org("acme").unwrap();
+    let r = Reviewed {
+        dir,
+        store,
+        s,
+        issuer,
+        acme,
+    };
+
+    // Waiting: gone from Review with the note, and neither applied nor dismissed. Another about other notes stays.
+    let [a, b, c, d] = r
+        .keep(
+            "bob",
+            ["waits zqaa", "waits zqab", "stays zqac", "stays zqad"],
+        )
+        .await;
+    let waits = r.suggest("bob", &[&a, &b], Ok("waits zqam")).await;
+    let other = r.suggest("bob", &[&c, &d], Ok("stays zqan")).await;
+    r.reads("bob", &[&a, &b, &c, &d], &[]).await;
+    assert!(r.lists("bob", &waits).await && r.lists("bob", &other).await);
+    r.forget("bob", &a).await;
+    assert!(!r.lists("bob", &waits).await, "it quotes a forgotten note");
+    assert_ne!(r.act("bob", "apply", &waits).await, 200);
+    r.reads("bob", &[&b], &[&a, &r.own("bob", "waits zqam")])
+        .await;
+
+    // Undone by a person who forgot nothing: every note back. One forgotten since is not.
+    assert_eq!(r.act("bob", "apply", &other).await, 200);
+    assert_eq!(r.act("bob", "undo", &other).await, 200);
+    r.reads("bob", &[&c, &d], &[&r.own("bob", "stays zqan")])
+        .await;
+
+    // Applied: the note it wrote goes, and the other is theirs again. Also what a later suggestion made of that note.
+    let [a, b, c] = r.keep("bob", ["done zqba", "done zqbb", "done zqbc"]).await;
+    let (first, one) = r.applied("bob", &[&a, &b], "done zqbm").await;
+    let (second, two) = r.applied("bob", &[&one, &c], "done zqbn").await;
+    // Stopped before they are deleted, which forgetting it again does.
+    tests_ask("stop_settle=last");
+    let said = r.forget("bob", &a).await;
+    assert!(said.contains("isn't finished"), "{said}");
+    tests_ask("");
+    r.reads("bob", &[], &[&a, &one, &two]).await;
+    r.reads("bob", &[&b, &c], &[]).await;
+    r.forget("bob", &a).await;
+    assert_ne!(r.act("bob", "undo", &first).await, 200);
+    assert_ne!(r.act("bob", "undo", &second).await, 200);
+    r.reads("bob", &[], &[&a, &one, &two]).await;
+
+    // Its person saved the written note again since: that is theirs, and the answer names it.
+    let [a, b] = r.keep("bob", ["again zqca", "again zqcb"]).await;
+    let (id, wrote) = r.applied("bob", &[&a, &b], "again zqcm").await;
+    r.keep("bob", ["again zqcm"]).await;
+    let said = r.forget("bob", &a).await;
+    r.reads("bob", &[&wrote], &[&a, &b]).await;
+    assert!(said.contains(&wrote.episode_id), "{said}");
+    assert!(!r.lists("bob", &id).await);
+
+    // Its person forgot the written note, which said what the others did: none of them comes back.
+    let [a, b] = r.keep("bob", ["whole zqja", "whole zqjb"]).await;
+    let (id, wrote) = r.applied("bob", &[&a, &b], "whole zqjm").await;
+    r.forget("bob", &wrote).await;
+    assert_ne!(r.act("bob", "undo", &id).await, 200);
+    r.reads("bob", &[], &[&a, &b, &wrote]).await;
+
+    // An ending writes no note: the one it ended stays forgotten, and comes back only where it was the newer that went.
+    let [a, b, c, d] = r
+        .keep("bob", ["ends zqda", "ends zqdb", "ends zqdc", "ends zqdd"])
+        .await;
+    let ended = r.suggest("bob", &[&a], Err(&b)).await;
+    let newer = r.suggest("bob", &[&c], Err(&d)).await;
+    assert_eq!(r.act("bob", "apply", &ended).await, 200);
+    assert_eq!(r.act("bob", "apply", &newer).await, 200);
+    r.reads("bob", &[&b, &d], &[&a, &c]).await;
+    r.forget("bob", &a).await;
+    assert_ne!(r.act("bob", "undo", &ended).await, 200);
+    r.forget("bob", &d).await;
+    r.reads("bob", &[&b, &c], &[&a, &d]).await;
+
+    // Stopped right after the forget is recorded, twice: hidden from then on, and the night finishes both.
+    let [a, b, c] = r
+        .keep("bob", ["stops zqea", "stops zqeb", "stops zqec"])
+        .await;
+    let (id, wrote) = r.applied("bob", &[&a, &b, &c], "stops zqem").await;
+    tests_ask("stop_settle=first");
+    for n in [&a, &c] {
+        let said = r.forget("bob", n).await;
+        assert!(said.contains("isn't finished"), "{said}");
+    }
+    tests_ask("");
+    assert!(!r.lists("bob", &id).await);
+    assert_ne!(r.act("bob", "undo", &id).await, 200);
+    r.reads("bob", &[&wrote], &[&a, &b, &c]).await;
+    r.night().await;
+    r.reads("bob", &[&b], &[&a, &c]).await;
+    r.reads("bob", &[], &[&wrote]).await;
+
+    // Forgotten while an Apply, and an Undo, is about to be written: neither lands.
+    let [a, b] = r.keep("bob", ["races zqfa", "races zqfb"]).await;
+    let id = r.suggest("bob", &[&a, &b], Ok("races zqfm")).await;
+    r.reads("bob", &[&a, &b], &[]).await;
+    r.forget_during("apply", &id, &a).await;
+    r.reads("bob", &[&b], &[&a, &r.own("bob", "races zqfm")])
+        .await;
+    let [a, b] = r.keep("bob", ["races zqga", "races zqgb"]).await;
+    let (id, wrote) = r.applied("bob", &[&a, &b], "races zqgm").await;
+    let said = r.forget_during("undo", &id, &a).await;
+    r.reads("bob", &[&b], &[&a, &wrote]).await;
+    assert!(said.contains("is gone too"), "{said}");
+
+    // Deleted by an admin, the written note: as where its person forgot it.
+    let [a, b] = r.keep("bob", ["taken zqla", "taken zqlb"]).await;
+    let (id, wrote) = r.applied("bob", &[&a, &b], "taken zqlm").await;
+    let target = AclTarget::Episode(wrote.episode_id.clone());
+    let deleted = r.store.retract_all(&r.acme, "admin", &[target]).await;
+    assert_eq!(deleted.unwrap(), [wrote.episode_id.as_str()]);
+    r.gone_from_review("bob", &id).await;
+    r.night().await;
+    r.reads("bob", &[], &[&a, &b, &wrote]).await;
+
+    // Past the org's retention, a note was taken away by no one: every suggestion about it goes, and what one did stays,
+    // but for the one that another of its notes, forgotten, takes back.
+    let mut old = ["ages zqka", "ages zqkb"].map(|t| r.own("bob", t));
+    for e in &mut old {
+        e.occurred_at = memstore::now_micros() - 100 * 86_400_000_000;
+    }
+    r.store.commit(&r.acme, "server", &old, &[]).await.unwrap();
+    let [c, d, e, f] = r
+        .keep("bob", ["ages zqkc", "ages zqkd", "ages zqke", "ages zqkf"])
+        .await;
+    let (did, stays) = r.applied("bob", &[&old[0], &c], "ages zqkm").await;
+    let (both, goes) = r.applied("bob", &[&old[1], &d, &e], "ages zqkn").await;
+    let waits = r.suggest("bob", &[&f, &old[0]], Ok("ages zqko")).await;
+    let policy = memstore::retention::Retention::parse(&["mcp:=30d".into()]).unwrap();
+    r.store
+        .set_retention(&r.acme, "admin", &policy)
+        .await
+        .unwrap();
+    for id in [&did, &both, &waits] {
+        r.gone_from_review("bob", id).await;
+    }
+    assert_ne!(r.act("bob", "undo", &did).await, 200);
+    assert_ne!(r.act("bob", "apply", &waits).await, 200);
+    r.forget("bob", &d).await;
+    r.night().await;
+    r.reads("bob", &[&stays, &e, &f], &[&old[0], &old[1], &c, &d, &goes])
+        .await;
+    let now = r.store.current_episodes(&r.acme).await.unwrap();
+    assert!(
+        [&did, &both, &waits]
+            .iter()
+            .all(|id| !now.contains_key(*id))
+    );
+
+    // A change to a team task note quotes it, and the rule it names: gone with either, whoever deleted it. Not with a rule
+    // the dream replaced, nor where the note has a newer version.
+    let gone_rule = r.rule("rules zqpa").await;
+    let back_rule = r.rule("rules zqpb").await;
+    let replaced = r.rule("rules zqpc").await;
+    r.rule("rules zqpd").await;
+    let named = |id: &str| json!({"with": "a rule", "rule": id});
+    let own = json!({"with": "of the note", "rule": null});
+    let (mut lost, mut kept) = (vec![], vec![]);
+    let [v] = r.task_note("na", ["task zqna"]).await;
+    lost.push(r.change(&v, None, "task zqna", own.clone()).await);
+    let [w, wrote] = r.task_note("nb", ["task zqnb", "less zqnb"]).await;
+    lost.push(r.change(&w, Some(&wrote), "task zqnb", own.clone()).await);
+    for (key, words, by) in [
+        ("nc", "task zqnc", named(&gone_rule)),
+        ("nd", "task zqnd", named(&back_rule)),
+        // As one recorded before it named the rule's id.
+        ("ne", "task zqne", json!({"with": "rules zqgone"})),
+    ] {
+        let [v] = r.task_note(key, [words]).await;
+        lost.push(r.change(&v, None, words, by).await);
+    }
+    for (key, words, by) in [
+        ("nf", "task zqnf", named(&replaced)),
+        ("ng", "task zqng", json!({"with": "rules  zqpd"})),
+        (
+            "nh",
+            "task zqnh of  the note",
+            json!({"with": "of the note"}),
+        ),
+    ] {
+        let [v, _] = r.task_note(key, [words, "newer"]).await;
+        kept.push(r.change(&v, None, words, by).await);
+    }
+    for id in lost.iter().chain(&kept) {
+        eventually!("not in Review", {
+            (r.lists("alice", id).await || *id == lost[4], id.clone())
+        });
+    }
+    let targets = [v, wrote, gone_rule].map(AclTarget::Episode);
+    let deleted = r.store.retract_all(&r.acme, "admin", &targets).await;
+    assert_eq!(deleted.unwrap().len(), 3);
+    for (id, by) in [
+        (back_rule, "alice@acme.com"),
+        (replaced, memstore::dream_rules::ACTOR),
+    ] {
+        let no_one = [memstore::FORGOTTEN.to_string()];
+        let rule = AclTarget::Episode(id);
+        let hid = r.store.change_acl(&r.acme, by, &rule, &no_one).await;
+        hid.unwrap();
+    }
+    for id in &lost {
+        r.gone_from_review("alice", id).await;
+        assert_ne!(r.act("alice", "apply", id).await, 200);
+    }
+    r.night().await;
+    let now = r.store.current_episodes(&r.acme).await.unwrap();
+    assert!(!lost.iter().any(|id| now.contains_key(id)));
+    for id in &kept {
+        assert!(now.contains_key(id) && r.lists("alice", id).await);
+    }
+
+    // A purge deletes every suggestion about a forgotten note, and what each wrote (its last letter an m or an n). Not what
+    // a refused commit put, which no reader sees.
+    let operator = |op: &str| json!({"op": op, "org": "acme", "user": "bob@acme.com"});
+    crate::put_long_ago(r.dir.path());
+    admin(&r.s, json!({"op": "purge_retracted", "org": "acme"})).await;
+    for t in [
+        "zqam", "zqbm", "zqbn", "zqem", "zqka", "zqkn", "zqko", "zqna",
+    ] {
+        assert_eq!(files_with(r.dir.path(), t), Vec::<PathBuf>::new(), "{t}");
+    }
+    assert!(
+        !files_with(r.dir.path(), "zqan").is_empty(),
+        "about notes that stand"
+    );
+
+    // A person forgotten: the suggestions made to them too, no one else's; and the night takes one that was left.
+    let [a, b] = r.keep("carol", ["hers zqha", "hers zqhb"]).await;
+    let hers = r.suggest("carol", &[&a, &b], Ok("hers zqhm")).await;
+    admin(&r.s, operator("forget_user")).await;
+    assert_eq!(files_with(r.dir.path(), "zqan"), Vec::<PathBuf>::new());
+    let gone = [r.own("bob", "left zqia"), r.own("bob", "left zqib")];
+    let left = r
+        .suggest("bob", &[&gone[0], &gone[1]], Ok("left zqim"))
+        .await;
+    r.night().await;
+    let now = r.store.current_episodes(&r.acme).await.unwrap();
+    assert!(!now.contains_key(&left) && now.contains_key(&hers));
+    assert!(r.lists("carol", &hers).await);
+}
+
+/// Several servers may keep their files on one disk. What one of them left of a write when it stopped holds a note's text:
+/// it goes with the note's purge, whichever server runs it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_text_left_beside_a_shared_table_goes_with_its_notes_purge() {
+    if !crate::own_process(
+        "dream_prune::a_text_left_beside_a_shared_table_goes_with_its_notes_purge",
+    ) {
+        return;
+    }
+    use iceberg::CatalogBuilder;
+    use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
+    let dir = tempfile::tempdir().unwrap();
+    let files = dir.path().join("files");
+    let at = std::collections::HashMap::from([(
+        MEMORY_CATALOG_WAREHOUSE.to_string(),
+        format!("file://{}", files.display()),
+    )]);
+    let catalog = MemoryCatalogBuilder::default()
+        .with_storage_factory(platform::by_location())
+        .load("shared", at);
+    let store = Store::new(std::sync::Arc::new(catalog.await.unwrap()));
+    let acme = Scope::org("acme").unwrap();
+    store.ensure_scope(&acme).await.unwrap();
+    let note = Episode::new("note", b"beside zqsa", &["*"]);
+    let made = std::slice::from_ref(&note);
+
+    // Held once its text is written and not yet in place: what a server that stops there leaves.
+    let hold = dir.path().join("hold");
+    std::fs::write(&hold, "").unwrap();
+    tests_ask(&format!("pause_before_rename={}", hold.display()));
+    let left = async {
+        while files_with(&files, "zqsa").is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let [text] = &files_with(&files, "zqsa")[..] else {
+            panic!("one write is held");
+        };
+        std::fs::copy(text, text.with_file_name(uuid::Uuid::new_v4().to_string())).unwrap();
+        tests_ask("");
+        std::fs::remove_file(&hold).unwrap();
+    };
+    let (saved, ()) = tokio::join!(store.commit(&acme, "bob", made, &[]), left);
+    saved.unwrap();
+    assert_eq!(
+        files_with(&files, "zqsa").len(),
+        2,
+        "the note's and what was left"
+    );
+
+    let target = AclTarget::Episode(note.episode_id.clone());
+    store.retract_all(&acme, "bob", &[target]).await.unwrap();
+    crate::put_long_ago(&files);
+    store.purge_retracted_in(&acme.namespace()).await.unwrap();
+    assert_eq!(files_with(&files, "zqsa"), Vec::<PathBuf>::new());
 }

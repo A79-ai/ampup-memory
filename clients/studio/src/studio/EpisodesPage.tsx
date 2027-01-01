@@ -10,7 +10,7 @@ import { day, displayName, plain, sourceKind, sourceTitle, when } from "../memor
 import { optionsOf, setOptions, subscribe } from "../memory/hashOptions";
 import { initials, Inspector } from "../memory/inspector";
 import { groupOf, refOf } from "../memory/sourceLinks";
-import type { EpisodeList, EpisodeRow, Focus, Listing, Named, OrgType, Selection } from "../memory/types";
+import type { EpisodeList, EpisodeRow, Focus, Listing, Named, Selection } from "../memory/types";
 import { Icon } from "../memory/ui";
 import type { Answer, Item } from "../memory/universal";
 import {
@@ -155,7 +155,6 @@ export function EpisodesPage({
   sel,
   admin,
   me,
-  schema,
   episode,
   canImport,
   onPick,
@@ -166,7 +165,6 @@ export function EpisodesPage({
   admin: boolean;
   /** The signed-in person as memstore names them, for who may read a record ("Only you"). */
   me?: string;
-  schema?: Map<string, OrgType>;
   /** The record the link names (`#/episode/<id>`). */
   episode?: string;
   /** Whether the reader can add files or text here (Import): the empty page offers it. */
@@ -825,7 +823,6 @@ export function EpisodesPage({
                     sel={sel}
                     // Another record it names opens here too; anything else where it lives.
                     onFocus={(f) => (f.kind === "episode" ? onPick(f.id) : onFocus(f))}
-                    schema={schema}
                     admin={admin}
                     me={me}
                     listed

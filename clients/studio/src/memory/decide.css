@@ -1,0 +1,560 @@
+/* Review's To decide: a row of what waits, then a card a list, each folded to what it is for until opened. Inside the
+   memory browser's visual system (memory.css tokens), which starts every element from the browser's defaults. */
+.memory {
+  .dc {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    margin-top: 14px;
+  }
+
+  .dc-tiles {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(0, 1fr));
+    grid-auto-flow: column;
+    border-block: 1px solid var(--line);
+  }
+  .dc-tile {
+    display: grid;
+    align-content: start;
+    justify-items: start;
+    row-gap: 6px;
+    min-width: 0;
+    padding: 18px 20px;
+    border: 0;
+    background: transparent;
+    color: var(--ink);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+    transition: background 0.15s;
+  }
+  .dc-tile:first-child {
+    padding-left: 0;
+  }
+  .dc-tile + .dc-tile {
+    border-left: 1px solid var(--line);
+  }
+  .dc-tile:hover {
+    background: color-mix(in srgb, var(--ink) 3%, transparent);
+  }
+  .dc-tile:focus-visible {
+    outline: 2px solid var(--ink);
+    outline-offset: -2px;
+  }
+  .dc-tile-n {
+    font-size: 30px;
+    font-weight: 650;
+    line-height: 1.05;
+    letter-spacing: -0.02em;
+    font-variant-numeric: tabular-nums;
+  }
+  .dc-tile-label {
+    font-size: 13.5px;
+    font-weight: 600;
+  }
+  .dc-tile-sub {
+    margin-top: -2px;
+    font-size: 12.5px;
+    line-height: 1.4;
+    color: var(--muted);
+  }
+
+  .dc-card {
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    background: var(--surface);
+    box-shadow: 0 1px 2px rgb(10 13 18 / 0.05);
+    scroll-margin-top: 16px;
+    overflow: clip;
+  }
+  .dc-head {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 600;
+    line-height: 1.4;
+  }
+  .dc-head > button {
+    all: unset;
+    box-sizing: border-box;
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 12px 16px;
+    color: var(--ink-2, var(--ink));
+    cursor: pointer;
+  }
+  .dc-head > button:focus-visible {
+    outline: 2px solid var(--ink);
+    outline-offset: -2px;
+  }
+  .dc-head.is-open {
+    border-bottom: 1px solid var(--line);
+  }
+  .dc-head-title {
+    flex: 1;
+    min-width: 0;
+    color: var(--ink);
+  }
+  .dc-head-n {
+    flex: none;
+    font-size: 12px;
+    font-weight: 400;
+    color: var(--muted);
+  }
+  .dc-chev {
+    display: inline-flex;
+    color: var(--muted);
+    transition: transform 0.15s;
+  }
+  .dc-chev.is-shut {
+    transform: rotate(-90deg);
+  }
+  .dc-sum {
+    margin: 0;
+    padding: 0 16px 14px;
+    font-size: 14px;
+    line-height: 1.5;
+    color: var(--ink-2, var(--ink));
+    cursor: pointer;
+  }
+  .dc-pad {
+    padding: 12px 16px;
+  }
+  .dc-empty {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0;
+    padding: 14px 16px;
+    font-size: 13px;
+    color: var(--muted);
+  }
+
+  /* The columns: what it is, who it rests on, where it is from, its date. */
+  .dc-cols,
+  .dc-row {
+    display: grid;
+    grid-template-columns: minmax(0, 2.2fr) minmax(140px, 1fr) minmax(140px, 1fr) 88px;
+    column-gap: 28px;
+    align-items: center;
+    padding: 0 16px;
+  }
+  .dc-cols {
+    min-height: 36px;
+    border-bottom: 1px solid var(--line);
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--muted);
+  }
+  .dc-row {
+    width: 100%;
+    min-height: 52px;
+    padding-block: 12px;
+    border: 0;
+    border-bottom: 1px solid var(--line);
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+  .dc-row:last-of-type {
+    border-bottom: 0;
+  }
+  .dc-row:hover {
+    background: var(--surface-2);
+  }
+  .dc-row:focus-visible {
+    outline: 2px solid var(--ink);
+    outline-offset: -2px;
+  }
+  .dc-c-date {
+    text-align: right;
+  }
+  .dc-main {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+  .dc-title,
+  .dc-line,
+  .dc-owner-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .dc-title {
+    font-size: 14px;
+    line-height: 1.45;
+  }
+  .dc-line {
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--muted);
+  }
+  .dc-owner {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    font-size: 14px;
+  }
+  .dc-ini {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    font-size: 10px;
+    font-weight: 600;
+  }
+  .dc-src {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 100%;
+    padding: 2px 8px;
+    border-radius: 6px;
+    background: var(--surface-2);
+    font-size: 12.5px;
+    color: var(--ink-2, var(--ink));
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .dc-date {
+    font-size: 13px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .dc-more {
+    padding: 10px 16px 12px;
+    border-top: 1px solid var(--line);
+    font-size: 13px;
+  }
+
+  .dc-done {
+    display: grid;
+    justify-items: center;
+    gap: 8px;
+    padding: 40px 24px;
+    text-align: center;
+  }
+  .dc-done h2 {
+    margin: 0;
+    font-size: 18px;
+  }
+  .dc-done p {
+    margin: 0;
+    max-width: 56ch;
+    color: var(--muted);
+    line-height: 1.5;
+  }
+  .dc-done-mark {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 40px;
+    height: 40px;
+    border-radius: 999px;
+    background: var(--ok-soft);
+    color: var(--ok);
+  }
+
+  /* The reviews over the page. */
+  .dc-blocks {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .dc-pair {
+    display: grid;
+    gap: 8px;
+  }
+  .dc-block,
+  .dc-why {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: var(--surface-2);
+  }
+  .dc-block.is-cut {
+    background: var(--error-soft);
+  }
+  .dc-block.is-cut .dc-block-text {
+    text-decoration: line-through;
+    color: var(--error);
+  }
+  .dc-block-label {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--muted);
+  }
+  .dc-block-text {
+    line-height: 1.5;
+    white-space: pre-wrap;
+  }
+  .dc-merge {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+    gap: 12px;
+    align-items: center;
+  }
+  .dc-merge-from,
+  .dc-merge-to {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .dc-merge-note {
+    display: flex;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: var(--surface-2);
+    line-height: 1.5;
+  }
+  .dc-merge-no {
+    flex: none;
+    width: 18px;
+    height: 18px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    font-size: 11px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .dc-merge-arrow {
+    color: var(--muted);
+  }
+  .dc-merge-result {
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: var(--ok-soft);
+    line-height: 1.5;
+  }
+  .dc-stats {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 8px;
+  }
+  .dc-stats > div {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: var(--surface-2);
+  }
+  .dc-stat-n {
+    font-size: 18px;
+    font-weight: 650;
+    font-variant-numeric: tabular-nums;
+  }
+  .dc-stat-l {
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .dc-note {
+    padding: 4px 2px;
+  }
+
+  /* The note as Advice shows it (studio/learned.css), which memory.css's reset would otherwise undo in here. */
+  .dc-note .lr-body {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .dc-note .lr-sec h4 {
+    margin: 0 0 4px;
+    font-size: 12px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+  }
+  .dc-note .lr-sec p {
+    margin: 0 0 4px;
+  }
+  .dc-note .lr-items {
+    margin: 0;
+    padding-left: 22px;
+  }
+  .dc-note .lr-items li {
+    margin: 3px 0;
+  }
+  .dc-note .lr-sec-pitfalls .lr-items li::marker {
+    color: var(--error);
+  }
+  .dc-note .lr-sec-verification .lr-items li::marker {
+    color: var(--ok);
+  }
+  .dc-note .lr-kind {
+    display: inline-block;
+    margin-right: 6px;
+    padding: 0 6px;
+    border-radius: 999px;
+    background: var(--code-bg);
+    color: var(--muted);
+    font-size: 11px;
+    line-height: 18px;
+    vertical-align: 1px;
+  }
+  .dc-note .lr-kind-pitfall,
+  .dc-note .lr-kind-constraint {
+    background: color-mix(in srgb, var(--error) 14%, transparent);
+    color: var(--error);
+  }
+  .dc-note .lr-kind-check {
+    background: color-mix(in srgb, var(--ok) 16%, transparent);
+    color: var(--ok);
+  }
+  .dc-note .lr-kind-how-to,
+  .dc-note .lr-kind-decision,
+  .dc-note .lr-kind-preference {
+    background: var(--accent-soft);
+    color: var(--accent-text);
+  }
+  .dc-note .lr-more summary {
+    cursor: pointer;
+  }
+  .dc-note .lr-more .lr-sec {
+    margin-top: 8px;
+  }
+  /* The note's Overview, as the Advice page lays it out (studio/learned.css): When to use, Steps, then folds. */
+  .dc-note .lv-overview {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .dc-note .lv-fold {
+    display: block;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: var(--surface);
+  }
+  .dc-note .lv-fold-head {
+    all: unset;
+    box-sizing: border-box;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    padding: 12px 16px;
+    cursor: pointer;
+  }
+  .dc-note .lv-fold-head:focus-visible {
+    outline: 2px solid var(--accent);
+    border-radius: 12px;
+  }
+  .dc-note .lv-chev {
+    color: var(--muted);
+    transition: transform 0.15s;
+  }
+  .dc-note .lv-fold.open .lv-chev {
+    transform: rotate(90deg);
+  }
+  .dc-note .lv-fold-title {
+    flex: 1;
+    font-size: 15px;
+    font-weight: 500;
+  }
+  .dc-note .lv-fold-aside {
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .dc-note .lv-fold-body {
+    display: block;
+    padding: 0 18px 14px 40px;
+  }
+  .dc-note .lv-fold-body p {
+    margin: 0 0 6px;
+  }
+  .dc-note .lv-fold-body code {
+    font-family: var(--mono, ui-monospace, monospace);
+    font-size: 0.88em;
+    background: var(--code-bg);
+    border-radius: 4px;
+    padding: 0 4px;
+    overflow-wrap: anywhere;
+  }
+  .dc-note .lv-when {
+    margin: 0;
+    display: grid;
+    gap: 12px;
+  }
+  .dc-note .lv-when > div {
+    display: grid;
+    grid-template-columns: 84px minmax(0, 1fr);
+    gap: 14px;
+    align-items: baseline;
+  }
+  .dc-note .lv-when dt {
+    justify-self: start;
+    font-size: 12px;
+    padding: 2px 8px;
+    border-radius: 6px;
+    white-space: nowrap;
+  }
+  .dc-note .lv-when-use {
+    background: color-mix(in srgb, var(--ok) 16%, transparent);
+    color: var(--ok);
+  }
+  .dc-note .lv-when-not {
+    background: color-mix(in srgb, var(--error) 14%, transparent);
+    color: var(--error);
+  }
+  .dc-note .lv-when dd {
+    margin: 0;
+  }
+  .dc-note .lv-fold-body .lr-items li {
+    display: list-item;
+    margin: 6px 0;
+  }
+
+  @media (max-width: 1100px) and (min-width: 761px) {
+    .dc-cols,
+    .dc-row {
+      grid-template-columns: minmax(0, 1.6fr) minmax(120px, 1fr) minmax(120px, 1fr) 80px;
+      column-gap: 20px;
+    }
+  }
+  @media (max-width: 760px) {
+    .dc-tiles {
+      grid-auto-flow: row;
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .dc-tile {
+      padding-left: 0;
+    }
+    .dc-tile + .dc-tile {
+      border-left: 0;
+      border-top: 1px solid var(--line);
+    }
+    .dc-cols,
+    .dc-row {
+      grid-template-columns: minmax(0, 1fr) auto;
+      padding-inline: 12px;
+    }
+    .dc-c-owner,
+    .dc-c-src {
+      display: none;
+    }
+    .dc-merge {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .dc-merge-arrow {
+      transform: rotate(90deg);
+      justify-self: center;
+    }
+  }
+}

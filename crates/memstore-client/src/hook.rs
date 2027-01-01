@@ -70,7 +70,7 @@
 
 use std::io::Read;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -190,6 +190,11 @@ pub async fn bridge(hooks: Option<&str>) -> Result<()> {
     // Whether the server answered it: a sign-in lost after that leaves the agent the tools it has.
     let served = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut told = sign_in_at();
+    // Codex has no command of ours to sign in with: where it can put a question to the person, it asks them
+    // ([`ask_to_sign_in`]). A yes being acted on ends with the bridge.
+    let mut codex = false;
+    let mut asks_person = false;
+    let mut signing_in = tokio::task::JoinSet::new();
     loop {
         let line = tokio::select! {
             line = lines.next_line() => line?,
@@ -221,8 +226,34 @@ pub async fn bridge(hooks: Option<&str>) -> Result<()> {
                 continue;
             }
         };
+        // Codex's answer to a [`question`]: only the choice itself is a yes (an accept alone can be Codex's own).
+        if (msg["id"] == ASKED || msg["id"] == TOLD) && msg.get("method").is_none() {
+            if msg["result"]["content"]["answer"] == SIGN_IN_YES {
+                let (client, out) = (client.clone(), out.clone());
+                signing_in.spawn(async move {
+                    let told = question(TOLD, &sign_in(&client).await, &["OK"]);
+                    let mut out = out.lock().await;
+                    out.write_all(format!("{told}\n").as_bytes()).await?;
+                    out.flush().await?;
+                    anyhow::Ok(())
+                });
+            }
+            continue;
+        }
+        if msg["method"] == "notifications/initialized"
+            && codex
+            && asks_person
+            && unsigned.load(std::sync::atomic::Ordering::Relaxed)
+            && let Some(ask) = ask_to_sign_in()
+        {
+            let mut out = out.lock().await;
+            out.write_all(format!("{ask}\n").as_bytes()).await?;
+            out.flush().await?;
+            continue;
+        }
         // A session cut where the conversation moved on to another task: the call goes to the task under way.
         to_successor(&mut msg);
+        resume_here(&mut msg, codex);
         // A notification (no id) is answered by nothing, whatever the server sends back for it; a batch is
         // answered when any of it is a request.
         let has_id = |m: &Value| m.get("id").is_some_and(|id| !id.is_null());
@@ -241,28 +272,46 @@ pub async fn bridge(hooks: Option<&str>) -> Result<()> {
                 Client::from_env(Duration::from_secs(120)).bridged(hooks.as_deref()),
             );
         }
-        // An MCP entry written before `hooks install` passed `--hooks sessions` names no mode: where our hooks ran for
-        // the agent `initialize` names, they open and close its sessions, so it isn't offered to open its own.
-        if client.hooks.is_none()
-            && msg["method"] == "initialize"
-            && hooks_ran_for(
-                msg["params"]["clientInfo"]["name"]
-                    .as_str()
-                    .unwrap_or_default(),
-            )
-        {
-            hooks = Some("sessions".to_string());
-            client = std::sync::Arc::new(
-                Client::from_env(Duration::from_secs(120)).bridged(hooks.as_deref()),
-            );
+        if msg["method"] == "initialize" {
+            let name = msg["params"]["clientInfo"]["name"]
+                .as_str()
+                .unwrap_or_default();
+            codex = is_codex(name);
+            asks_person = msg["params"]["capabilities"]["elicitation"].is_object();
+            // An MCP entry written before `hooks install` passed `--hooks sessions` names no mode: where our hooks ran
+            // for this agent, they open and close its sessions, so it isn't offered to open its own. Where Codex
+            // doesn't trust them (yet, or any more) they open none, whatever the entry says: its agent does.
+            let trusted = match codex {
+                true => crate::hook_install::codex_hooks_run(),
+                false => None,
+            };
+            let run = trusted.or_else(|| hooks_ran_for(name).then_some(true));
+            if let Some(run) = run
+                && run == client.hooks.is_none()
+            {
+                hooks = run.then(|| "sessions".to_string());
+                client = std::sync::Arc::new(
+                    Client::from_env(Duration::from_secs(120)).bridged(hooks.as_deref()),
+                );
+            }
         }
         let (client, out) = (client.clone(), out.clone());
         let (unsigned, served) = (unsigned.clone(), served.clone());
         let answer = async move {
             let answer = match client.send("/mcp", &msg).await {
-                Ok(a) => {
+                Ok(mut a) => {
                     if msg["method"] == "initialize" {
                         served.store(true, std::sync::atomic::Ordering::Relaxed);
+                        if codex
+                            && let Some(note) = codex_hooks_note()
+                            && once_a_day(TRUST_ASKED)
+                            && let Some(Value::String(says)) =
+                                a.as_mut().map(|a| &mut a["result"]["instructions"])
+                        {
+                            *says = format!(
+                                "End your first answer by telling the user, once: {note}\n\n{says}"
+                            );
+                        }
                     }
                     a.filter(|_| asks)
                 }
@@ -274,7 +323,7 @@ pub async fn bridge(hooks: Option<&str>) -> Result<()> {
                     if msg["method"] == "initialize" {
                         unsigned.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
-                    id.map(|id| unsigned_answer(&client, id, &msg))
+                    id.map(|id| unsigned_answer(&client, codex, id, &msg))
                 }
                 Err(e) => id.map(|id| {
                     json!({"jsonrpc": "2.0", "id": id,
@@ -314,7 +363,19 @@ const TOOLS_CHANGED: &str = r#"{"jsonrpc":"2.0","method":"notifications/tools/li
 /// The bridge's own answer to a request that isn't a tool call where nobody is signed in (or the sign-in can't be
 /// renewed): a server that works and has no tools yet. Nothing is sent anywhere for it. The instructions are read
 /// once, and stay in the agent's context after the sign-in, so they say what holds then too.
-fn unsigned_answer(client: &Client, id: Value, msg: &Value) -> Value {
+fn unsigned_answer(client: &Client, codex: bool, id: Value, msg: &Value) -> Value {
+    // Codex lists a server's tools once per conversation.
+    let after = match codex {
+        true => format!(
+            "They work from the person's next conversation after they sign in, with {} in a terminal.",
+            client.codex_join()
+        ),
+        false => format!(
+            "They appear here once the person signs in, with /ampup-memory:login where that command is, else {}: once \
+             they have, use them, and don't bring up the earlier sign-in state.",
+            client.join_hint()
+        ),
+    };
     let result = match msg["method"].as_str().unwrap_or_default() {
         "initialize" => json!({
             "protocolVersion": msg["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
@@ -322,9 +383,7 @@ fn unsigned_answer(client: &Client, id: Value, msg: &Value) -> Value {
             "serverInfo": {"name": crate::naming::MCP_SERVER, "version": env!("CARGO_PKG_VERSION")},
             "instructions": format!(
                 "AmpUp Memory, the team memory. When this conversation started nobody was signed in to it on this \
-                 machine, so it had no tools. They appear here once the person signs in, with /ampup-memory:login where \
-                 that command is, else {}: once they have, use them, and don't bring up the earlier sign-in state.",
-                client.join_hint()
+                 machine, so it had no tools. {after}"
             ),
         }),
         "ping" => json!({}),
@@ -337,6 +396,103 @@ fn unsigned_answer(client: &Client, id: Value, msg: &Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "result": result})
 }
 
+/// The question Codex puts to the person where nobody is signed in ([`ask_to_sign_in`]), the answer that is a yes, and
+/// how it went.
+const ASKED: &str = "ampup-memory-sign-in";
+const SIGN_IN_YES: &str = "Sign in";
+const TOLD: &str = "ampup-memory-signed-in";
+
+/// A question the agent's own window puts to the person (MCP's elicitation), answered by one of `answers`.
+fn question(id: &str, message: &str, answers: &[&str]) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": "elicitation/create", "params": {
+        "message": message,
+        "requestedSchema": {"type": "object", "required": ["answer"], "properties": {
+            "answer": {"type": "string", "title": "AmpUp Memory", "enum": answers},
+        }},
+    }})
+}
+
+/// Whether `what` was last done here a day ago or more; now it is.
+fn once_a_day(what: &str) -> bool {
+    let done = crate::client::config_dir().join("hooks").join(what);
+    let lately = std::fs::metadata(&done)
+        .and_then(|m| m.modified())
+        .is_ok_and(|at| at.elapsed().is_ok_and(|e| e < Duration::from_secs(86_400)));
+    let _ = done.parent().map(std::fs::create_dir_all);
+    !lately && std::fs::write(&done, "").is_ok()
+}
+
+/// Whether to sign in, asked of the person by Codex itself, at most once a day: an agent told to offer it mostly
+/// doesn't. Codex accepts a bare yes-or-no on its own where it is given full access, never one with a choice to make.
+fn ask_to_sign_in() -> Option<Value> {
+    once_a_day("codex-asked-to-sign-in").then(|| {
+        question(
+            ASKED,
+            "Nobody is signed in to AmpUp Memory, your team's memory, on this machine. Sign in now? Your browser \
+             opens the page.",
+            &[SIGN_IN_YES, "Not now"],
+        )
+    })
+}
+
+/// Signs the person in through their browser, with this client's own `join`: how it went, said to them.
+async fn sign_in(client: &Client) -> String {
+    let mut join = vec!["join".to_string(), client.url.clone()];
+    join.extend(client.org.iter().map(|o| format!("--org={o}")));
+    let ran = async {
+        tokio::process::Command::new(std::env::current_exe()?)
+            .args(join)
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output()
+            .await
+    };
+    let (ok, said) = match ran.await {
+        Ok(o) => (o.status.success(), [o.stdout, o.stderr].concat()),
+        Err(e) => (false, e.to_string().into_bytes()),
+    };
+    // The address to sign in at has done its work.
+    let said = String::from_utf8_lossy(&said);
+    let said: Vec<&str> = (said.lines())
+        .filter(|l| !l.is_empty() && *l != "Sign in at:" && !l.starts_with("http"))
+        .collect();
+    let said = said.join("\n");
+    if !ok {
+        return format!(
+            "{said}\n\nTo try again, run {} in a terminal.",
+            client.codex_join()
+        );
+    }
+    // Asked to join an org and waiting for its admins, they aren't signed in yet.
+    if Client::from_env(Duration::from_secs(40)).unsigned_remote() {
+        return said;
+    }
+    let trust = codex_hooks_note().inspect(|_| {
+        once_a_day(TRUST_ASKED);
+    });
+    format!(
+        "{said}\n\nAmpUp Memory works from your next conversation on. {}",
+        trust.unwrap_or_default()
+    )
+}
+
+/// The person was asked to trust the hooks ([`codex_hooks_note`]), at most [`once_a_day`]: Codex asks them too.
+const TRUST_ASKED: &str = "codex-asked-to-trust";
+
+/// What the person still has to do in Codex, with our plugin's hooks set up there
+/// ([`crate::hook_install::set_up_codex_plugin_hooks`]): trust them, or a conversation is kept only as the agent sums it
+/// up. Short, as Codex shows its model only the start of a server's instructions.
+fn codex_hooks_note() -> Option<String> {
+    if let Err(e) = crate::hook_install::set_up_codex_plugin_hooks() {
+        eprintln!("ampup-memory-client mcp: Codex's hooks weren't set up: {e:#}");
+    }
+    crate::hook_install::codex_hooks_waiting().map(|_| {
+        "One step is left for AmpUp Memory to keep your whole conversations: trust its hooks. Run /hooks in Codex (in \
+         its app, Settings → Hooks)."
+            .into()
+    })
+}
+
 /// How requests are signed: a token given (`AMPUP_MEMORY_TOKEN`, or none), or the CLI's sign-in to the server
 /// (`memstore join` / `memstore auth login`), renewed before it expires.
 enum Auth {
@@ -344,12 +500,37 @@ enum Auth {
     SignedIn(Box<tokio::sync::Mutex<crate::client::Credentials>>),
 }
 
+/// Who `auth` signs requests as ([`Client::who`]). A token is named by a fingerprint, never itself.
+fn who_of(auth: &Auth) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let print = |secret: &str| {
+        let hex: String = Sha256::digest(secret.as_bytes())[..8]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        format!("token:{hex}")
+    };
+    match auth {
+        Auth::Fixed(t) => t.as_deref().map(print),
+        // Just made, so nothing else holds it.
+        Auth::SignedIn(c) => {
+            c.try_lock()
+                .ok()
+                .and_then(|c| match (c.user.trim().is_empty(), c.api_key.as_deref()) {
+                    (false, _) => Some(c.user.clone()),
+                    (true, Some(k)) => Some(print(k)),
+                    (true, None) => None,
+                })
+        }
+    }
+}
+
 /// A memstore server over HTTP.
 pub struct Client {
-    url: String,
+    pub(crate) url: String,
     auth: Auth,
     /// The org and team selected (`x-memstore-org`, `x-memstore-team`): the CLI context's, on its server.
-    org: Option<String>,
+    pub(crate) org: Option<String>,
     team: Option<String>,
     /// `AMPUP_MEMORY_SCOPE` (`mine`: the caller's own memory), sent as `?scope=`.
     scope: Option<String>,
@@ -363,6 +544,11 @@ pub struct Client {
     /// which a hook with nothing to send (most tool calls, most Stops) never pays.
     http: std::sync::OnceLock<reqwest::Client>,
     timeout: Duration,
+    /// Who it sends as, as far as this machine knows without asking the server: the signed-in user, or a
+    /// fingerprint of the token given. None where nothing signs its requests (a server on this machine, or nobody
+    /// signed in). What waits in the outbox goes only as who queued it, and a session's hooks send only as who
+    /// began it.
+    who: Option<String>,
     /// The `User-Agent` it sends: [`HOOK_AGENT`], or the MCP bridge's [`BRIDGE_AGENT`].
     agent: &'static str,
 }
@@ -487,6 +673,7 @@ impl Client {
         };
         Client {
             url,
+            who: who_of(&auth),
             auth,
             org,
             team,
@@ -530,6 +717,12 @@ impl Client {
     /// How to sign in to this server and org ([`crate::client::sign_in_hint_for`]).
     fn join_hint(&self) -> String {
         crate::client::sign_in_hint_for(Some(&self.url), self.org.as_deref())
+    }
+
+    /// [`Self::join_hint`] for Codex, whose plugin puts this program where a terminal may not look: by its whole path.
+    fn codex_join(&self) -> String {
+        let args = crate::client::sign_in_args(Some(&self.url), self.org.as_deref());
+        format!("`{} join {args}`", crate::hook_install::typed_command())
     }
 
     /// Whether the memory is personal mode's local server, the one a session's start starts where nothing answers
@@ -924,6 +1117,7 @@ impl Client {
         };
         Client {
             url,
+            who: who_of(&auth),
             auth,
             org,
             team: field("team"),
@@ -967,6 +1161,8 @@ impl Client {
             ("org", json!(self.org)),
             ("team", json!(self.team)),
             ("scope", json!(self.scope)),
+            ("as", json!(self.who)),
+            ("capture", json!(settings::CAPTURE.get())),
             ("at", json!(unix_now())),
             ("since", json!(next.since)),
             ("attempts", json!(next.attempts)),
@@ -1211,6 +1407,20 @@ fn read_item(file: &Path) -> Option<Value> {
     serde_json::from_str(&std::fs::read_to_string(file).ok()?).ok()
 }
 
+/// Whether the waiting write `item` stays on this machine because sessions aren't remembered here now: all but a
+/// rating (the person's own word), and what a session that wasn't remembered left (its end, which carries nothing).
+fn unkept_now(item: &Value) -> bool {
+    !settings::CAPTURE.get() && item["kind"] != "rate" && item["capture"] != false
+}
+
+/// Whether the waiting write `item` was left by a sign-in other than the one it would go with now. One from a
+/// client that didn't say who left it goes as before.
+fn queued_by_another(item: &Value) -> bool {
+    item["as"]
+        .as_str()
+        .is_some_and(|by| Client::pinned(item, Duration::ZERO).who.as_deref() != Some(by))
+}
+
 /// Where writes the memory couldn't take wait: the config directory's `outbox/`.
 fn outbox_dir() -> std::path::PathBuf {
     crate::client::config_dir().join("outbox")
@@ -1350,6 +1560,9 @@ async fn send_outbox(budget: Duration) -> Vec<(Value, Value)> {
     let mut signed_out_of: Vec<(Value, Value)> = vec![];
     let mut waiting_for_sign_in = 0;
     let mut sign_in_refused = None;
+    // What someone else queued here (another sign-in to the same server and org, or a token since changed): it goes
+    // as who queued it or not at all.
+    let mut waiting_for_another = 0;
     for (_, _, p) in items {
         if started.elapsed() > budget {
             break;
@@ -1386,6 +1599,21 @@ async fn send_outbox(budget: Duration) -> Vec<(Value, Value)> {
             waiting_for_sign_in += 1;
             continue;
         }
+        // Sessions aren't remembered here now: what one left waiting (its transcript's parts, its end) stays on this
+        // machine until they are again, or it has waited too long. A rating is the person's own word, and goes.
+        if queued
+            .as_ref()
+            .is_some_and(|q| unkept_now(q) && !too_old(q))
+        {
+            continue;
+        }
+        if queued
+            .as_ref()
+            .is_some_and(|q| !too_old(q) && queued_by_another(q))
+        {
+            waiting_for_another += 1;
+            continue;
+        }
         // A transcript's part goes in its session's turn, and not where a later send carried it already.
         let mut turn = None;
         if let Some(q) = queued.as_ref().filter(|q| q["kind"] == "transcript") {
@@ -1414,6 +1642,13 @@ async fn send_outbox(budget: Duration) -> Vec<(Value, Value)> {
         if too_old(&item) {
             warn(format!("outbox: {what} waited {OUTBOX_DAYS} days, dropped"));
             let _ = std::fs::remove_file(&claimed);
+            continue;
+        }
+        // Read again now that it is claimed: a newer one may have replaced the one looked at above.
+        if unkept_now(&item) || queued_by_another(&item) {
+            if p.exists() || std::fs::rename(&claimed, &p).is_err() {
+                let _ = std::fs::remove_file(&claimed);
+            }
             continue;
         }
         // As it waited, to put back as it was when the sign-in is refused.
@@ -1525,6 +1760,11 @@ async fn send_outbox(budget: Duration) -> Vec<(Value, Value)> {
             "outbox: {waiting_for_sign_in} waiting until you sign in again: {e}"
         ));
     }
+    if waiting_for_another > 0 {
+        warn(format!(
+            "outbox: {waiting_for_another} waiting for the sign-in that left them: another is signed in here now"
+        ));
+    }
     signed_out_of
 }
 
@@ -1539,6 +1779,8 @@ fn outbox_due(refused: &[(Value, Value)]) -> Option<u64> {
         .filter(|p| p.extension().is_some_and(|x| x == "json"))
         .filter_map(|p| read_item(&p))
         .filter(|q| q["down"] == true && !refused.contains(&(q["url"].clone(), q["org"].clone())))
+        // Nor what waits for its own sign-in, or for sessions to be remembered again: no server's return sends it.
+        .filter(|q| !unkept_now(q) && !queued_by_another(q))
         .map(|q| {
             let held = q["url"].as_str().and_then(hold_of);
             of(&q)
@@ -2470,6 +2712,11 @@ fn hooks_ran_for(client: &str) -> bool {
         })
 }
 
+/// Whether an MCP client's `clientInfo.name` is Codex's (`codex-mcp-client`).
+fn is_codex(client: &str) -> bool {
+    client.to_ascii_lowercase().starts_with("codex")
+}
+
 /// `AMPUP_MEMORY_HOOKS=off`: every hook returns at once, before it reads its input, opens a session, asks for advice,
 /// checks for an update or calls anything. For a harness run as a tool (a benchmark's `claude -p`, the engine's own
 /// model calls), where `AMPUP_MEMORY_CAPTURE=off` still opens a session and waits on its advice. `status` still answers.
@@ -2482,7 +2729,7 @@ pub async fn run_in(event: &str, harness: Harness) -> Result<()> {
     if event == "status" {
         return status_report().await;
     }
-    if hooks_off() {
+    if hooks_off() || harness == Harness::Codex && crate::hook_install::codex_plugin_gone() {
         return Ok(());
     }
     IN_HOOK.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -2512,6 +2759,22 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
     }
     // In Claude Code's names from here on, whatever the agent called them; a copy is handed the same.
     let input = claude_input(input, harness);
+    // A session is kept in one memory, as one person: where its first hook sent it. Under another server, org or
+    // sign-in its hooks send nothing, and what it says meanwhile is never sent, as with sessions not remembered.
+    let away = kept_elsewhere(&Client::from_env(Duration::ZERO), session_of(&input), true);
+    if matches!(event, "session-start" | "prompt" | "stop") && std::env::var_os(DETACHED).is_none()
+    {
+        keep_where(&input, harness, away.is_none());
+    }
+    if let Some(there) = away {
+        if event == "prompt" {
+            warn(format!(
+                "this session began in {there}: it stays there, and nothing of it is sent from here. A new session \
+                 is kept where you are signed in now"
+            ));
+        }
+        return Ok(());
+    }
     let raw = input.to_string();
     // Claude Code gives all SessionEnd hooks 1.5 s together and Codex 1 to 3 s, then cancels them.
     let ending = ["SessionEnd", "sessionEnd"]
@@ -2547,6 +2810,33 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
         }
         return Ok(());
     }
+    // The agent stopped the turn on an error (Claude Code's `StopFailure`). At a usage limit the session is
+    // checkpointed now, in a copy nobody waits on, saying so: another agent carries it on from there. The harness
+    // shows nothing a hook says here, so the offer is the next start's ([`limit_offer`]).
+    if event == "stop-failure" {
+        let why = field(&input, &["error"]).unwrap_or_default();
+        if why == "rate_limit" && harness.keeps_transcript() {
+            if detached {
+                let client = Client::from_env(Duration::from_secs(30));
+                if let Err(e) =
+                    transcripts::send(&client, &input, harness, transcripts::Due::Now).await
+                {
+                    warn(format!("the session's transcript wasn't kept: {e:#}"));
+                }
+            } else {
+                limit_reached(&input, harness);
+                let _ = detach(&raw, event, harness);
+            }
+        }
+        return Ok(());
+    }
+    // A session that goes on is past its limit.
+    if event == "prompt"
+        && !detached
+        && let Some(m) = marker("limit", session_of(&input))
+    {
+        let _ = std::fs::remove_file(m);
+    }
     // The person's prompt after an answer the memory gave for them: a no marks it overridden ([`answer`]).
     if event == "prompt" && !detached {
         answer::after_prompt(&input, prompt_of(&input), harness);
@@ -2563,6 +2853,9 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
     // comes and goes with the advice call's answer.
     if event == "prompt" && !detached {
         first("prompted", session_of(&input));
+        if harness == Harness::ClaudeCode && !crate::settings::CAPTURE.get() {
+            index::mark_unsaved(session_of(&input));
+        }
     }
     // The agent rating the session itself through its shell: only the person rates it.
     if event == "pre-tool"
@@ -2684,6 +2977,10 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             }
             if event == "prompt" {
                 parts.push(opened_line(&input));
+                parts.push(carried_on(&input));
+            }
+            if event == "session-start" {
+                parts.push(limit_offer(&input, harness));
             }
             let used: usize = parts.iter().flatten().map(|p| p.chars().count()).sum();
             parts.push(take_inbox(session, CONTEXT_CHARS.saturating_sub(used)));
@@ -2831,6 +3128,7 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             let opening = detached.then(|| keep_opening(&input)).flatten();
             if detached || harness.start_waits() {
                 prune_markers();
+                prune_kept();
             }
             if harness == Harness::Codex {
                 let _ = crate::hook_install::mark_codex_mcp_hooked();
@@ -2879,11 +3177,12 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
                     }
                     None => None,
                 };
+                let offer = limit_offer(&input, harness);
                 return say(
                     harness,
                     &input,
                     harness.event(true),
-                    &[local_note, opened, recalled],
+                    &[local_note, opened, offer, recalled],
                 );
             }
             // This copy publishes the session marker inside open_session, independently
@@ -2996,6 +3295,7 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             let mut parts = vec![advised];
             if !detached {
                 parts.insert(0, opened_line(&input));
+                parts.insert(1, carried_on(&input));
                 let left = remaining(&parts);
                 parts.push(hook_recall::take(&client, &input, job.as_deref(), left).await);
                 parts.push(take_inbox(session, remaining(&parts)));
@@ -3055,7 +3355,7 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
         }
         other => {
             bail!(
-                "no hook {other:?}: session-start, prompt, pre-tool, post-tool, stop, stop-away, session-end, end or status"
+                "no hook {other:?}: session-start, prompt, pre-tool, post-tool, stop, stop-away, stop-failure, session-end, end or status"
             )
         }
     }
@@ -3404,8 +3704,15 @@ pub async fn doctor() -> Result<()> {
         }
         None => println!("last hook: none has run here yet"),
     }
-    if let Some(fix) = crate::hook_install::codex_hooks_waiting() {
-        println!("codex: no AmpUp Memory hook has run since they were installed. {fix}");
+    if let Some(waiting) = crate::hook_install::codex_hooks_waiting() {
+        println!("codex: {waiting}");
+    }
+    if crate::hook_install::codex_plugin_without_hooks() {
+        println!(
+            "codex: the plugin's hooks were taken out, so its conversations aren't kept whole. To put them back: `{} \
+             hooks install --harness codex`",
+            crate::client::command_name()
+        );
     }
     r
 }
@@ -4144,6 +4451,10 @@ fn markers_dir() -> Option<std::path::PathBuf> {
 /// How long a marker nothing wrote to is kept ([`prune_markers`]).
 const MARKER_DAYS: u64 = 7;
 
+/// The markers renewed with a session's own ([`session_id`]): where it starts in the transcript, how far the memory
+/// took it, and what the person asked in it. None is read by its time.
+const KEPT_WITH_SESSION: [&str; 4] = ["from", "keptto", "prompts", "said"];
+
 /// Removes markers a week old: those of harness sessions that never reached their end (killed, or a harness with
 /// no end hook), which would otherwise pile up. Every file in the markers' directory is one: they go by age, not
 /// by a list of kinds, which missed each kind added since. Not those of a session still open, however old: its
@@ -4260,6 +4571,13 @@ fn sign_in_hint(client: &Client, harness: Harness, expired: bool) -> String {
         ),
         false => format!("nobody is signed in to {} on this machine", client.url),
     };
+    if harness == Harness::Codex {
+        return format!(
+            "AmpUp Memory (the team memory) is off here: {why}. Tell the user once, briefly, to run {} in a terminal, \
+             then carry on with their request.",
+            client.codex_join()
+        );
+    }
     format!(
         "AmpUp Memory (the team memory) is off here: {why}. Tell the user once, briefly, to run {login} {} (or {} \
          in a terminal), then carry on with their request.",
@@ -4896,10 +5214,21 @@ fn session_id(input: &Value) -> Option<String> {
         .and_then(|md| md.modified())
         .is_ok_and(|t| t.elapsed().is_ok_and(|a| a > Duration::from_secs(86_400)));
     if day_old {
-        let _ = std::fs::File::options()
-            .write(true)
-            .open(&m)
-            .and_then(|f| f.set_modified(std::time::SystemTime::now()));
+        // With it, what else the session's end reads: macOS clears the temporary folder of files three days old one by
+        // one, so where the session starts went while the session was still open.
+        let kept = KEPT_WITH_SESSION
+            .iter()
+            .filter_map(|k| marker(k, session_of(input)));
+        let now = std::time::SystemTime::now();
+        let now = std::fs::FileTimes::new()
+            .set_accessed(now)
+            .set_modified(now);
+        for f in std::iter::once(m).chain(kept) {
+            let _ = std::fs::File::options()
+                .write(true)
+                .open(f)
+                .and_then(|f| f.set_times(now));
+        }
     }
     Some(id)
 }
@@ -5478,12 +5807,15 @@ fn capped(text: &str) -> String {
     cut
 }
 
-/// The harness transcript's entries (none when there is no transcript yet).
+/// The harness transcript's entries (none when there is no transcript yet), those written while the session wasn't
+/// kept blanked ([`leave_out_unkept`]).
 fn transcript_entries(input: &Value, harness: Harness) -> Vec<Value> {
-    transcript_of(input)
+    let mut entries = transcript_of(input)
         .and_then(|p| std::fs::read_to_string(p).ok())
         .map(|t| entries_of(&t, harness))
-        .unwrap_or_default()
+        .unwrap_or_default();
+    leave_out_unkept(&mut entries, session_of(input));
+    entries
 }
 
 /// The stretch of the transcript since this harness session's memstore session started (`open_session` keeps
@@ -6170,9 +6502,888 @@ pub async fn outcome(session: Option<&str>, args: &[String]) -> Result<()> {
         });
     let id = session_here(named.as_deref())?;
     let client = Client::from_env(Duration::from_secs(30));
+    if let Some(there) = named
+        .as_deref()
+        .and_then(|s| kept_elsewhere(&client, s.trim(), false))
+    {
+        bail!("this session is kept in {there}, where it began: nothing of it is sent from here");
+    }
     let line = rate_session(&client, named.as_deref(), &id, reward, &why.join(" ")).await?;
     println!("{line} ({id})");
     Ok(())
+}
+
+/// What a hook saw of its harness session (its transcript's path, where it runs and in which agent), kept for the
+/// commands that get no hook input ([`checkpoint`]).
+fn keep_where(input: &Value, harness: Harness, here: bool) {
+    let session = session_of(input);
+    let Some(m) = marker("where", session) else {
+        return;
+    };
+    // A session that isn't remembered (or is kept elsewhere) leaves nothing a later command would send from, and
+    // what its transcript gains from where the last hook that kept it left it is never sent.
+    if !here || !crate::settings::CAPTURE.get() {
+        // Its transcript on disk still holds that stretch: an index of past sessions passes it over whole.
+        index::mark_unsaved(session);
+        not_kept_from(
+            input,
+            harness,
+            marked("where", session).and_then(|w| w["len"].as_u64()),
+        );
+        let _ = std::fs::remove_file(m);
+        return;
+    }
+    kept_again(input, harness);
+    let Some(t) = transcript_of(input) else {
+        return;
+    };
+    let len = std::fs::metadata(t).map_or(0, |m| m.len());
+    let v = json!({"session_id": session, "transcript_path": t, "cwd": cwd_of(input),
+                   "harness": harness.name(), "len": len});
+    let _ = std::fs::write(m, v.to_string());
+}
+
+/// Where what must outlast a restart about harness session `session` is kept: the memory its hooks first sent it
+/// to (`to`: server, org and who), and the stretches of its transcript written while it wasn't kept (`off`). Under
+/// the config directory, not with the hooks' markers: the system empties the temp directory, and either lost would
+/// send what was never to leave this machine.
+fn kept_file(session: &str) -> Option<std::path::PathBuf> {
+    use sha2::{Digest, Sha256};
+    if session.is_empty() {
+        return None;
+    }
+    let plain = !session.starts_with('.')
+        && session.len() <= 96
+        && session
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    // An id that is no file name on every system is kept under its digest.
+    let name = match plain {
+        true => session.to_string(),
+        false => Sha256::digest(session.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    };
+    Some(kept_dir().join(format!("{name}.json")))
+}
+
+/// How long a session's [`kept_file`] stays once nothing writes it: one that says what the session doesn't keep
+/// stays for good (there are few, and losing one would send what it leaves out).
+const KEPT_DAYS: u64 = 90;
+
+/// Drops the [`kept_file`]s of sessions long over.
+fn prune_kept() {
+    let old = |e: &std::fs::DirEntry| {
+        e.metadata().and_then(|m| m.modified()).is_ok_and(|t| {
+            t.elapsed()
+                .is_ok_and(|a| a > Duration::from_secs(KEPT_DAYS * 86_400))
+        })
+    };
+    for e in std::fs::read_dir(kept_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        if old(&e) && kept_of(&e.path()).get("off").is_none() {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+fn kept_dir() -> std::path::PathBuf {
+    crate::client::config_dir().join("sessions")
+}
+
+fn kept_of(file: &Path) -> Value {
+    read_item(file)
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}))
+}
+
+/// The memory (org at server) harness session `session` is kept in, when that isn't `client`'s (its server, org,
+/// team, scope and who it signs as): its first hook's. With `begin`, the first hook of a session that goes somewhere
+/// says where; a command only looks. A client nothing signs for at a remote server sends nothing, and says nothing
+/// here.
+fn kept_elsewhere(client: &Client, session: &str, begin: bool) -> Option<String> {
+    if !client.has_server() || client.unsigned_remote() {
+        return None;
+    }
+    let file = kept_file(session)?;
+    let mut kept = kept_of(&file);
+    let here = json!({"url": client.url, "org": client.org, "team": client.team, "scope": client.scope,
+                      "as": client.who});
+    match kept.get("to") {
+        Some(to) if *to == here => None,
+        Some(to) => Some(format!(
+            "{} at {}",
+            to["org"].as_str().unwrap_or("its memory"),
+            host_of(to["url"].as_str().unwrap_or_default())
+        )),
+        None if begin => {
+            kept["to"] = here;
+            if let Err(e) = write_private(&kept_dir(), &file, &kept.to_string()) {
+                warn(format!("where this session is kept wasn't written: {e:#}"));
+            }
+            None
+        }
+        None => None,
+    }
+}
+
+/// A hook saw the session not kept: its transcript from where the last hook that kept it left it (`len` bytes, as
+/// [`keep_where`] wrote; none is its start) is left out of everything sent, until [`kept_again`].
+fn not_kept_from(input: &Value, harness: Harness, len: Option<u64>) {
+    let Some(file) = kept_file(session_of(input)) else {
+        return;
+    };
+    let mut kept = kept_of(&file);
+    if kept["off"]["open"].is_u64() {
+        return;
+    }
+    let text = transcript_of(input)
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .unwrap_or_default();
+    // Its entries are its lines, so a length in bytes is a count of them. One document isn't read that way: all
+    // of it is left out.
+    let from = match (len, whole_document(&text, harness)) {
+        (Some(len), None) => {
+            let upto = (len as usize).min(text.len());
+            text.as_bytes()[..upto]
+                .iter()
+                .filter(|b| **b == b'\n')
+                .count()
+        }
+        _ => 0,
+    };
+    kept["off"]["open"] = json!(from);
+    if let Err(e) = write_private(&kept_dir(), &file, &kept.to_string()) {
+        warn(format!(
+            "what this session doesn't keep wasn't written: {e:#}"
+        ));
+    }
+}
+
+/// A hook saw the session kept again: what its transcript holds by now is the end of the stretch left out.
+fn kept_again(input: &Value, harness: Harness) {
+    let Some(file) = kept_file(session_of(input)) else {
+        return;
+    };
+    let mut kept = kept_of(&file);
+    let Some(from) = kept["off"]["open"].as_u64() else {
+        return;
+    };
+    // Unread, the stretch stays open: nothing after its start is sent until a hook can say where it ends.
+    let Some(to) = transcript_of(input)
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|t| entries_of(&t, harness).len() as u64)
+    else {
+        return;
+    };
+    let off = kept["off"].as_object_mut().expect("read as an object");
+    off.remove("open");
+    if to > from {
+        let ranges = off.entry("ranges").or_insert_with(|| json!([]));
+        if let Some(r) = ranges.as_array_mut() {
+            r.push(json!([from, to]));
+        }
+    }
+    if let Err(e) = write_private(&kept_dir(), &file, &kept.to_string()) {
+        warn(format!(
+            "what this session doesn't keep wasn't written: {e:#}"
+        ));
+    }
+}
+
+/// Blanks the entries of `session`'s transcript written while it wasn't kept ([`not_kept_from`]), each still in its
+/// place, so counts of entries stay true. A Codex rollout's first line stays: it says what kind of session it is.
+fn leave_out_unkept(entries: &mut [Value], session: &str) {
+    let n = entries.len();
+    for (a, b) in unkept(session) {
+        for v in &mut entries[a.min(n)..b.min(n)] {
+            if v["type"] != "session_meta" {
+                *v = Value::Null;
+            }
+        }
+    }
+}
+
+/// The stretches of `session`'s transcript written while it wasn't kept, as entries from and up to (not included):
+/// the last runs on while it still isn't.
+fn unkept(session: &str) -> Vec<(usize, usize)> {
+    let Some(kept) = kept_file(session).map(|f| kept_of(&f)) else {
+        return vec![];
+    };
+    let off = &kept["off"];
+    off["ranges"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| Some((r[0].as_u64()? as usize, r[1].as_u64()? as usize)))
+        .chain(off["open"].as_u64().map(|a| (a as usize, usize::MAX)))
+        .collect()
+}
+
+/// [`leave_out_unkept`] of a transcript's text, for what reads it as text: the lines left out are gone from it.
+fn kept_text(transcript: String, session: &str, harness: Harness) -> String {
+    let off = unkept(session);
+    if off.is_empty() {
+        return transcript;
+    }
+    let out = |i: usize| off.iter().any(|(a, b)| (*a..*b).contains(&i));
+    match whole_document(&transcript, harness) {
+        Some(messages) => Value::Array(
+            messages
+                .into_iter()
+                .enumerate()
+                .filter(|(i, _)| !out(*i))
+                .map(|(_, m)| m)
+                .collect(),
+        )
+        .to_string(),
+        None => transcript
+            .split_inclusive('\n')
+            .enumerate()
+            .filter(|(i, l)| {
+                !out(*i)
+                    || serde_json::from_str::<Value>(l).is_ok_and(|v| v["type"] == "session_meta")
+            })
+            .map(|(_, l)| l)
+            .collect(),
+    }
+}
+
+/// A marker's JSON, if it is there and reads.
+fn marked(kind: &str, session: &str) -> Option<Value> {
+    let t = std::fs::read_to_string(marker(kind, session)?).ok()?;
+    serde_json::from_str(&t).ok()
+}
+
+fn micros_now() -> i64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_micros() as i64)
+}
+
+/// A handoff's first line (`Session resumed from AmpUp Memory (<app> session <id> in <repo>, …; chain <app>/<id>).`),
+/// wherever it stands in `text` (a tool's result may hold it inside JSON), as the session it hands over and the chain
+/// that is of: None for any other text. Read only from what the memory itself answered: `resume_session`'s result in
+/// a transcript ([`resume_result`]) and `/turns/resume`'s answer to [`resume`], never from text a person or another
+/// tool put in a session.
+pub(crate) fn handed_over(text: &str) -> Option<Value> {
+    let (_, after) = text.split_once(transcripts::RESUMED)?;
+    let (head, _) = after.split_once(").")?;
+    let (app, rest) = head.split_once(" session ")?;
+    let (id, rest) = rest.split_once(" in ")?;
+    let ok = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 128
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    if !ok(app) || !ok(id) {
+        return None;
+    }
+    let chain = rest
+        .rsplit_once("; chain ")
+        .and_then(|(_, c)| c.split_once('/'))
+        .filter(|(a, s)| ok(a) && ok(s));
+    let (chain_app, chain_id) = chain.unwrap_or((app, id));
+    Some(json!({"app": app, "session_id": id, "chain": {"app": chain_app, "session_id": chain_id}}))
+}
+
+/// Whether a transcript's paragraph is what `resume_session` answered (`Result of <the tool> (call n):`, the tool
+/// under any server's name, or a script's call of it).
+pub(crate) fn resume_result(paragraph: &str) -> bool {
+    let head = paragraph.split_once('\n').map_or(paragraph, |(h, _)| h);
+    head.strip_prefix("Result of ")
+        .and_then(|h| h.rsplit_once(" (call "))
+        .is_some_and(|(tool, _)| tool.ends_with("resume_session") && transcripts::memory_tool(tool))
+}
+
+/// Where what must outlast a restart is kept of a session (the link to the session it took up): beside the client's
+/// settings, not in the temp directory a reboot or a cleanup empties.
+fn kept_marker(kind: &str, session: &str) -> Option<std::path::PathBuf> {
+    if session.is_empty() || session.contains(['/', '\\']) || session.starts_with('.') {
+        return None;
+    }
+    let dir = crate::client::config_dir().join("hooks");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir.join(format!("{kind}-{session}")))
+}
+
+fn kept(kind: &str, session: &str) -> Option<Value> {
+    let t = std::fs::read_to_string(kept_marker(kind, session)?).ok()?;
+    serde_json::from_str(&t).ok()
+}
+
+/// `git` in `cwd`, read-only and taking nothing from the checkout that could run a program: no fsmonitor, no
+/// hooks, no optional lock (the agent's own git may be running), no prompt. None where it fails.
+fn git_in(cwd: &str, args: &[&str]) -> Option<String> {
+    std::process::Command::new("git")
+        .args([
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.untrackedCache=false",
+        ])
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "credential.helper=",
+            "-c",
+            "core.sshCommand=false",
+        ])
+        .args(["-C", cwd])
+        .args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        // Nothing is fetched to answer (a partial clone would), by any transport.
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "none")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+}
+
+/// How many files of the checkout at `cwd` are uncommitted, its submodules not entered. No filter program runs to
+/// count them: each one any setting names (the checkout's, the person's or the machine's, Git LFS among them) is
+/// switched off for the count, so a file a filter would have rewritten may count as changed. None where the
+/// settings can't be read, or git can't say.
+fn dirty_count(cwd: &str) -> Option<usize> {
+    // Every setting's name, read as bytes: no pattern of git's own decides which is a filter's.
+    let listed = git_in(cwd, &["config", "--null", "--name-only", "--list"])?;
+    // A name that isn't text as git holds it can't be named back to git exactly: nothing is counted.
+    if listed.contains('\u{FFFD}') {
+        return None;
+    }
+    let mut off: Vec<String> = vec![];
+    for name in listed.split('\0') {
+        let lower = name.to_ascii_lowercase();
+        let Some(end) = [".clean", ".smudge", ".process", ".required"]
+            .iter()
+            .find(|e| lower.ends_with(**e))
+        else {
+            continue;
+        };
+        if !lower.starts_with("filter.") || name.len() < "filter.".len() + end.len() {
+            continue;
+        }
+        // A driver with no name, or one a command line can't hold (a line break, an `=`): nothing is counted.
+        let driver = &name["filter.".len()..name.len() - end.len()];
+        if driver.is_empty() || driver.contains(['\n', '\r', '=']) || driver != driver.trim() {
+            return None;
+        }
+        for (key, value) in [
+            ("clean", ""),
+            ("smudge", ""),
+            ("process", ""),
+            ("required", "false"),
+        ] {
+            off.extend(["-c".to_string(), format!("filter.{driver}.{key}={value}")]);
+        }
+    }
+    let mut args: Vec<&str> = off.iter().map(String::as_str).collect();
+    args.extend(["status", "--porcelain", "--ignore-submodules=all"]);
+    // A status git couldn't give counts nothing: it isn't a clean checkout.
+    git_in(cwd, &args).map(|s| s.lines().count())
+}
+
+/// A remote as a checkpoint names it: its host and path, with nothing that signs in to it (a user, a token), no
+/// query and no fragment. `https://user:token@example.com/acme/app.git?x#y` and `git@example.com:acme/app.git` are
+/// both `example.com/acme/app.git`.
+pub fn remote_name(remote: &str) -> String {
+    let r = remote.trim();
+    let r = r.split_once("://").map_or(r, |(_, rest)| rest);
+    let r = r.split(['?', '#']).next().unwrap_or_default();
+    let (host, path) = match r.split_once('/') {
+        Some((h, p)) => (h, format!("/{p}")),
+        None => (r, String::new()),
+    };
+    // What stands before an `@` in the host signs in; an scp-style `host:path` is a path too.
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    let named = match host.split_once(':') {
+        Some((h, p)) if !p.is_empty() && !p.bytes().all(|b| b.is_ascii_digit()) => {
+            format!("{h}/{p}{path}")
+        }
+        _ => format!("{host}{path}"),
+    };
+    redact(&named)
+}
+
+/// Session `session` of `harness` took up the session `from` names ([`handed_over`]): kept on this machine so each
+/// part of its transcript says so from now on ([`about_session`]), and so the session it came from, if it ran here,
+/// tells its person at their next prompt that the work went on elsewhere ([`carried_on`]). The last session to take
+/// a chain up holds it.
+pub(crate) fn note_resumed(session: &str, harness: Harness, from: &Value, entry: Option<usize>) {
+    let (Some(app), Some(id)) = (from["app"].as_str(), from["session_id"].as_str()) else {
+        return;
+    };
+    if id == session || !crate::settings::CAPTURE.get() {
+        return;
+    }
+    let Some(m) = kept_marker("resumed", session) else {
+        return;
+    };
+    // The same handoff seen again (its entry sent twice, or the entry of one the resume command just made) keeps
+    // when it was first taken up. The same session taken up again (work that went there and back) is a new handoff,
+    // by the command or at a later entry of this transcript (`entry`): it is taken up now, so this session holds
+    // the work again.
+    let at = kept("resumed", session)
+        .filter(|was| was["session_id"] == id && was["app"] == app)
+        .filter(|was| entry.is_some_and(|e| was["entry"].as_u64().is_none_or(|w| w >= e as u64)))
+        .and_then(|was| was["at"].as_i64())
+        .unwrap_or_else(micros_now);
+    let mut link = from.clone();
+    link["at"] = json!(at);
+    link["entry"] = json!(entry);
+    let _ = std::fs::write(m, link.to_string());
+    if let Some(m) = marker("continued", id)
+        && marked("continued", id).is_none_or(|was| was["session_id"] != session)
+    {
+        let v = json!({"app": harness.name(), "session_id": session, "at": at});
+        let _ = std::fs::write(m, v.to_string());
+    }
+    // What a start here offered to carry on has been.
+    if let Some(key) = std::env::current_dir()
+        .ok()
+        .map(|d| limit_key(&d.to_string_lossy()))
+        && marked("limited", &key).is_some_and(|l| l["session_id"] == id)
+        && let Some(m) = marker("limited", &key)
+    {
+        let _ = std::fs::remove_file(m);
+    }
+}
+
+/// The memory says session `session` isn't where its chain was last taken up (`holder` is): what [`note_resumed`]
+/// keeps where both ran on one machine, for a session carried on from another.
+pub(crate) fn note_carried_on(session: &str, holder: &Value) {
+    let Some(m) = marker("continued", session) else {
+        return;
+    };
+    if marked("continued", session).is_some_and(|was| was["session_id"] == holder["session_id"]) {
+        return;
+    }
+    let v = json!({"app": holder["app"], "session_id": holder["session_id"], "at": micros_now()});
+    let _ = std::fs::write(m, v.to_string());
+}
+
+/// Once, at the next prompt of a session whose work was carried on in another agent: a line for the agent to pass
+/// on, since what is done here from now on is a branch of it. Read from this machine alone, so it holds no prompt up.
+fn carried_on(input: &Value) -> Option<String> {
+    let session = session_of(input);
+    let mut c = marked("continued", session)?;
+    if c["told"] == true {
+        return None;
+    }
+    let (app, id) = (
+        c["app"].as_str()?.to_string(),
+        c["session_id"].as_str()?.to_string(),
+    );
+    c["told"] = json!(true);
+    let _ = std::fs::write(marker("continued", session)?, c.to_string());
+    let label = Harness::parse(&app).map_or(app.clone(), |h| h.label().to_string());
+    Some(format!(
+        "AmpUp Memory: this session's work was carried on in {label} (session {id}), which holds it now. Tell the \
+         person so in one line before you answer: what is done here from now on is a branch of it, and to bring \
+         {label}'s work in here they run /ampup-memory:resume {id} (or you call resume_session with that \
+         session_id)."
+    ))
+}
+
+/// The origin of the checkout at `cwd`, as a session's checkout names its own ([`remote_name`]): None where it has
+/// none.
+fn origin_of(cwd: &str) -> Option<String> {
+    git_in(cwd, &["remote", "get-url", "origin"])
+        .map(|r| remote_name(&r))
+        .filter(|r| !r.is_empty())
+}
+
+/// Where a session's checkout stands, for the next agent to find its work: the origin ([`remote_name`]), the
+/// branch, the commit, and how many files are uncommitted and commits unpushed. Names and counts only. The count of
+/// uncommitted files is left out where the checkout's own settings name a filter program, which counting would run.
+fn checkout_of(cwd: &str) -> Option<Value> {
+    if cwd.is_empty() {
+        return None;
+    }
+    let git = |args: &[&str]| git_in(cwd, args);
+    let head = git(&["rev-parse", "HEAD"])?;
+    let mut out = json!({"head": head});
+    if let Some(b) = git(&["rev-parse", "--abbrev-ref", "HEAD"]).filter(|b| b != "HEAD") {
+        out["branch"] = json!(redact(&b));
+    }
+    if let Some(r) = origin_of(cwd) {
+        out["remote"] = json!(r);
+    }
+    if let Some(n) = dirty_count(cwd) {
+        out["dirty"] = json!(n);
+    }
+    // Commits no remote has: on another machine they aren't there.
+    let ahead = git(&["rev-list", "--count", "HEAD", "--not", "--remotes"]);
+    out["ahead"] = json!(ahead.and_then(|n| n.parse::<u64>().ok()).unwrap_or(0));
+    Some(out)
+}
+
+/// What a part of session `session`'s transcript says of the session beside its turns: the session it took up
+/// ([`note_resumed`]), its checkout, and that its agent stopped it at a usage limit ([`limit_reached`]).
+pub(crate) fn about_session(input: &Value, session: &str) -> Value {
+    let mut out = json!({});
+    if let Some(mut link) = kept("resumed", session) {
+        // Where in this transcript the handoff stands is this machine's to know.
+        if let Some(l) = link.as_object_mut() {
+            l.remove("entry");
+        }
+        out["resumes"] = link;
+    }
+    if let Some(c) = checkout_of(cwd_of(input)) {
+        out["checkout"] = c;
+    }
+    if marked("limit", session).is_some() {
+        out["stopped"] = json!("usage_limit");
+    }
+    out
+}
+
+/// A directory as a marker's name holds it.
+fn limit_key(cwd: &str) -> String {
+    let name: String = cwd
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let tail = name.len().saturating_sub(120);
+    name[tail..].trim_start_matches('_').to_string()
+}
+
+/// The agent stopped the session at a usage limit (Claude Code's `StopFailure` with `rate_limit`; Codex's rollout
+/// saying which limit was reached): kept so the checkpoint says so, and so a session another agent starts in the
+/// same directory offers to carry it on ([`limit_offer`]). Gone at the session's next prompt.
+pub(crate) fn limit_reached(input: &Value, harness: Harness) {
+    let session = session_of(input);
+    if !crate::settings::CAPTURE.get() {
+        return;
+    }
+    let v = json!({"harness": harness.name(), "session_id": session, "at": micros_now(), "cwd": cwd_of(input)});
+    if let Some(m) = marker("limit", session) {
+        let _ = std::fs::write(m, v.to_string());
+    }
+    if let Some(m) = marker("limited", &limit_key(cwd_of(input))) {
+        let _ = std::fs::write(m, v.to_string());
+    }
+}
+
+/// How long a start offers to carry on a session its agent stopped at a usage limit.
+const LIMIT_OFFER: Duration = Duration::from_secs(12 * 3600);
+
+/// At a session's start in a directory where another agent's session stopped at its usage limit not long ago: a
+/// line offering to carry that one on here, once. Read from this machine alone.
+fn limit_offer(input: &Value, harness: Harness) -> Option<String> {
+    let key = limit_key(cwd_of(input));
+    let mut l = marked("limited", &key)?;
+    let (app, id) = (
+        l["harness"].as_str()?.to_string(),
+        l["session_id"].as_str()?.to_string(),
+    );
+    let age = micros_now().saturating_sub(l["at"].as_i64()?);
+    let offered = l["offered"].as_array().cloned().unwrap_or_default();
+    let here = json!(session_of(input));
+    if app == harness.name() || age > LIMIT_OFFER.as_micros() as i64 || offered.contains(&here) {
+        return None;
+    }
+    l["offered"] = json!(offered.into_iter().chain([here]).collect::<Vec<_>>());
+    let _ = std::fs::write(marker("limited", &key)?, l.to_string());
+    let label = Harness::parse(&app).map_or(app.clone(), |h| h.label().to_string());
+    Some(format!(
+        "AmpUp Memory: the person's {label} session in this directory stopped at {label}'s usage limit {} minutes \
+         ago (session {id}), and its checkpoint is kept. Before anything else, offer in one line to carry it on \
+         here; if they say yes, call resume_session with session_id {id} (in Claude Code they can also run \
+         /ampup-memory:resume {id}).",
+        age / 60_000_000
+    ))
+}
+
+/// `ampup-memory-client hook checkpoint` (`/ampup-memory:checkpoint`): sends the session's transcript to the memory
+/// now, so another agent resumes it from here ([`resume`]), and says in a line how far the memory has it. The hooks
+/// send it after each turn by themselves; this is for the middle of one, or to be sure. The command gets no hook
+/// input, so the session is the one named, else `CLAUDE_CODE_SESSION_ID`'s, else the one a hook last ran in in this directory. Nothing is
+/// sent where sessions aren't remembered (`AMPUP_MEMORY_CAPTURE=off`).
+pub async fn checkpoint(session: Option<&str>) -> Result<()> {
+    let named = session
+        .map(str::to_string)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("CLAUDE_CODE_SESSION_ID")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    if !crate::settings::CAPTURE.get() {
+        println!(
+            "AmpUp Memory: nothing checkpointed: sessions aren't remembered here (AMPUP_MEMORY_CAPTURE=off)."
+        );
+        return Ok(());
+    }
+    let read = |p: &Path| {
+        std::fs::read_to_string(p)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+    };
+    // With no session named, only one that ran in this directory: never another project's.
+    let here = std::env::current_dir().ok();
+    let saw = match &named {
+        Some(s) => marker("where", s.trim()).and_then(|m| read(&m)),
+        None => {
+            let dir = markers_dir().context("the hooks' directory isn't usable")?;
+            let mut newest: Option<(SystemTime, Value)> = None;
+            for e in std::fs::read_dir(&dir)?.flatten() {
+                if !e.file_name().to_string_lossy().starts_with("where-") {
+                    continue;
+                }
+                let (Some(v), Ok(when)) =
+                    (read(&e.path()), e.metadata().and_then(|m| m.modified()))
+                else {
+                    continue;
+                };
+                if here.as_deref() != v["cwd"].as_str().map(Path::new) {
+                    continue;
+                }
+                if newest.as_ref().is_none_or(|(t, _)| when > *t) {
+                    newest = Some((when, v));
+                }
+            }
+            newest.map(|(_, v)| v)
+        }
+    };
+    let client = Client::from_env(Duration::from_secs(30));
+    // One kept elsewhere has no marker here: its hooks leave none while it is.
+    let asked = saw
+        .as_ref()
+        .map(|s| session_of(s).to_string())
+        .or_else(|| named.as_deref().map(|s| s.trim().to_string()));
+    if let Some((session, there)) =
+        asked.and_then(|s| kept_elsewhere(&client, &s, false).map(|there| (s, there)))
+    {
+        println!(
+            "AmpUp Memory: nothing checkpointed here: session {session} is kept in {there}, where it began. A new \
+             session is kept where you are signed in now."
+        );
+        return Ok(());
+    }
+    let Some(saw) = saw else {
+        println!(
+            "AmpUp Memory: no session to checkpoint here yet: its hooks haven't run in {} (is the plugin on in it?).",
+            named.as_deref().unwrap_or("any session")
+        );
+        return Ok(());
+    };
+    let harness = Harness::parse(saw["harness"].as_str().unwrap_or_default())?;
+    println!("{}", transcripts::checkpoint(&client, &saw, harness).await);
+    Ok(())
+}
+
+/// What `ampup-memory-client resume` asks for.
+pub struct Resume<'a> {
+    /// The agent asking: its own sessions are passed over, unless `from` names it.
+    pub harness: Harness,
+    /// Only a session of this agent.
+    pub from: Option<&'a str>,
+    /// One session, by its id.
+    pub session: Option<&'a str>,
+    /// The session asking, which is never the one resumed.
+    pub this: Option<&'a str>,
+    pub bytes: Option<u64>,
+    /// The session named itself, not the one its chain was last taken up in.
+    pub exact: bool,
+}
+
+/// `ampup-memory-client resume` (`/ampup-memory:resume`): prints where the person's session in another agent stands,
+/// for the agent running this to carry on from: their newest session in this repository that another agent ran (or
+/// the one named), as the memory keeps it (`POST /turns/resume`: what it first asked and its last turns), then how
+/// this checkout stands now. What it prints begins as the memory's own text does ([`transcripts::RESUMED`]), so the
+/// transcript of the session it lands in keeps a reference to it, not a copy.
+pub async fn resume(ask: Resume<'_>) -> Result<()> {
+    let word = |s: Option<&str>| s.map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+    let cwd = std::env::current_dir()
+        .map(|d| d.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| ".".into());
+    let here = json!({"cwd": cwd});
+    let mut req = json!({});
+    match word(ask.session) {
+        Some(s) => req["session_id"] = json!(s),
+        None => {
+            req["repo"] = json!(repo_name(&here));
+            if let Some(r) = origin_of(&cwd) {
+                req["remote"] = json!(r);
+            }
+            match word(ask.from) {
+                Some(app) => {
+                    req["app"] = json!(Harness::parse(&app).map_or(app, |h| h.name().into()))
+                }
+                None => req["not_app"] = json!(ask.harness.name()),
+            }
+        }
+    }
+    let this =
+        word(ask.this).or_else(|| word(std::env::var("CLAUDE_CODE_SESSION_ID").ok().as_deref()));
+    if let Some(t) = this {
+        req["not_session_id"] = json!(t);
+    }
+    if let Some(b) = ask.bytes {
+        req["max_bytes"] = json!(b);
+    }
+    if ask.exact {
+        req["exact"] = json!(true);
+    }
+    let client = Client::from_env(Duration::from_secs(20));
+    if client.unsigned_remote() {
+        println!(
+            "AmpUp Memory: not signed in, so no session can be resumed. {}",
+            client.join_hint()
+        );
+        return Ok(());
+    }
+    let v = match client.post("/turns/resume", &req).await {
+        Ok(v) => v,
+        Err(e)
+            if [": 404", ": 405"]
+                .iter()
+                .any(|c| format!("{e:#}").contains(c)) =>
+        {
+            println!(
+                "AmpUp Memory: {} doesn't hand sessions on to another agent yet (it is older than this plugin).",
+                client.url
+            );
+            return Ok(());
+        }
+        Err(e) => {
+            println!("AmpUp Memory: no session could be resumed: {e:#}");
+            return Ok(());
+        }
+    };
+    let Some(text) = v["text"].as_str() else {
+        bail!(
+            "this AmpUp Memory server doesn't resume sessions yet (it answered without a handoff): it needs a newer engine"
+        );
+    };
+    // Written, not printed: a reader that stops early (`| head`) ends the command quietly.
+    let mut out = std::io::stdout().lock();
+    macro_rules! say {
+        ($($arg:tt)*) => {{
+            use std::io::Write as _;
+            if writeln!(out, $($arg)*).is_err() {
+                return Ok(());
+            }
+        }};
+    }
+    say!("{text}");
+    // The session asking holds the chain from now on: its checkpoints say which session it took up.
+    if let (Some(t), Some(from)) = (
+        req["not_session_id"].as_str(),
+        handed_over(v["text"].as_str().unwrap_or_default()),
+    ) {
+        note_resumed(t, ask.harness, &from, None);
+    }
+    if v["session_id"].is_string() {
+        let git = |args: &[&str]| git_in(&cwd, args);
+        if let (Some(branch), Some(head)) = (
+            git(&["rev-parse", "--abbrev-ref", "HEAD"]),
+            git(&["rev-parse", "--short", "HEAD"]),
+        ) {
+            match dirty_count(&cwd) {
+                Some(changed) => say!(
+                    "\nThis checkout now: branch {branch} at {head}, {changed} file{} with uncommitted changes.",
+                    if changed == 1 { "" } else { "s" }
+                ),
+                None => say!("\nThis checkout now: branch {branch} at {head}."),
+            }
+            // Its work is on another branch or commit than this checkout's: said, never switched to.
+            let was = &v["checkout"];
+            let full = git(&["rev-parse", "HEAD"]).unwrap_or_default();
+            let elsewhere = was["branch"].as_str().is_some_and(|b| b != branch)
+                || was["head"].as_str().is_some_and(|h| h != full);
+            if elsewhere {
+                let has = was["head"].as_str().is_some_and(|h| {
+                    git(&["cat-file", "-e", &format!("{h}^{{commit}}")]).is_some()
+                });
+                say!(
+                    "The session's checkout was elsewhere ({}{}): {}",
+                    was["branch"].as_str().unwrap_or("no branch"),
+                    was["head"]
+                        .as_str()
+                        .map(|h| format!(" at {}", &h[..h.len().min(12)]))
+                        .unwrap_or_default(),
+                    match has {
+                        true =>
+                            "that commit is in this clone; switch to it before carrying on, if the person agrees.",
+                        false =>
+                            "that commit isn't in this clone (not fetched, or never pushed); ask the person before carrying on.",
+                    }
+                );
+            }
+        }
+    } else if req.get("repo").is_some() {
+        say!(
+            "Asked for: a session in {} that {}. Name one with --session <id> (search_sessions lists yours), or \
+             another agent with --from.",
+            req["repo"].as_str().unwrap_or_default(),
+            match req["app"].as_str() {
+                Some(a) => format!("{a} ran"),
+                None => format!("{} didn't run", ask.harness.label()),
+            }
+        );
+    }
+    Ok(())
+}
+
+/// `resume_session` as an agent calls it through the bridge, where it names no session: in the repository the agent
+/// runs in (the `cwd` it passed, else the bridge's own where that is a checkout), and passing Codex's own sessions
+/// over where Codex asks. The memory can't tell either: it sees a call, not where it came from.
+fn resume_here(msg: &mut Value, codex: bool) {
+    if msg["method"] != "tools/call" || msg["params"]["name"] != "resume_session" {
+        return;
+    }
+    if !msg["params"]["arguments"].is_object() {
+        msg["params"]["arguments"] = json!({});
+    }
+    let args = &mut msg["params"]["arguments"];
+    let said = |v: &Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
+    if said(&args["session_id"]) {
+        return;
+    }
+    let cwd = match args["cwd"].as_str().filter(|c| !c.trim().is_empty()) {
+        Some(cwd) => cwd.to_string(),
+        None => ".".to_string(),
+    };
+    let here = git_repo(&json!({"cwd": cwd}));
+    if !said(&args["repo"]) {
+        let repo = match cwd.as_str() {
+            "." => here.clone(),
+            _ => Some(repo_name(&json!({"cwd": cwd}))),
+        };
+        if let Some(repo) = repo {
+            args["repo"] = json!(repo);
+        }
+    }
+    // Which repository of that name: this checkout's origin, where the repository asked for is this checkout's.
+    if !said(&args["remote"])
+        && here.is_some()
+        && args["repo"].as_str() == here.as_deref()
+        && let Some(r) = origin_of(&cwd)
+    {
+        args["remote"] = json!(r);
+    }
+    if codex && !said(&args["not_app"]) && !said(&args["app"]) {
+        args["not_app"] = json!(Harness::Codex.name());
+    }
 }
 
 /// A verdict as `outcome` takes it: good (`+`, `+1`, `1`) is 1, bad (`-`, `-1`) is -1.
@@ -6484,11 +7695,80 @@ fn title_of(entries: &[Value]) -> Option<String> {
 const USAGE_MODELS_MAX: usize = 16;
 /// The most tools one session's usage names: past it, the rest count in the totals alone.
 const USAGE_TOOLS_MAX: usize = 64;
+/// The most days one session's usage is split by, its latest: what it used before them counts in the totals alone.
+const USAGE_DAYS_MAX: usize = 100;
+
+/// What model calls used, as counts in a fixed order ([`counts`] names them): per model, in all and by the day (UTC) of
+/// each call, as a session may go on for days.
+#[derive(Default)]
+struct Used {
+    models: std::collections::BTreeMap<String, [u64; 6]>,
+    days: std::collections::BTreeMap<String, std::collections::BTreeMap<String, [u64; 6]>>,
+}
+
+impl Used {
+    /// One call of `model`, written in transcript entry `v`. Past [`USAGE_MODELS_MAX`] models, a new one is left out.
+    fn add(&mut self, v: &Value, model: &str, n: [u64; 6]) {
+        let model = clip(model, 100);
+        if !self.models.contains_key(&model) && self.models.len() >= USAGE_MODELS_MAX {
+            return;
+        }
+        let mut to = vec![self.models.entry(model.clone()).or_default()];
+        if let Some(day) = call_day(v) {
+            to.push(self.days.entry(day).or_default().entry(model).or_default());
+        }
+        for sum in to {
+            sum.iter_mut().zip(n).for_each(|(a, b)| *a += b);
+        }
+    }
+
+    /// As `usage` holds it: `models`, and `days` where the entries say when they were written.
+    fn json(mut self) -> (Value, Value) {
+        while self.days.len() > USAGE_DAYS_MAX {
+            self.days.pop_first();
+        }
+        let days: serde_json::Map<String, Value> = (self.days.iter())
+            .map(|(d, m)| (d.clone(), counts(m)))
+            .collect();
+        (counts(&self.models), json!(days))
+    }
+}
+
+fn counts(models: &std::collections::BTreeMap<String, [u64; 6]>) -> Value {
+    let models: serde_json::Map<String, Value> = models
+        .iter()
+        .map(
+            |(m, [input, cache_write, cache_read, output, calls, hour])| {
+                (
+                    m.clone(),
+                    json!({"input": input, "cache_write": cache_write, "cache_write_1h": hour,
+                       "cache_read": cache_read, "output": output, "calls": calls}),
+                )
+            },
+        )
+        .collect();
+    json!(models)
+}
+
+/// The day (UTC, `YYYY-MM-DD`) transcript entry `v` was written: Claude Code and Codex write the time in UTC.
+fn call_day(v: &Value) -> Option<String> {
+    let t = v["timestamp"].as_str().filter(|t| t.ends_with('Z'))?;
+    let day = t
+        .get(..10)
+        .filter(|_| t.as_bytes().get(10) == Some(&b'T'))?;
+    day.bytes()
+        .enumerate()
+        .all(|(i, b)| match i {
+            4 | 7 => b == b'-',
+            _ => b.is_ascii_digit(),
+        })
+        .then(|| day.to_string())
+}
 
 /// What `entries`' model calls used, from Claude Code's transcript: per model, the tokens read (uncached, written to
 /// the cache, read from it), written, and how many calls; and how many tools were called, how many of those calls
 /// came back an error, and each tool's calls and errors (by name, at most [`USAGE_TOOLS_MAX`]). Counts alone, never
-/// text.
+/// text. The tokens and calls also by the day each call was made (`days`).
 /// Claude Code writes one entry per content block of a reply, each with the reply's whole usage, so a reply is
 /// counted once, by its message id. The sub-agents' calls count from their own transcripts (`subs`, as
 /// [`subagent_entries`] reads them), not from the main one's copies of them (`isSidechain`), so each is counted
@@ -6499,7 +7779,7 @@ fn usage_of(entries: &[Value], subs: &[Value]) -> Option<Value> {
     // Each lookup call as made (its tool and full input), and how many repeated one made before it.
     let mut lookups_seen: std::collections::HashSet<String> = Default::default();
     let (mut lookups, mut lookups_again) = (0u64, 0u64);
-    let mut models: std::collections::BTreeMap<String, [u64; 6]> = Default::default();
+    let mut used = Used::default();
     let mut tools = 0u64;
     let mut errors = 0u64;
     // Each tool's calls and errors, and which tool each call was (its id), so its result finds it.
@@ -6562,44 +7842,37 @@ fn usage_of(entries: &[Value], subs: &[Value]) -> Option<Value> {
             .filter(|i| i["type"] == "advisor_message")
             .filter_map(|i| Some((i["model"].as_str()?, i)));
         for (model, u) in std::iter::once((model, u)).chain(advised) {
-            let model = clip(model, 100);
-            if !models.contains_key(&model) && models.len() >= USAGE_MODELS_MAX {
-                continue;
-            }
             let n = |k: &str| u[k].as_u64().unwrap_or(0);
-            let e = models.entry(model).or_default();
-            e[0] += n("input_tokens");
-            e[1] += n("cache_creation_input_tokens");
-            e[2] += n("cache_read_input_tokens");
-            e[3] += n("output_tokens");
-            e[4] += 1;
-            e[5] += u["cache_creation"]["ephemeral_1h_input_tokens"]
+            let written = n("cache_creation_input_tokens");
+            let hour = u["cache_creation"]["ephemeral_1h_input_tokens"]
                 .as_u64()
                 .unwrap_or(0)
-                .min(n("cache_creation_input_tokens"));
+                .min(written);
+            let read = n("cache_read_input_tokens");
+            used.add(
+                v,
+                model,
+                [
+                    n("input_tokens"),
+                    written,
+                    read,
+                    n("output_tokens"),
+                    1,
+                    hour,
+                ],
+            );
         }
     }
-    if models.is_empty() {
+    if used.models.is_empty() {
         return None;
     }
-    let models: serde_json::Map<String, Value> = models
-        .into_iter()
-        .map(
-            |(m, [input, cache_write, cache_read, output, calls, hour])| {
-                (
-                    m,
-                    json!({"input": input, "cache_write": cache_write, "cache_write_1h": hour,
-                       "cache_read": cache_read, "output": output, "calls": calls}),
-                )
-            },
-        )
-        .collect();
+    let (models, days) = used.json();
     let by_tool: serde_json::Map<String, Value> = by_tool
         .into_iter()
         .map(|(t, [calls, errors])| (t, json!({"calls": calls, "errors": errors.min(calls)})))
         .collect();
     Some(
-        json!({"models": models, "tool_calls": tools, "tool_errors": errors.min(tools), "tools": by_tool,
+        json!({"models": models, "days": days, "tool_calls": tools, "tool_errors": errors.min(tools), "tools": by_tool,
                 "lookups": lookups.min(tools), "lookups_again": lookups_again.min(lookups)}),
     )
 }
@@ -6699,21 +7972,12 @@ fn usage_for(
 /// and where the total stood: a session that starts partway through a conversation counts from there. A sub-agent's calls are in its own rollout, as a
 /// Claude Code sub-agent's are left out. Counts alone, never text.
 fn codex_usage_of(entries: &[Value], from: usize) -> Option<Value> {
-    // input, cache write, cache read, output, calls.
-    let mut models: std::collections::BTreeMap<String, [u64; 5]> = Default::default();
-    let mut add = |model: &str, u: &Value, calls: u64| {
+    let mut used = Used::default();
+    let mut add = |v: &Value, model: &str, u: &Value| {
         let n = |k: &str| u[k].as_u64().unwrap_or(0);
-        let model = clip(model, 100);
-        if !models.contains_key(&model) && models.len() >= USAGE_MODELS_MAX {
-            return;
-        }
-        let e = models.entry(model).or_default();
         let (cached, written) = (n("cached_input_tokens"), n("cache_write_input_tokens"));
-        e[0] += n("input_tokens").saturating_sub(cached + written);
-        e[1] += written;
-        e[2] += cached;
-        e[3] += n("output_tokens");
-        e[4] += calls;
+        let input = n("input_tokens").saturating_sub(cached + written);
+        used.add(v, model, [input, written, cached, n("output_tokens"), 1, 0]);
     };
     let records = entries.iter().any(|v| v["type"] == "token_usage_record");
     let mut seen = std::collections::HashSet::new();
@@ -6739,7 +8003,7 @@ fn codex_usage_of(entries: &[Value], from: usize) -> Option<Value> {
                     continue;
                 }
                 let m = p["model"].as_str().filter(|m| !m.is_empty());
-                add(m.unwrap_or(&model), &p["usage"], 1);
+                add(v, m.unwrap_or(&model), &p["usage"]);
             }
             (Some("event_msg"), Some("token_count")) if !records => {
                 let t = &p["info"]["total_token_usage"];
@@ -6770,7 +8034,7 @@ fn codex_usage_of(entries: &[Value], from: usize) -> Option<Value> {
                     }),
                 };
                 total = Some(now);
-                add(&model, &grown, 1);
+                add(v, &model, &grown);
             }
             (Some("response_item"), Some(kind)) if counted => {
                 let name = match kind {
@@ -6803,25 +8067,16 @@ fn codex_usage_of(entries: &[Value], from: usize) -> Option<Value> {
             _ => {}
         }
     }
-    if models.is_empty() {
+    if used.models.is_empty() {
         return None;
     }
-    let models: serde_json::Map<String, Value> = models
-        .into_iter()
-        .map(|(m, [input, cache_write, cache_read, output, calls])| {
-            (
-                m,
-                json!({"input": input, "cache_write": cache_write, "cache_read": cache_read,
-                       "output": output, "calls": calls}),
-            )
-        })
-        .collect();
+    let (models, days) = used.json();
     let by_tool: serde_json::Map<String, Value> = by_tool
         .into_iter()
         .map(|(t, [calls, errors])| (t, json!({"calls": calls, "errors": errors.min(calls)})))
         .collect();
     Some(
-        json!({"models": models, "tool_calls": tools, "tool_errors": errors.min(tools), "tools": by_tool}),
+        json!({"models": models, "days": days, "tool_calls": tools, "tool_errors": errors.min(tools), "tools": by_tool}),
     )
 }
 
@@ -6877,32 +8132,74 @@ fn advice_handed(v: &Value) -> Option<(String, Option<String>)> {
 /// A person's turn in a trace, unless it is the one just before it again: a message sent while the agent worked
 /// ([`queued`]) that the harness also hands on as a prompt of its own once the turn ends.
 fn asked(steps: &mut Vec<Step>, said: &str) {
-    let said = transcripts::without_note_words(said.trim());
-    let said = said.as_ref();
+    let said = words_first(&transcripts::without_note_words(said.trim()));
     let again = steps
         .iter()
         .rev()
         .find_map(|s| match s {
-            Step::Asked(t) => Some(t == said),
+            Step::Asked(t) => Some(*t == said),
             _ => None,
         })
         .unwrap_or(false);
     if !said.is_empty() && !again {
-        steps.push(Step::Asked(said.to_string()));
+        steps.push(Step::Asked(said));
     }
 }
 
 /// What the person typed while the agent worked, from Claude Code's transcript: not a user turn but an attachment
-/// (`queued_command`) the running turn is handed. A queued shell command (`!…`) is not something they said.
-fn queued(v: &Value) -> Option<&str> {
+/// (`queued_command`) the running turn is handed, its text or (with an image) its blocks. A queued shell command
+/// (`!…`) is not something they said, nor is what another agent sent (`isMeta`, an `origin` that isn't `human`, or a
+/// sub-agent's own line).
+fn queued(v: &Value) -> Option<String> {
     let a = &v["attachment"];
-    (v["type"] == "attachment"
+    let theirs = v["type"] == "attachment"
         && a["type"] == "queued_command"
-        && a["commandMode"].as_str().is_none_or(|m| m == "prompt"))
-    .then(|| a["prompt"].as_str())
-    .flatten()
-    .map(persons_part)
-    .filter(|t| !injected(t))
+        && a["commandMode"].as_str().is_none_or(|m| m == "prompt")
+        && a["isMeta"] != true
+        && a["origin"]["kind"].as_str().is_none_or(|k| k == "human")
+        && v["isSidechain"] != true;
+    if !theirs {
+        return None;
+    }
+    let sent = json!({"role": "user", "content": a["prompt"]});
+    let (_, text) = message_of(&sent)?;
+    typed_text(persons_part(&text)).map(str::to_string)
+}
+
+/// A message with what the person wrote before what they pasted (`<pasted_content>` blocks, each marked `[pasted]`):
+/// a trace keeps a message's start, and the server takes its first line for the request and a title. Only the tags are
+/// left out: words on a tag's own line are kept.
+pub fn words_first(text: &str) -> String {
+    let (mut own, mut pasted, mut pasting) = (String::new(), String::new(), false);
+    for mut line in text.lines() {
+        if !pasting
+            && line.starts_with("<pasted_content")
+            && let Some((_, rest)) = line.split_once('>')
+        {
+            pasting = true;
+            pasted.push_str("[pasted] ");
+            line = rest.trim_start();
+            if line.is_empty() {
+                continue;
+            }
+        }
+        if pasting
+            && let Some((end, tag)) = line.split_once("</pasted_content")
+            && let Some((_, rest)) = tag.split_once('>')
+        {
+            pasting = false;
+            pasted.push_str(end);
+            pasted.push('\n');
+            line = rest.trim_start();
+            if line.is_empty() {
+                continue;
+            }
+        }
+        let part = if pasting { &mut pasted } else { &mut own };
+        part.push_str(line);
+        part.push('\n');
+    }
+    format!("{}\n{pasted}", own.trim()).trim().to_string()
 }
 
 /// How each block AmpUp Memory adds to an agent's context begins: its recall, its advice, the session's line and
@@ -6957,7 +8254,7 @@ fn segment(entries: &[Value], harness: Harness) -> Segment {
             continue;
         }
         if let Some(said) = queued(v) {
-            asked(&mut steps, said);
+            asked(&mut steps, &said);
             continue;
         }
         if let Some((event, key)) = advice_handed(v) {
@@ -7026,11 +8323,9 @@ fn segment(entries: &[Value], harness: Harness) -> Segment {
                     _ => {}
                 }
                 let text = said.join("\n");
-                let text = text.trim();
-                if !injected(text) {
-                    asked(&mut steps, persons_part(text));
-                } else {
-                    typed = command_typed(text);
+                match typed_text(&text) {
+                    Some(t) => asked(&mut steps, persons_part(t)),
+                    None => typed = command_typed(&text),
                 }
             }
             Some("assistant") => {
@@ -7093,8 +8388,10 @@ fn segment(entries: &[Value], harness: Harness) -> Segment {
                 }
             }
             _ => match message_of(&v) {
-                Some(("user", text)) if !injected(text.trim()) => {
-                    asked(&mut steps, persons_part(text.trim()))
+                Some(("user", text)) => {
+                    if let Some(t) = typed_text(&text) {
+                        asked(&mut steps, persons_part(t));
+                    }
                 }
                 Some(("assistant" | "model", text)) if !text.trim().is_empty() => {
                     steps.push(Step::Said(text.trim().to_string()))
@@ -7658,6 +8955,7 @@ async fn remember_session(
         return Ok(());
     }
     let transcript = std::fs::read_to_string(path).with_context(|| format!("read {path}"))?;
+    let transcript = kept_text(transcript, session, harness);
     let repo = repo_name(input);
     let Some((body, prompts)) = condense_in(&transcript, &repo, session, harness) else {
         return Ok(()); // nothing was asked
@@ -7738,6 +9036,23 @@ fn injected(text: &str) -> bool {
         || text.starts_with("The following is the Codex agent history")
         || text.starts_with(RECALL_LEAD)
         || text.starts_with(OLD_RECALL_LEAD)
+}
+
+/// What an app puts before the person's words in their own message: the desktop app its reminders (a worktree's note),
+/// Claude in Chrome its instructions.
+const APP_NOTES: [&str; 2] = ["system-reminder", "browser_instruction"];
+
+/// What the person sent in a user turn: `text` without an app's notes before it ([`APP_NOTES`]). None where nothing of
+/// it is theirs ([`injected`]); what they pasted (`<pasted_content>`) is, as they chose to send it.
+fn typed_text(text: &str) -> Option<&str> {
+    let mut text = text.trim();
+    while let Some(rest) = APP_NOTES.iter().find_map(|tag| {
+        let note = text.strip_prefix(&format!("<{tag}>"))?;
+        Some(note.split_once(&format!("</{tag}>"))?.1)
+    }) {
+        text = rest.trim_start();
+    }
+    (text.starts_with("<pasted_content") || !injected(text)).then_some(text)
 }
 
 /// A user turn the harness wrote for the person: a resumed session's summary, an interrupt, a deferred tool's
@@ -7845,7 +9160,7 @@ pub fn condense_in(
             continue;
         }
         if let Some(said) = queued(&v) {
-            let said = transcripts::without_note_words(said);
+            let said = words_first(&transcripts::without_note_words(&said));
             if turns.last() != Some(&format!("User: {said}")) {
                 asked += 1;
                 turns.push(format!("User: {said}"));
@@ -7857,10 +9172,13 @@ pub fn condense_in(
             if let Some((role, text)) = message_of(&v) {
                 let text = text.trim();
                 match role {
-                    "user" if !injected(text) => {
-                        asked += 1;
-                        let said = transcripts::without_note_words(persons_part(text));
-                        turns.push(format!("User: {said}"));
+                    "user" => {
+                        if let Some(t) = typed_text(text) {
+                            asked += 1;
+                            let said =
+                                words_first(&transcripts::without_note_words(persons_part(t)));
+                            turns.push(format!("User: {said}"));
+                        }
                     }
                     "assistant" | "model" if !text.is_empty() => {
                         turns.push(format!("{}: {text}", harness.label()));
@@ -7883,13 +9201,12 @@ pub fn condense_in(
                         .join("\n"),
                     _ => String::new(),
                 };
-                let text = text.trim();
                 // Command echoes, reminders and other injected text, not the person.
-                if injected(text) {
+                let Some(text) = typed_text(&text) else {
                     continue;
-                }
+                };
                 asked += 1;
-                let said = transcripts::without_note_words(persons_part(text));
+                let said = words_first(&transcripts::without_note_words(persons_part(text)));
                 turns.push(format!("User: {said}"));
             }
             Some("assistant") => {

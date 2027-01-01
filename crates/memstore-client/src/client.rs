@@ -1035,14 +1035,23 @@ fn wait_for_code(
     listener: std::net::TcpListener,
     state: &str,
 ) -> Result<(String, std::net::TcpStream)> {
-    listener.set_nonblocking(false)?;
+    // Looked at rather than waited on, so a sign-in nobody finishes ends, and frees its port for the next one.
+    listener.set_nonblocking(true)?;
     let deadline = std::time::Instant::now() + Duration::from_secs(300);
     loop {
         anyhow::ensure!(
             std::time::Instant::now() < deadline,
             "no sign-in within five minutes"
         );
-        let (mut conn, _) = listener.accept()?;
+        let mut conn = match listener.accept() {
+            Ok((conn, _)) => conn,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        conn.set_nonblocking(false)?;
         conn.set_read_timeout(Some(Duration::from_secs(10)))?;
         let mut line = String::new();
         BufReader::new(&conn).read_line(&mut line)?;
@@ -1274,7 +1283,7 @@ pub async fn join(
                             || confirm(&format!(
                                 "{} isn't a member of any org on {server} yet. Make your own memory org now? [Y/n] ",
                                 creds.user
-                            ))?
+                            ), true)?
                             .unwrap_or(false);
                         if make {
                             chosen = true;
@@ -1414,9 +1423,28 @@ fn use_context(server: &str, org: &str, team: Option<&str>, chosen: bool) -> Res
     ctx.chosen = chosen;
     let name = ctx.default_name();
     let mut config = Config::load()?;
+    // What this client uses, by the sign-in or the environment, whichever comes first.
+    let used = || {
+        let c = crate::hook::Client::from_env(Duration::from_secs(5));
+        (c.org, c.url)
+    };
+    let before = used();
     config.put_context(&name, ctx.clone());
     config.save()?;
     println!("Switched to context {name}");
+    let now = used();
+    if let (Some(was), old) = &before
+        && now != before
+    {
+        let to = match &now {
+            (Some(o), url) => format!("{o} at {url}"),
+            (None, url) => url.clone(),
+        };
+        println!(
+            "Active org changed from {was} at {old} to {to}, for later sessions too. To switch back: /ampup-memory:login {old} \
+             --org {was} (the CLI: join {old} --org {was})"
+        );
+    }
     let Some(url) = settings::URL.given() else {
         return Ok(());
     };
@@ -1437,7 +1465,7 @@ fn use_context(server: &str, org: &str, team: Option<&str>, chosen: bool) -> Res
         ),
         false => println!(
             "Not used in this terminal: it is set up to use {named} (AMPUP_MEMORY_URL{} in its environment). Name the \
-             org to use it instead: /ampup-memory:login --org {org} (the CLI: join {server} --org {org})",
+             org to use it instead: /ampup-memory:login {server} --org {org} (the CLI: join {server} --org {org})",
             if here.is_some() {
                 ", AMPUP_MEMORY_ORG"
             } else {
@@ -1568,20 +1596,25 @@ async fn make_own_org(
     Ok(org)
 }
 
-/// A yes or no from the person at the terminal (an empty answer is yes), or None where there is no terminal.
-fn confirm(prompt: &str) -> Result<Option<bool>> {
+/// A yes or no from the person at the terminal (an empty answer is `enter`), or None where nobody is there to answer.
+/// Asked on stderr where the output goes elsewhere (`| tee`).
+pub(crate) fn confirm(prompt: &str, enter: bool) -> Result<Option<bool>> {
     use std::io::{IsTerminal, Write};
-    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+    if !std::io::stdin().is_terminal() {
         return Ok(None);
     }
-    print!("{prompt}");
-    std::io::stdout().flush()?;
+    if std::io::stdout().is_terminal() {
+        print!("{prompt}");
+        std::io::stdout().flush()?;
+    } else {
+        eprint!("{prompt}");
+    }
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
-    Ok(Some(matches!(
-        line.trim().to_ascii_lowercase().as_str(),
-        "" | "y" | "yes"
-    )))
+    Ok(Some(match line.trim().to_ascii_lowercase().as_str() {
+        "" => enter,
+        said => matches!(said, "y" | "yes"),
+    }))
 }
 
 /// A line from the person at the terminal, or None where there is no terminal (a hook, the plugin's command)

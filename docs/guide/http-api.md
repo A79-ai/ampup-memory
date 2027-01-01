@@ -19,7 +19,7 @@ Examples below run against `ampup-memory serve --local` on `localhost:8080`.
 | `POST /runs` | `{task, trace, used?, outcome?, advice?}` or `{runs: [...]}`; an org admin's `{import: <label>, runs: [...], acl?}` | `{run_id}` or `{run_ids}` (an import: `{run_ids, recorded, already, import}`) |
 | `POST /runs/reward` | `{run_id, reward, reason?}` or `{rewards: [...]}` | `{run_id}` or `{run_ids}` |
 | `POST /sessions/prs` | `{repo, number, branch?, event, at?, by?}` | how many sessions it reached |
-| `POST /usage/local` | `{machine, days: [{day, use, work, skills}], plans?}` or `{check: true}` | `{local_usage, days}`: what the caller's own machine worked out their agents used, by day, each day in place of what that machine sent for it before. A row of `use` may say its `repo`; `{check: true}` also answers `repos`, those the caller's own sessions named, and any other is kept as none. A row of `work` or `skills` may say its `agent`, where `{check: true}` answers `by_agent: true`. Taken only while the org's `local_usage` setting is on (`{"local_usage": false}` while it is off), from a member as themselves; any other field is refused. Read back by `team_usage` below |
+| `POST /usage/local` | `{machine, days: [{day, use, work, skills}], plans?}` or `{check: true}` | `{local_usage, days}`: what the caller's own machine worked out their agents used, by day, each day in place of what that machine sent for it before. A row of `use` may say its `repo`; `{check: true}` also answers `repos`, those the caller's own sessions named, and any other is kept as none. A row of `work` or `skills` may say its `agent`, where `{check: true}` answers `by_agent: true`. Where it answers `failures: true`, a machine that couldn't work its totals out may send `{failed, client, os}` instead: the step that failed (`memory`, `node_download`), the client's version and the system's name, logged and counted in `memstore_usage_local_failures_total`. Taken only while the org's `local_usage` setting is on (`{"local_usage": false}` while it is off), from a member as themselves; any other field is refused. Read back by `team_usage` below |
 | `POST /advice/seed` | any | `{advises: false, why}`: removed; kept so older clients stop sending a repository's material |
 
 ```bash
@@ -34,8 +34,9 @@ curl -s localhost:8080/sessions/end -d '{"session_id": "6512edd0-…", "transcri
 # {"ended":true,"served":[],"session_id":"6512edd0-…"}
 ```
 
-- `/remember`: `for` is `"me"` (the caller's alone, as `"mine": true`) or `"team"` (everyone who reads the scope); a
-  caller no `user:` entry names (a service key) is refused `"me"` with a 400 rather than written for everyone. `acl`
+- `/remember`: `for` is `"me"` (the caller's alone, as `"mine": true`) or `"team"` (everyone who reads the scope), or
+  `"team_rule"` (a rule for everyone, handed to each person's sessions it bears on: an org admin's alone to set, at
+  most 600 characters, refused with an `acl`); a caller no `user:` entry names (a service key) is refused `"me"` with a 400 rather than written for everyone. `acl`
   entries must be ones the caller holds. With neither, the note is readable by everyone who reads the scope. On
   `serve --local`, which has one caller, every note is that caller's (and its keys', which read as it), and `readers`
   says so. The episode's source records its author: `source` is what was stored
@@ -77,6 +78,7 @@ Details of advice, runs and sessions: [advice.md](advice.md).
 | `POST /turns/forget` | `{app, session_id, seq?}` | Forgets one message appended to a session of the caller's, or everything kept of the conversation |
 | `POST /turns/search` | `{query?, session_id?, app?, role?, since?, until?, limit?}` | The caller's own past sessions, by keyword ([below](#your-own-sessions)) |
 | `POST /turns/read` | `{session_id, app?, from_seq?, kind?, limit?}` | One of the caller's own sessions, its turns in order |
+| `POST /turns/resume` | `{repo?, not_app?, app?, session_id?, exact?, status?, not_session_id?, max_bytes?}` | Where one of the caller's own sessions stopped, to carry on in another agent ([below](#your-own-sessions)) |
 | `POST /browse` | `{op, path?, …}` | Memory as file trees: `sources/`, `entities/`, `skills/` |
 | `POST /facts/list` | `{entity?, entity_type?, predicate?, source?, tags?, status?, text?, limit?, cursor?}` | Facts the caller may read, newest first |
 | `POST /advice/list` | `{space?, category?, situation?, text?, …}` | Situations whose advice the caller may read, with evidence tallies |
@@ -176,7 +178,10 @@ true`, a pull request once, its reviews and review threads as its `parts`: their
 `count` matched, the `week`'s, the `latest`, the week's `busiest` accounts, and how many there are of each of the `kinds`
 and in the `groups` of sources holding the most; with `"people": true`, also `people`: each person, contact, account and
 deal those records are about, as `{id, name, count, latest}`, most records first and 5,000 at most, and whom the newest
-200 pull requests, tickets and Slack threads name in their text alone, by that name), `branches`, `schema`, `facts`, `advice`, `scopes`, and `home` (what Studio's Home shows, in one request:
+200 pull requests, tickets and Slack threads name in their text alone, by that name), `branches`, `schema`, `facts`, `advice`, `scopes`,
+`sessions_had` (which of `ids`, at most 1000 of the caller's own session ids or their agent's ids for them, this memory
+had already: `kept`, and `not_kept` for one forgotten, discarded or run with saving off),
+and `home` (what Studio's Home shows, in one request:
 the root's counts, the week's facts, lessons and advice served, the reviews waiting and the dream's last pass, as
 counts and short lists, each part null where the caller may not read it; parts not worked out within a second are
 named in `pending`, to ask for again with `"parts": [...]`). The root's folders carry a `count` once the
@@ -196,10 +201,17 @@ code. It is everyone's (`"of": "everyone"`) for the org's admins while the org s
 caller's own alone (`"of": "you"`) for anyone else. `"members_of": "<team>"` asks for one team's people's (`"of": "team"`):
 their use wherever they worked in the org's memory, for that team's admins (`team admin`) and the org's, while the org
 shows its people's activity, refused with a 400 to anyone else. The team's people are those added to it by name, not
-those only an email domain or a provider's group admits. `may` (`{"everyone", "teams"}`) says which the caller may ask for. Where the org takes `POST /usage/local`,
+those only an email domain or a provider's group admits. `may` (`{"everyone", "teams"}`) says which the caller may ask for, and everyone's also has `teams`, the ids of those of them on each team. Where the org takes `POST /usage/local`,
 a person also has `work`, `skills` and `plans`, and their machine's count of what their agents used stands in place of their
 sessions' over the days it covers, unless the sessions counted more. A person's sessions alone, unless
-`"automated": true` asks for a program's. A path is a JSON array of segments:
+`"automated": true` asks for a program's.
+`taught` (a person's Usage page) answers what the caller's own sessions of all time taught the team's advice (`taught`, how
+many notes) and what came of it over the last `days` (30, at most 365): how many of other people's sessions those notes
+helped (`helped`) and the caller's own sessions they came from
+(`sessions`, at most 5). It names no one else and none of their sessions, and doesn't say how others' sessions went.
+`"user": "<id>"` asks for one person's, with that (`good`, `bad`), for the org's admins alone, refused with a 400 to anyone else.
+Refused to everyone while the org's activity setting is off. With `"wait": false` it may answer `{"working": true}` while
+it is worked out: ask again in a few seconds. A path is a JSON array of segments:
 
 ```bash
 curl -s localhost:8080/browse -d '{"op": "ls", "path": ["sources"]}'
@@ -208,7 +220,7 @@ curl -s localhost:8080/browse -d '{"op": "ls", "path": ["entities", "deal", "42"
 
 ### Your own sessions
 
-`/turns/search`, `/turns/sessions` and `/turns/read` answer from the transcripts the coding-agent hooks keep
+`/turns/search`, `/turns/sessions`, `/turns/read` and `/turns/resume` answer from the transcripts the coding-agent hooks keep
 ([coding-agents.md](coding-agents.md)) and the messages any app appends with `POST /turns`, to the person whose sessions they are and to nobody else. Another member, an
 admin, the operator and every service key get the answer an unknown session gets. `/search` and `/advice` never return a
 turn.
@@ -221,6 +233,25 @@ turn.
   `first_at` is when the session began, and null while more than the server reads at once isn't indexed yet.
 - `/turns/read` answers `{session_id, turns: [{…, text}], next_seq, next_kind}`, from turn `from_seq` on, 20 turns by default, 200 or
   about 1 MB at most. `next_seq` is where the next page starts, or null, and `next_kind` the `kind` to send with it.
+
+- `/turns/resume` answers `{session_id, app, repo, title, last_at, turns, from_seq, whole, document, episodes, text}`
+  for the session named, else the caller's newest in `repo` that `not_app` didn't run (or that `app` ran). `text` is a
+  handoff for another agent to carry on from: what the session first asked, then its last turns, as many as fit
+  `max_bytes` (24,000 by default, 96,000 at most), each cut short (4,000 characters of a prompt or an answer, 600 of a
+  tool's call or result), and always the last thing the person said. It is as current as the hooks' last send, which
+  follows each turn. `session_id` is null where there is none to resume.
+
+  Work carried from agent to agent is one chain: a session that took another up says so in its checkpoints
+  (`/transcripts`' `resumes`), and the chain is named by the id of the session it began with (`chain`), in every
+  agent. Whichever of its sessions `session_id` names, the one read is the chain's holder, the session that took it
+  up last (`members` lists them in order), so a third agent carries on from the second; `exact: true` reads the
+  session named itself. A session that went on after another took its work up is a branch: the handoff says it is
+  there, and it is read by its own id with `exact`. The session asking (`not_session_id`), where it holds the chain
+  already, is handed nothing. `status: true` answers only `{chain, members, holder, holds}`, none of its turns.
+  The handoff also says where the session's checkout stood (`checkout`: the origin without what signs in to it, the
+  branch, the commit, and whether files were uncommitted or commits unpushed, which another machine doesn't have) and
+  whether its agent stopped it at a usage limit (`stopped: "usage_limit"`). Only the caller's own sessions are ever
+  looked at: an id of someone else's session, or of a chain of theirs, names nothing.
 
 A turn's `kind` is `transcript` (sent by a hook to `/transcripts`) or `turns` (appended), each with numbers of its own;
 one session may hold both, the transcript's first. `id` names a turn whole.
@@ -296,7 +327,8 @@ What was learned from the conversation stays: advice, and the notes its author a
 from their messages. A fact that cites only its records goes with them, and so does one that cites anything else too, since
 a fact is read only by who may read all it cites. `forget_memory` forgets a note or a fact. The next purge
 (`purge_retracted`, or the nightly one) deletes the text of a conversation forgotten whole and its sessions' rows from
-storage, and with `AMPUP_MEMORY_PURGE_FORGOTTEN=on` that of single messages and notes forgotten too.
+storage, and with `AMPUP_MEMORY_PURGE_FORGOTTEN=on` that of single messages and notes forgotten too, but for what
+[Deletion](security-model.md#deletion) lists as not erased yet, such as a note the server wrote from what someone typed.
 
 ### What it learned: `/lessons`
 
@@ -494,10 +526,21 @@ as if it didn't exist.
 - `/admin {"op": "forget_source", "org": "...", "source_prefix": "..."}` deletes the same from storage at once,
   however lately it was stored. Stop the source before running this; what it sends meanwhile may be removed too,
   even where the send was answered as saved.
+- `/admin {"op": "session_delete", "org": "...", "id": "..."}` deletes one session by the id Traces lists it under,
+  with the rest of its conversation: its records, its transcript and what its agent sent of it. Its person deletes
+  their own and an org's admin anyone's in the org's own memory, not a team's (where the org shows its admins its
+  activity); a service key deletes none. It is
+  hidden from every read at once, nothing sent of it later is kept, and the next purge takes its rows from storage.
+  Asked again after it stopped part way, it finishes.
 - `/admin` `purge_retracted`, `forget_source`, `forget_repo_seeds` and `forget_user`, and
   `POST /tenants/{id}/users/{user}/forget`, answer 409 `{error, "code": "written_again", "finished": false, left_for_later}` where that many
   records were still being written again as they ran: run it again to finish it. A 200 is a finished one, with
   `left_for_later` from a purge too (above).
+- A forget that stopped as its org was deleted, or made again, meanwhile answers 409 `{error, "code": "org_gone", "finished": false}`.
+  One that another run finished meanwhile answers 200 and says so in `changes`; its counts are what it deleted itself.
+- Adding someone (`add_member`, `add_to_team`, `invite`) whose forget isn't done answers 409
+  `{error, "code": "forget_unfinished"}`: run the forget again if it isn't running any more, then add them. `sync` leaves
+  them out, names them in `left_out` (`{user, why}`) and applies the rest.
 - Those and the other deletes answer 503 `{error, "code": "index_left"}` where what they found to delete is erased from
   the tables and only the old search index is left, because an update of it was still running or a file of it couldn't be
   deleted. Its files may hold some of the text until they are deleted too. No search shows erased text from it. A server deletes it at its
@@ -542,7 +585,7 @@ counted. A memory that can't be read whole is an error, never a smaller number.
 
 | Route | What it does |
 |---|---|
-| `POST /admin` | Directory and settings ops as JSON: `create_team`, `invite`, `set_settings`, `get_schema`, `set_schema`, `learn_advice`, `audit`, `retention`, `forget_user`, `export_org`, `snapshot`, `check_directory`, `orgs` (the operator's: every org with its member count, admins and Auth0 org, in one call answered from the directory, `{orgs: [{org, members, admins, auth0_org}]}`), `show {org, fields}` (only those fields of the org's view, as `show` gives them to the caller, from the directory: no usage, and answered by the server asked, never the org's cell), `standing {org}` (what `show`'s limits say, from the directory: `{org, limits: {monthly_model_tokens, max_episodes, expires_at}, expired}`, to whoever `show` gives them), `transcripts {org, team?, user?, harness?, session?, since?, offset?, limit?}` (an org admin's, or the operator's, never a key's, unless the org set `transcripts_admins` or `activity` false: its members' session transcripts, newest first, `{transcripts: [{author, harness, session, repo, document, parts, first_at, last_at, conversations}], total, next_offset}`, no text), `transcript {org, team?, harness, session, user?, from?}` (the same callers: one person's transcript of a session, its parts in order from entry `from`, about 8 MB a page, `{author, harness, session, repo, document, parts: [{from, episode_id, sent_at, bytes}], text, next_from}`), `conversation {org, id, full: true, from?}` (a logged session with the whole transcript of the conversation it ran in as `full_transcript`, in `transcript`'s shape, or null with `full_transcript_why`); each transcript read is in the org's audit (`read`, path `/admin transcripts` or `/admin transcript`, `of` whose), `advice_as {org, user, question, at?, team?, max_chars?, format?, procedures?}` (an org admin's, or the operator's, never a key's, unless the org set `notes_admins` or `activity` false: what `POST /advice` with no session would answer `user`, a member the directory holds, for `question`, now or as memory stood at `at` (an RFC 3339 time or a pin, as `x-memstore-at`), their own notes and own advice included, plus the notes they kept that bear on it as their session's first ask hands them: `{situation, advice, skills, own_situation?, shortlist?, advice_scope?, leads?, remembered_for_you, team_shared, org, user, scope, at}` (`advice_scope` is what `/advice` calls `scope`, the other scope a line came from); read only, no session opened and nothing recorded as served; each ask in the org's audit as `read`, path `/admin advice_as`, `of` the member and the `question`), …; `"dry_run": true` where it applies |
+| `POST /admin` | Directory and settings ops as JSON: `create_team`, `invite`, `set_settings`, `get_schema`, `set_schema`, `learn_advice`, `audit`, `retention`, `forget_user`, `export_org`, `snapshot`, `check_directory`, `orgs` (the operator's: every org with its member count, admins and Auth0 org, in one call answered from the directory, `{orgs: [{org, members, admins, auth0_org}]}`), `show {org, fields}` (only those fields of the org's view, as `show` gives them to the caller, from the directory: no usage, and answered by the server asked, never the org's cell), `standing {org}` (what `show`'s limits say, from the directory: `{org, limits: {monthly_model_tokens, max_episodes, expires_at}, expired}`, to whoever `show` gives them), `transcripts {org, team?, user?, harness?, session?, since?, offset?, limit?}` (an org admin's, or the operator's, never a key's, unless the org set `transcripts_admins` or `activity` false: its members' session transcripts, newest first, `{transcripts: [{author, harness, session, repo, document, parts, first_at, last_at, conversations}], total, next_offset}`, no text), `transcript {org, team?, harness, session, user?, from?}` (the same callers: one person's transcript of a session, its parts in order from entry `from`, about 8 MB a page, `{author, harness, session, repo, document, parts: [{from, episode_id, sent_at, bytes}], text, next_from}`), `conversation {org, id, full: true, from?}` (a logged session with the whole transcript of the conversation it ran in as `full_transcript`, in `transcript`'s shape, or null with `full_transcript_why`; with `chain: true`, alone or with `full`, where its work was carried from agent to agent, `chain`: `{app, session_id, repo, members: [{app, session_id, holds, last_at, resumed_at?, from?, stopped?, checkout?, parts, conversations}]}`, its author's own sessions in the order each took the work up and no text, to the readers `full` has; `member: {app, session_id}` with `full` reads that session of the chain in its place, and none that isn't of it); each transcript read is in the org's audit (`read`, path `/admin transcripts` or `/admin transcript`, `of` whose), `advice_as {org, user, question, at?, team?, max_chars?, format?, procedures?}` (an org admin's, or the operator's, never a key's, unless the org set `notes_admins` or `activity` false: what `POST /advice` with no session would answer `user`, a member the directory holds, for `question`, now or as memory stood at `at` (an RFC 3339 time or a pin, as `x-memstore-at`), their own notes and own advice included, plus the notes they kept that bear on it as their session's first ask hands them: `{situation, advice, skills, own_situation?, shortlist?, advice_scope?, leads?, remembered_for_you, team_shared, org, user, scope, at}` (`advice_scope` is what `/advice` calls `scope`, the other scope a line came from); read only, no session opened and nothing recorded as served; each ask in the org's audit as `read`, path `/admin advice_as`, `of` the member and the `question`), …; `"dry_run": true` where it applies |
 | `POST /closure` | Push a user's group changes or disable them (admin key) |
 | `POST /team`, `DELETE /team` | Replace or clear a team csv on every server (admin key) |
 | `POST /installations` | Register which org owns a connector installation (admin key) |

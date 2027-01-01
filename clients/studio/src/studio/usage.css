@@ -496,6 +496,32 @@
   border-radius: 0;
   border-top: 2px dashed var(--muted);
 }
+.tu-undone a {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 2fr) minmax(0, 1fr) auto;
+  gap: 4px 16px;
+  padding: 10px 0;
+  color: var(--muted);
+  font-size: 13px;
+  text-decoration: none;
+}
+.tu-undone li + li {
+  border-top: 1px solid var(--line);
+}
+.tu-undone b {
+  overflow-wrap: anywhere;
+  color: var(--ink);
+  font-weight: 500;
+}
+.tu-undone a:hover b {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+@media (max-width: 700px) {
+  .tu-undone a {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+}
 .tu-looks li + li {
   border-top: 1px solid var(--line);
 }
@@ -567,7 +593,7 @@
   font-size: 12px;
   color: var(--muted);
   text-align: left;
-  padding: 0 10px 8px;
+  padding: 0 7px 8px;
   white-space: nowrap;
 }
 .tu-roster th button {
@@ -582,7 +608,7 @@
   color: var(--ink);
 }
 .tu-roster td {
-  padding: 9px 10px;
+  padding: 9px 7px;
   border-top: 1px solid var(--line);
   white-space: nowrap;
   vertical-align: middle;
@@ -635,7 +661,7 @@
 /* The figures are what the row is for: where someone works gives way to them. */
 .tu-roster .tu-who small {
   display: block;
-  max-width: clamp(110px, 21cqw, 280px);
+  max-width: clamp(110px, 15cqw, 280px);
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -965,15 +991,23 @@
 .tu-hh-b > span:last-child i.tu-grey {
   background: var(--faint);
 }
-@container (max-width:1060px) {
+@container (max-width:1210px) {
   .tu-roster .tu-c-spark {
     display: none;
   }
 }
-@container (max-width:800px) {
+/* A plan is on the person's own page, and summed at the top. */
+@container (max-width:1090px) {
+  .tu-roster .tu-c-plan {
+    display: none;
+  }
+}
+@container (max-width:900px) {
   .tu-roster .tu-c-shape {
     display: none;
   }
+}
+@container (max-width:800px) {
   .tu-roster th,
   .tu-roster td {
     padding-left: 6px;
@@ -1428,4 +1462,689 @@
 .tu-choice .tu-rival small {
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* A part of the page under a heading of its own. */
+.tu-part {
+  grid-column: 1/-1;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 22px;
+}
+.tu .tu-part h2 {
+  font-size: 20px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+/* The rest of a list, asked for. */
+.tu .tu-all {
+  display: block;
+  width: 100%;
+  margin-top: 6px;
+  padding: 10px 0 4px;
+  border: 0;
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+  background: none;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+  text-align: center;
+  cursor: pointer;
+}
+.tu .tu-all:hover {
+  color: var(--ink);
+}
+.tu-roster .tu-all {
+  margin-top: 0;
+  padding: 12px 0 8px;
+}
+.tu .tu-used {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px 12px;
+  width: 100%;
+  padding: 12px 0 0;
+  border: 0;
+  background: none;
+  font-size: 14px;
+  font-weight: 400;
+  text-align: left;
+  white-space: normal;
+  cursor: pointer;
+}
+.tu-used small {
+  grid-column: 1/-1;
+  color: var(--muted);
+  font-size: 12px;
+}
+.tu .tu-used:hover > span:first-child {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.tu-used-n {
+  display: grid;
+  gap: 4px;
+  padding-bottom: 8px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.tu-used-n b {
+  color: var(--ink);
+}
+.tu-arms,
+.tu-arms-key {
+  --tu-good: #2f5bea;
+  --tu-worse: #d97a1e;
+}
+.tu .tu-arms button,
+.tu-arms-h {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) 64px 64px minmax(0, 1.6fr);
+  gap: 0 16px;
+  align-items: center;
+  width: 100%;
+  padding: 9px 0;
+  border: 0;
+  background: none;
+  font-size: 14px;
+  font-weight: 400;
+  text-align: left;
+  white-space: normal;
+}
+.tu .tu-arms button {
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+  cursor: pointer;
+}
+.tu .tu-arms button:hover,
+.tu .tu-arms button.tu-on {
+  background: var(--accent-soft);
+}
+.tu-arms-h {
+  padding: 0 0 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.tu-arms-h > span,
+.tu-arms button > b,
+.tu-arms button > .tu-mid {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.tu-arms-bar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 104px;
+  gap: 12px;
+  align-items: center;
+}
+.tu-arms-bar > span {
+  height: 6px;
+}
+.tu-arms-bar i {
+  display: block;
+  height: 6px;
+  border-radius: 0 3px 3px 0;
+}
+.tu-arms-bar em {
+  color: var(--muted);
+  font-size: 12px;
+  font-style: normal;
+}
+.tu-good {
+  background: var(--tu-good);
+}
+.tu-worse {
+  background: var(--tu-worse);
+}
+.tu-arms-key i {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 5px;
+  border-radius: 2px;
+}
+.tu .tu-arms + .tu-small {
+  margin-top: 10px;
+  text-align: left;
+}
+.tu-arms + .tu-small .tu-link {
+  font-size: inherit;
+}
+.tu-lead > li > * {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 9px 0;
+  color: inherit;
+  text-decoration: none;
+}
+.tu-lead > li + li {
+  border-top: 1px solid var(--line);
+}
+.tu .tu-lead {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.tu-lead-n {
+  flex: 1;
+  min-width: 0;
+}
+.tu-lead-n b,
+.tu-lead-n small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tu-lead-n b {
+  font-size: 14px;
+  font-weight: 500;
+}
+.tu-lead-n small {
+  color: var(--muted);
+  font-size: 12px;
+}
+.tu-lead a:hover .tu-lead-n b {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.tu-lead-v {
+  display: grid;
+  flex: none;
+  gap: 6px;
+  width: 84px;
+  text-align: right;
+}
+@container (max-width:560px) {
+  .tu .tu-arms button,
+  .tu-arms-h {
+    grid-template-columns: minmax(0, 1fr) 52px 60px;
+  }
+  .tu-arms-h > span:last-child {
+    display: none;
+  }
+  .tu-arms-bar {
+    grid-column: 1/-1;
+    margin-top: 6px;
+  }
+}
+/* The panel a figure opens in is over the page: its holder takes no place in the grid. */
+.tu-grid > .tu-detail {
+  position: absolute;
+}
+/* What a person's sessions taught: its figures, and beside them the sessions. */
+.tu-taught {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+  gap: 12px 36px;
+}
+.tu-taught-vs {
+  grid-template-columns: minmax(0, 1fr);
+}
+.tu-taught dl {
+  margin: 0;
+}
+.tu-taught dl > div {
+  display: flex;
+  align-items: baseline;
+  gap: 16px;
+  padding: 11px 0;
+  font-size: 14px;
+}
+.tu-taught dl > div + div {
+  border-top: 1px solid var(--line);
+}
+.tu-taught dt {
+  flex: 1;
+}
+.tu-taught dd {
+  margin: 0;
+  font-weight: 600;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.tu-taught-vs dd {
+  width: 110px;
+}
+.tu-taught .tu-taught-h dd {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+.tu .tu-taught h3 {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  margin: 0;
+  padding: 11px 0 4px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--muted);
+}
+@container (max-width:800px) {
+  .tu-taught {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.tu .tu-find {
+  width: min(300px, 48%);
+  margin: 0;
+}
+/* How much of a long table is shown, with the rest asked for. */
+.tu-more-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  padding: 12px 0 8px;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 13px;
+}
+.tu .tu-more-row button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.tu .tu-more-row button:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.tu a.tu-all {
+  text-decoration: none;
+}
+.tu-roster-end {
+  flex: 1;
+  justify-content: flex-end;
+}
+.tu-roster tbody tr.tu-still {
+  cursor: default;
+}
+.tu-roster tbody tr.tu-still:hover td {
+  background: var(--surface);
+}
+@container (max-width:560px) {
+  .tu-roster > .tu-panel-h {
+    flex-wrap: wrap;
+  }
+  .tu-roster .tu-aside.tu-roster-end:has(input, [role="group"]) {
+    display: flex;
+    flex-basis: 100%;
+  }
+  .tu .tu-find {
+    flex: 1;
+    width: auto;
+    min-width: 0;
+  }
+}
+
+/* A figure of the top card that opens in the side panel: all of it is the button, but for its info button. */
+.tu-opens {
+  position: relative;
+}
+.tu .tu-open {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.tu .tu-open::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 6px;
+}
+.tu-opens:hover .tu-open {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.tu .tu-open:focus-visible {
+  outline: none;
+}
+.tu .tu-open:focus-visible::after {
+  outline: 2px solid var(--tu-a);
+  outline-offset: 2px;
+}
+/* The button alone: on its holder this would keep the card it opens under the next figure's button. */
+.tu-opens .hm-info-btn {
+  position: relative;
+  z-index: 1;
+}
+.tu-ran {
+  margin-bottom: 16px;
+  padding-bottom: 18px;
+  border-bottom: 1px solid var(--line);
+}
+.tu-ran:hover .tu-open {
+  text-decoration: none;
+}
+/* How the work went, in full: one figure's panel, its parts ruled apart. */
+.tov-panel-bar:has(> .hm-info) {
+  justify-content: flex-end;
+  gap: 4px;
+  padding: 8px 10px 0;
+  border-bottom: 0;
+}
+.tov-panel-bar:has(> .hm-info) :is(.tov-panel-x, .hm-info-btn) {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  margin: 0;
+  border-radius: 8px;
+  color: var(--ink);
+}
+.tu .tov-panel-bar:has(> .hm-info) > .tov-panel-x:last-child {
+  padding: 0;
+  font-size: 24px;
+  line-height: 1;
+}
+.tov-panel-bar .hm-info-btn svg {
+  width: 16px;
+  height: 16px;
+}
+.tu .tu-wd > * {
+  padding: 18px 24px 20px;
+}
+.tu .tu-wd > header {
+  padding-top: 4px;
+}
+.tu-wd > section {
+  border-top: 1px solid var(--line);
+}
+.tu .tu-wd h2 {
+  margin: 0;
+  font-size: 22px;
+  line-height: 1.2;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+}
+.tu .tu-wd h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+.tu .tu-wd > header > p {
+  max-width: 62ch;
+  margin: 6px 0 0;
+  color: var(--ink-2);
+  font-size: 14px;
+}
+.tu-wd-h {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+}
+.tu-wd > section .tu-wd-h {
+  justify-content: space-between;
+}
+.tu-wd small {
+  color: var(--muted);
+  font-size: 13px;
+}
+.tu-wd-lists .tu-wd-h small {
+  font-size: 12px;
+}
+.tu-wd-big {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 10px;
+  margin-top: 14px;
+  color: var(--muted);
+  font-size: 14px;
+}
+.tu-wd-big b {
+  color: var(--ink);
+  font-size: 40px;
+  line-height: 1.1;
+  font-weight: 600;
+  letter-spacing: -0.03em;
+}
+.tu .tu-wd p.tu-wd-note {
+  margin: 12px 0 0;
+  color: var(--muted);
+  font-size: 13px;
+  text-wrap: pretty;
+}
+.tu-wd-by {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.tu-wd .tu-plot {
+  flex: none;
+  height: 132px;
+  min-height: 0;
+  margin: 12px 0 0;
+}
+.tu-wd .tu-x {
+  margin-left: 0;
+}
+.tu-wd .tu-key i {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+.tu-wd .tu-key em {
+  color: var(--ink);
+  font-weight: 600;
+}
+.tu-wd-lists {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px 28px;
+}
+.tu-wd .tu-ranked {
+  margin-top: 4px;
+}
+.tu-wd .tu-looks {
+  margin-top: 12px;
+}
+.tu-wd .tu-ranked li {
+  padding: 4px 0;
+  font-size: 13px;
+}
+.tu-wd .tu-ranked-n {
+  white-space: nowrap;
+}
+.tu-wd .tu-ranked-bar {
+  border-radius: 2px;
+  background: var(--line);
+}
+.tu-wd .tu-ranked-bar i {
+  height: 4px;
+  border-radius: 2px;
+}
+.tu .tu-wd table {
+  table-layout: fixed;
+  margin-top: 4px;
+}
+.tu .tu-wd :is(th, td) {
+  padding: 8px 10px;
+  white-space: normal;
+  font-family: inherit;
+  letter-spacing: normal;
+}
+.tu .tu-wd :is(th, td):first-child {
+  width: 42%;
+  padding-left: 0;
+}
+.tu .tu-wd :is(th, td):nth-child(2):not(:last-child) {
+  width: 22%;
+}
+.tu .tu-wd :is(th, td):last-child {
+  padding-right: 0;
+}
+.tu .tu-wd tbody tr:last-child td {
+  border-bottom: 0;
+}
+.tu-wd :is(td b, td:last-child) {
+  font-weight: 600;
+}
+.tu-wd td small {
+  font-weight: 400;
+}
+.tu .tu-wd .tu-few {
+  color: var(--muted);
+}
+.tu-wd-who {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--ink);
+  font-weight: 500;
+  text-decoration: none;
+}
+.tu-wd-who .tu-face {
+  width: 26px;
+  height: 26px;
+  font-size: 10px;
+}
+.tu .tu-wd-link {
+  display: inline-block;
+  margin-top: 20px;
+  padding: 9px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 500;
+  text-decoration: none;
+}
+.tu .tu-wd-link:hover {
+  background: var(--accent-soft);
+}
+.tu button.tu-wd-link {
+  background: none;
+  cursor: pointer;
+}
+.tu-wd-pick {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 12px 0 14px;
+}
+.tu .tu-wd-pick button {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: none;
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+}
+.tu .tu-wd-pick button:hover,
+.tu .tu-wd-pick button[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--ink);
+}
+.tu .tu-wd-pick button[aria-pressed="true"] {
+  border-color: var(--muted);
+}
+.tu-wd-pick i {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+.tu-wd-pick .tu-wd-went_well {
+  background: var(--ok);
+}
+.tu-wd-pick .tu-wd-went_wrong {
+  background: var(--error);
+}
+.tu .tu-wd .tu-wd-behind table {
+  min-width: 600px;
+}
+.tu .tu-wd .tu-wd-behind :is(th, td) {
+  width: 15%;
+}
+.tu .tu-wd .tu-wd-behind :is(th, td):first-child {
+  width: 34%;
+}
+.tu .tu-wd .tu-wd-behind :is(th, td):last-child {
+  width: 22%;
+  font-weight: 400;
+}
+.tu .tu-wd-behind td a {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  color: var(--ink);
+  font-weight: 500;
+  text-decoration: none;
+}
+@media (max-width: 700px) {
+  .tu-wd-lists {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.tu-wd .tov-trend {
+  padding: 0;
+  border: 0;
+}
+
+/* A panel's figure with notes, without, and how far apart. */
+.tu-wd-vs {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 12px;
+  margin-top: 12px;
+}
+.tu-wd-vs > div {
+  display: grid;
+  gap: 3px;
+  align-content: start;
+  padding-left: 12px;
+  border-left: 2px solid var(--line);
+  font-size: 13px;
+}
+.tu-wd-vs b {
+  font-size: 22px;
+  line-height: 1.2;
+  font-weight: 600;
+}
+.tu-wd-vs > .with {
+  border-color: var(--tov-good);
+}
+.tu-wd-vs > .without {
+  border-color: var(--tov-bad);
+}
+.tu-wd-vs > .with b {
+  color: var(--tov-good);
+}
+.tu-wd-vs > .without b {
+  color: var(--tov-bad);
+}
+.tu .tu-wd .tu-wd-weeks :is(th, td) {
+  width: auto;
+}
+.tu .tu-wd .tu-wd-weeks :is(th, td):first-child {
+  width: 27%;
+}
+@media (max-width: 700px) {
+  .tu-wd-vs {
+    grid-template-columns: 1fr;
+  }
 }

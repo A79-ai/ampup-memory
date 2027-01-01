@@ -25,6 +25,7 @@ use crate::people::team;
 pub use crate::writer;
 use crate::{
     Episode, FactId, MAIN, NotFinished, Principal, Scope, Session, Store, platform, query, search,
+    silence,
 };
 use crate::{audit, auth, metrics};
 use reads::Reads;
@@ -55,12 +56,14 @@ mod lens_adopt;
 mod lenses;
 mod lobby;
 pub mod maintenance;
+mod note_share;
 mod purpose;
 pub mod ratelimit;
 mod reads;
 mod reports;
 pub(crate) use reports::standalone;
 mod routing;
+mod session_delete;
 pub(crate) mod session_reads;
 mod signin;
 pub mod studio;
@@ -226,6 +229,9 @@ struct State {
     /// Stopping (SIGTERM): `/ready` answers 503 so the server is taken out of rotation, while it goes on
     /// answering for a few seconds ([`shutdown_drain`]).
     stopping: std::sync::atomic::AtomicBool,
+    /// A worker's own end, asked for when its index updates ([`given_up`]) or another background loop
+    /// ([`loops_watched`]) get nowhere: it stops as on SIGTERM and exits with an error, to be started again.
+    ending: tokio::sync::Notify,
     /// Past the drain (true): each open connection answers the request it is on and closes, an idle one at
     /// once. Every open connection holds a receiver, so the last one closing is seen here.
     closing: tokio::sync::watch::Sender<bool>,
@@ -296,7 +302,7 @@ impl State {
         // the task starting it works for (a request's, whose model work it goes on with), none for a server's loop.
         // A panic no round of it caught ends it, and is said and counted as one a round caught is.
         let work = async move {
-            let _ = crate::rounds::caught(name, "the job, ended", work).await;
+            let _ = crate::rounds::whole(name, "the job, ended", work).await;
         };
         let task = crate::log_org::spawn(crate::loads::by(name, work));
         let mut tasks = self.background.lock().unwrap();
@@ -613,6 +619,11 @@ pub async fn serve_with(
                 eprintln!("memstore: catalog unavailable at start, retrying in {wait:?}: {e:#}");
                 tokio::time::sleep(wait).await;
             }
+            // Every other org is served all the same ([`crate::missing`]).
+            Err(e) if crate::missing::is_missing(&e) => {
+                eprintln!("memstore: starting without a part of {scope}: {e:#}");
+                break;
+            }
             r => {
                 r?;
                 break;
@@ -693,6 +704,7 @@ pub async fn serve_with(
     metrics.register(Box::new(crate::metrics::STORE_COMMIT_FAILURES.clone()));
     metrics.register(Box::new(crate::metrics::TEAM_PURGE_RETRY_FAILURES.clone()));
     metrics.register(Box::new(crate::metrics::NOTES_LEFT_OUT.clone()));
+    metrics.register(Box::new(crate::metrics::ORGS_MISSING_A_TABLE.clone()));
     metrics.register(Box::new(crate::metrics::SESSIONS_READ_LATER.clone()));
     metrics.register(Box::new(crate::metrics::PURGED_TABLE_METADATA_LEFT.clone()));
     metrics.register(Box::new(crate::metrics::RECORDS_KEPT_BACK.clone()));
@@ -757,6 +769,7 @@ pub async fn serve_with(
     metrics.register_audit(recorder.metrics());
     metrics.register(Box::new(crate::audit_sink::SINK_FAILURES.clone()));
     metrics.register(Box::new(crate::pii::REDACTIONS.clone()));
+    metrics.register(Box::new(crate::local_usage::FAILURES.clone()));
     if let Some(sink) = crate::audit_sink::from_env()? {
         recorder.set_sink(sink);
     }
@@ -819,6 +832,7 @@ pub async fn serve_with(
         background: Default::default(),
         writing: Default::default(),
         stopping: Default::default(),
+        ending: Default::default(),
         closing: Default::default(),
         warm_error: Default::default(),
         team_file,
@@ -943,6 +957,9 @@ pub async fn serve_with(
             )
         }));
     }
+    // Opened now, so what a write that never finished left in them goes now, not at the first model call.
+    crate::extract::cache::describe();
+    crate::search::embed_cache::describe();
     // The training log, if there is one, is swept of what the memory forgot by paths that don't know of it
     // (`crate::train_data`), every hour.
     if crate::extract::train_log::enabled() {
@@ -951,7 +968,7 @@ pub async fn serve_with(
         let store = state.store.read().unwrap().clone();
         follow_train_log(&store).await;
         let st = state.clone();
-        tokio::spawn(async move {
+        tokio::spawn(crate::loads::by("train_log_follow", async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(30)).await;
                 let _round = crate::running::running("train_log_follow round");
@@ -959,9 +976,9 @@ pub async fn serve_with(
                 let follow = follow_train_log(&store);
                 let _ = crate::rounds::caught("train_log_follow", "a round", follow).await;
             }
-        });
+        }));
         let st = state.clone();
-        tokio::spawn(async move {
+        tokio::spawn(crate::loads::by("train_log_sweep", async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(3600)).await;
                 if !st.writer.holds() {
@@ -971,7 +988,7 @@ pub async fn serve_with(
                 let sweep = sweep_train_log(&st, None);
                 let _ = crate::rounds::caught("train_log_sweep", "a round", sweep).await;
             }
-        });
+        }));
     }
     // Each note is a fact too (`crate::note_facts`): the notes written before, or by a path that didn't write their
     // fact, get it here, each scope checked once every few hours.
@@ -1662,6 +1679,7 @@ pub async fn serve_with(
                 let store = st.writing_store();
                 let scopes = walk.next(&st, &store).await;
                 let dir = round_directory("extract", &store).await;
+                let scopes = walk.written_first(&store, scopes, |s| s);
                 let (ex, store, dir, settled, lease) = (&ex, &store, &dir, &settled, &st.writer);
                 // A few scopes at a time, each with its own budget of episodes per round: an org with a
                 // backlog holds one slot while the others go on in the rest.
@@ -1804,6 +1822,7 @@ pub async fn serve_with(
                     let store = cst.writing_store();
                     let scopes = walk.next(&cst, &store).await;
                     let dir = round_directory("extract calls", &store).await;
+                    let scopes = walk.written_first(&store, scopes, |s| s);
                     let (ex, store, dir, lease) = (&ex, &store, &dir, &cst.writer);
                     use futures::StreamExt;
                     // Each scope's round: whether it found nothing to read, and when a call there settles.
@@ -1915,7 +1934,7 @@ pub async fn serve_with(
                     .filter(|(_, sources)| !sources.is_empty())
                     .collect();
                 let (mut read, mut down) = (0, 0);
-                for (scope, sources) in scopes {
+                for (scope, sources) in walk.written_first(&store, scopes, |(s, _)| s) {
                     if !st.writer.holds() {
                         break;
                     }
@@ -2348,6 +2367,13 @@ pub async fn serve_with(
         compaction::watch_directory(&state);
         compaction::watch_scopes(&state, day_window);
     }
+    {
+        let st = state.clone();
+        tokio::spawn(crate::loads::by(
+            "missing_tables",
+            crate::rounds::restarted("missing_tables", move || watch_missing(st.clone())),
+        ));
+    }
     // A slow or failed startup must leave the previous replica serving traffic. Only the
     // successful serving pass opens admission. Optional Studio work follows it.
     // Every index search scores on Lance's one CPU pool: its size is the ceiling on searches scoring at once.
@@ -2455,6 +2481,15 @@ pub async fn serve_with(
         );
         tokio::spawn(crate::rounds::restarted("memory_pressure", || {
             crate::running::watch_pressure(crate::metrics::memory_for_pressure)
+        }));
+    }
+    // Each background loop's round that stopped getting on (`crate::loops`). A worker, which answers no one, ends
+    // itself to be started again: what it waited for goes with the process, and the next one goes on from what is
+    // committed. Any other server says so and goes on answering.
+    {
+        let st = state.clone();
+        tokio::spawn(crate::rounds::restarted("loop_watch", move || {
+            loops_watched(st.clone())
         }));
     }
     // A stall of the async runtime of a second or more, with why and what ran then (`crate::running`).
@@ -2633,6 +2668,7 @@ pub async fn serve_with(
         );
     // Boxed, not pinned in place: dropped once the drain is over, which stops taking connections.
     let mut serving = Box::pin(listen(state.clone(), &bind, port, Port::Public, public));
+    let mut ended = false;
     tokio::select! {
         r = &mut serving => {
             // The port stopped: no one is served here, so the next server takes the writing over.
@@ -2640,6 +2676,10 @@ pub async fn serve_with(
             return r;
         }
         _ = stop => eprintln!("shutting down"),
+        () = state.ending.notified() => {
+            ended = true;
+            eprintln!("shutting down, to be started again: background work got nowhere");
+        }
     }
     // Out of rotation first (`/ready` answers 503), while still answering: until the load balancer has
     // seen it, callers are still sent here, and a closed port would refuse them. Meanwhile the background
@@ -2725,6 +2765,11 @@ pub async fn serve_with(
         memstore_core::genai_trace::flush(Duration::from_secs(5)),
         crate::extract::train_log::queue::drain(),
     );
+    // With an error, for a supervisor that starts only a failed process again.
+    anyhow::ensure!(
+        !ended,
+        "stopped to be started again: background work got nowhere"
+    );
     Ok(())
 }
 
@@ -2776,6 +2821,10 @@ async fn flush_buffers(state: &State) {
         Ok(Ok(n)) => eprintln!("sessions: wrote {n} held rows"),
         Ok(Err(e)) => eprintln!("sessions: held rows lost at shutdown: {e:#}"),
         Err(_) => eprintln!("sessions: held rows lost at shutdown: the catalog took over 20s"),
+    }
+    let left = crate::sessions::rows_held();
+    if left > 0 {
+        eprintln!("sessions: {left} session rows not written at shutdown");
     }
     let left = crate::sessions::records_held();
     if left > 0 {
@@ -3051,7 +3100,7 @@ async fn listen(
                                             (Ok(r), None) if r.status().is_server_error() => {
                                                 Ok(match again {
                                                     None => r,
-                                                    Some(why) if why == crate::retry::FORGOTTEN => {
+                                                    Some(why) if [crate::retry::FORGOTTEN, crate::retry::DELETED].contains(&why) => {
                                                         Response::builder().status(StatusCode::FORBIDDEN).header("content-type", "application/json").body(Full::new(Bytes::from(json!({"error": why}).to_string()))).unwrap()
                                                     }
                                                     // An answer that says so itself keeps its words.
@@ -3247,6 +3296,57 @@ async fn begin(
 /// when, which the hook client's outbox, connectors and OTLP exporters all send again after.
 fn send_again_reply(why: &str) -> Response<Full<Bytes>> {
     in_a_while(why, crate::retry::SEND_AGAIN_SECS)
+}
+
+/// The answer to a request that failed because the storage did ([`crate::retry::is_transient`]), or None: 503 with when
+/// to send it again, never a 400, which says the request is wrong, and which the hook client's outbox drops a write for.
+/// For an MCP call that isn't a hook's (`call`, its body) the tool's own error, as [`hooks_busy`].
+fn not_answering(e: &anyhow::Error, call: Option<&[u8]>) -> Option<Response<Full<Bytes>>> {
+    if !crate::retry::is_transient(e) {
+        return None;
+    }
+    Some(send_later(not_answering_secs(e), call))
+}
+
+/// [`not_answering`]'s answer, to be sent again in `secs`.
+fn send_later(secs: u64, call: Option<&[u8]>) -> Response<Full<Bytes>> {
+    let call = call
+        .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+        .filter(|v| v["method"] == "tools/call");
+    match call {
+        None => in_a_while(crate::retry::NOT_ANSWERING, secs),
+        Some(v) => json_reply(
+            StatusCode::OK,
+            json!({"jsonrpc": "2.0", "id": v["id"], "result": {
+                "content": [{"type": "text", "text": crate::retry::NOT_ANSWERING}], "isError": true,
+                "_meta": {"retry_after_secs": secs, "send_again": true}}}),
+        ),
+    }
+}
+
+/// Whether the memory of `scope` isn't there, as the catalog says now; None when it can't be asked in five seconds.
+async fn is_gone(store: &Store, scope: &Scope) -> Option<bool> {
+    let ns = iceberg::NamespaceIdent::new(scope.namespace());
+    let asked = store.catalog();
+    let there = tokio::time::timeout(Duration::from_secs(5), asked.namespace_exists(&ns)).await;
+    Some(!there.ok()?.ok()?)
+}
+
+/// `e` of an `/admin` operation as a refusal that says why; as it is where the storage failed, which refuses no one and is
+/// answered as one to send again.
+fn refusal(e: anyhow::Error) -> anyhow::Error {
+    match crate::retry::is_transient(&e) || crate::retry::send_again(&e).is_some() {
+        true => e,
+        false => crate::people::directory::Refused(format!("{e:#}")).into(),
+    }
+}
+
+/// When to send again what the storage failed with `e`: what a rate limit said, else soon.
+fn not_answering_secs(e: &anyhow::Error) -> u64 {
+    match crate::retry::is_throttled(e) {
+        true => memstore_core::wait_hint(e).as_secs().max(1),
+        false => crate::retry::SEND_AGAIN_SECS,
+    }
 }
 
 /// 503 saying `why`, to be sent again in `secs`.
@@ -3457,6 +3557,12 @@ fn upstream_failure(e: &anyhow::Error) -> bool {
         }
         false
     })
+}
+
+/// Whether `e` is the catalog's or the object store's own, whatever it was, and so says nothing about who asked.
+fn storage_failed(e: &anyhow::Error) -> bool {
+    e.chain()
+        .any(|c| c.is::<iceberg::Error>() || c.is::<opendal::Error>())
 }
 
 async fn request_principal(
@@ -5525,6 +5631,7 @@ fn listable_remember_source(source: &str) -> bool {
     let person = (author.starts_with("key:") || author.contains('@'))
         && !author.starts_with(crate::runs::IMPORT);
     let server_own = rest.starts_with("memstore:")
+        && !crate::origin::rule(rest)
         && !rest.starts_with(crate::SESSION_SOURCE)
         && !rest.starts_with(crate::TRANSCRIPT_SOURCE);
     person
@@ -5735,10 +5842,9 @@ async fn warm_needed(st: &State) -> Result<()> {
     }
     // The served scope, where it is this cell's (on an org's own cell `serve org`'s is the default cell's).
     if memstore_core::cell::holds(&st.scope) {
-        store
-            .pin(&st.scope, crate::MAIN)
-            .await
-            .with_context(|| format!("load {}", st.scope))?;
+        let pinned = store.pin(&st.scope, crate::MAIN).await;
+        let pinned = pinned.with_context(|| format!("load {}", st.scope));
+        unless_missing(&st.scope, pinned)?;
     }
     Ok(())
 }
@@ -5783,8 +5889,8 @@ async fn warm_serving(st: &State) -> Result<StudioWarmup> {
     }
     let store = st.store.read().unwrap().clone();
     if cell::mine(&st.scope) {
-        warm_selected(st, &store, st.scope.clone()).await?;
-        studio.warmed.push(st.scope.clone());
+        let warmed = warm_selected(st, &store, st.scope.clone()).await;
+        studio.warmed.extend(unless_missing(&st.scope, warmed)?);
     }
     if st.fixed() && !st.workspaces {
         return Ok(studio);
@@ -5833,16 +5939,19 @@ async fn warm_serving(st: &State) -> Result<StudioWarmup> {
     for scope in scopes {
         let own = matches!(scope, Scope::NamedOrg(_)) && scope.org_name().is_some_and(own_org);
         if !own || !crate::settings::STUDIO_PRELOAD.get() || crate::running::shed("studio_warm") {
-            studio.warmed.push(warm_selected(st, &store, scope).await?);
+            let warmed = warm_selected(st, &store, scope.clone()).await;
+            studio.warmed.extend(unless_missing(&scope, warmed)?);
             continue;
         }
         // What Studio's Home reads of the cell's own org, beside its serving data: a visit in the minutes before
         // [`warm_studio`] got to it read every fact and every dream record itself, 25 s on a large org, and every
         // page beside it waited. Before readiness it takes nothing from the first agent calls, which is why
         // [`warm_studio`] waits after it.
-        st.serve(&store, &scope)
-            .await
-            .with_context(|| format!("check {scope}'s tables"))?;
+        let served = st.serve(&store, &scope).await;
+        let served = served.with_context(|| format!("check {scope}'s tables"));
+        if unless_missing(&scope, served)?.is_none() {
+            continue;
+        }
         // Within a background loop's share of the storage turns, so the serving data isn't held up by it; main's state,
         // which both wait on, is built as the start's own.
         let home = async {
@@ -5863,7 +5972,9 @@ async fn warm_serving(st: &State) -> Result<StudioWarmup> {
                 () = &mut home, if !loaded => loaded = true,
             }
         };
-        let warmed = warmed?;
+        let Some(warmed) = unless_missing(&scope, warmed)? else {
+            continue;
+        };
         if !loaded
             && tokio::time::timeout(HOME_AFTER_SERVING, home)
                 .await
@@ -5883,6 +5994,59 @@ async fn warm_serving(st: &State) -> Result<StudioWarmup> {
 /// after a crash, when no other server answers, is never longer than this for it.
 const HOME_AFTER_SERVING: Duration = Duration::from_secs(10);
 
+/// What the start read of `scope`: none where a table it needs is missing ([`crate::missing`]). What needs that table is
+/// refused, and nothing else waits for it. Any other failure is one of the start.
+fn unless_missing<T>(scope: &Scope, read: Result<T>) -> Result<Option<T>> {
+    match read {
+        Err(e) if crate::missing::is_missing(&e) => {
+            eprintln!("warm-up: going on without a part of {scope}: {e:#}");
+            Ok(None)
+        }
+        read => read.map(Some),
+    }
+}
+
+/// How often a missing table is looked for again, and how often the log says that it is still missing.
+const LOOK_FOR_MISSING: Duration = Duration::from_secs(30);
+const SAY_MISSING: Duration = Duration::from_secs(3600);
+
+/// Looks for the tables found missing ([`Store::missing`]) until each is there again. Without one it reads nothing.
+async fn watch_missing(st: Arc<State>) {
+    let mut said: HashMap<(String, String), Instant> = HashMap::new();
+    loop {
+        #[cfg(debug_assertions)]
+        let every = crate::settings::test("look_for_missing_secs").map_or(LOOK_FOR_MISSING, |s| {
+            Duration::from_secs(s.parse().unwrap())
+        });
+        #[cfg(not(debug_assertions))]
+        let every = LOOK_FOR_MISSING;
+        tokio::time::sleep(every).await;
+        let store = st.store.read().unwrap().clone();
+        let missing = store.missing();
+        said.retain(|t, _| missing.contains(t));
+        for (ns, name) in missing {
+            match store.look_for_missing(&ns, &name).await {
+                Ok(crate::missing::Found::Over(why)) => {
+                    eprintln!("table {ns}.{name} isn't missing any more: {why}");
+                    // Checked with its other tables by the next request, as at a start.
+                    let back = |s: &Scope| s.namespace() == ns;
+                    st.served.lock().unwrap().retain(|s| !back(s));
+                    continue;
+                }
+                Ok(crate::missing::Found::Missing) => {}
+                Err(e) => eprintln!("table {ns}.{name} can't be looked for: {e:#}"),
+            }
+            let at = said
+                .entry((ns.clone(), name.clone()))
+                .or_insert_with(Instant::now);
+            if at.elapsed() >= SAY_MISSING {
+                eprintln!("{}", crate::missing::said(&ns, &name));
+                *at = Instant::now();
+            }
+        }
+    }
+}
+
 /// Exercise the local reads a new agent session needs. An empty index or a scope with
 /// no advice is valid. A failed read must propagate all the way to the readiness gate.
 async fn warm_selected(st: &State, store: &Store, scope: Scope) -> Result<Scope> {
@@ -5898,15 +6062,21 @@ async fn warm_selected(st: &State, store: &Store, scope: Scope) -> Result<Scope>
         search::warm_for_serving(store, &scope).await
     }
     .with_context(|| format!("warm search for {scope}"))?;
-    warm_advice(store, &scope)
-        .await
-        .with_context(|| format!("warm advice for {scope}"))?;
-    warm_qa_log(store, &scope)
-        .await
-        .with_context(|| format!("warm sessions for {scope}"))?;
-    warm_extractions(store, &scope)
-        .await
-        .with_context(|| format!("warm extractions for {scope}"))?;
+    let advice = warm_advice(store, &scope).await;
+    unless_missing(
+        &scope,
+        advice.with_context(|| format!("warm advice for {scope}")),
+    )?;
+    let sessions = warm_qa_log(store, &scope).await;
+    unless_missing(
+        &scope,
+        sessions.with_context(|| format!("warm sessions for {scope}")),
+    )?;
+    let extractions = warm_extractions(store, &scope).await;
+    unless_missing(
+        &scope,
+        extractions.with_context(|| format!("warm extractions for {scope}")),
+    )?;
     eprintln!(
         "warmed {scope} in {} ms ({})",
         t.elapsed().as_millis(),
@@ -6534,6 +6704,8 @@ impl Indexing {
             if chrono::Utc::now() >= deadline {
                 return None;
             }
+            // It ends at its deadline: a night's may be hours away.
+            crate::loops::moved();
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }
@@ -6820,9 +6992,28 @@ impl ScopeWalk {
         self.left_out = before - scopes.len();
         WALKS.lock().unwrap().insert(
             crate::loads::caller(),
-            (scopes.len(), before - scopes.len()),
+            (scopes.len(), before - scopes.len(), now),
         );
         self.rotated(scopes)
+    }
+
+    /// `scopes`, handed out by the last [`ScopeWalk::next`], where one written to since is gone over sooner
+    /// ([`WrittenFirst`]). `of` says which scope each is of.
+    fn written_first<T>(
+        &self,
+        store: &Store,
+        scopes: Vec<T>,
+        of: fn(&T) -> &Scope,
+    ) -> WrittenFirst<T> {
+        WrittenFirst {
+            store: store.clone(),
+            began: (self.seen.iter())
+                .map(|(s, (v, _))| (s.namespace(), (v.0, v.1)))
+                .collect(),
+            left: scopes.into(),
+            of,
+            moved: false,
+        }
     }
 
     /// Each round starts one scope further along, so no org is always last.
@@ -6836,11 +7027,67 @@ impl ScopeWalk {
     }
 }
 
-/// Per loop, how many scopes its last round went over and how many it left out as settled: said once a minute
-/// with the catalog's loads.
-static WALKS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::BTreeMap<&'static str, (usize, usize)>>,
-> = std::sync::LazyLock::new(Default::default);
+/// A background round without a sign of life for this long is taken for stuck ([`loops_watched`]). A healthy one's
+/// longest silence is one model request ([`crate::settings::MODEL_TIMEOUT_SECS`], ten minutes unless set), and a few
+/// minutes of computing over a large org's rows.
+const LOOP_SILENT_SECS: u64 = 3_600;
+
+async fn loops_watched(state: Arc<State>) {
+    let limit = Duration::from_secs(
+        crate::settings::fixed("loop_silent_secs", LOOP_SILENT_SECS)
+            .max(3 * crate::settings::MODEL_TIMEOUT_SECS.get()),
+    );
+    let look = (limit / 10).clamp(Duration::from_millis(100), Duration::from_secs(10));
+    loop {
+        tokio::time::sleep(look).await;
+        if crate::loops::stuck(limit) > 0 && state.role == Role::Worker {
+            eprintln!("background work is stuck: this worker ends itself");
+            state.ending.notify_one();
+        }
+    }
+}
+
+/// A round's scopes, each once: a round over many takes a while, so one written to since it began goes ahead of those
+/// that weren't, the one whose last write is oldest first. At most every other place is given that way, so the rest go
+/// on in their order meanwhile. What was written is told from the ledger as this server holds it: nothing is read for
+/// it.
+struct WrittenFirst<T> {
+    store: Store,
+    /// Each scope's rows in the ledger when the round began ([`Store::scope_versions`]).
+    began: HashMap<String, (u64, i64)>,
+    left: std::collections::VecDeque<T>,
+    of: fn(&T) -> &Scope,
+    /// The last one handed out was moved ahead.
+    moved: bool,
+}
+
+impl<T> Iterator for WrittenFirst<T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        let written = match self.moved || self.left.len() < 2 {
+            true => None,
+            false => self.store.scope_versions_held().and_then(|now| {
+                (self.left.iter().enumerate())
+                    .filter_map(|(i, t)| {
+                        let ns = (self.of)(t).namespace();
+                        let v = now.get(&ns)?;
+                        (self.began.get(&ns) != Some(v)).then_some((v.1, i))
+                    })
+                    .min()
+            }),
+        };
+        self.moved = written.is_some();
+        self.left.remove(written.map_or(0, |(_, i)| i))
+    }
+}
+
+/// Per loop, how many scopes its last round went over, how many it left out as settled, and when it began: said once a
+/// minute with the catalog's loads. A loop with nothing to do begins its rounds all the same; one that waits for
+/// something begins none, and its last gets older.
+static WALKS: std::sync::LazyLock<std::sync::Mutex<BTreeMap<&'static str, Walked>>> =
+    std::sync::LazyLock::new(Default::default);
+type Walked = (usize, usize, Instant);
 
 /// [`WALKS`] as one line.
 fn walks_report() -> String {
@@ -6848,7 +7095,12 @@ fn walks_report() -> String {
         .lock()
         .unwrap()
         .iter()
-        .map(|(name, (over, quiet))| format!("{name} {over} ({quiet} settled)"))
+        .map(|(name, (over, quiet, at))| {
+            format!(
+                "{name} {over} ({quiet} settled) {} s ago",
+                at.elapsed().as_secs()
+            )
+        })
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -7122,11 +7374,14 @@ async fn operator_ingest_scope(
         };
     };
     let store = state.store.read().unwrap().clone();
-    let dir = crate::people::directory::Directory::load(&store).await?;
+    let read = store.directory().await?;
+    // What is written began with the directory that names the org, one made a moment ago included.
+    crate::log_org::asked(read.last_at);
+    let dir = &read.dir;
     let Some(o) = dir.orgs.get(org) else {
         return Err(bad(format!("no org {org} in the directory")));
     };
-    if let Some(ws) = crate::workspace::spec_of(&dir, org)
+    if let Some(ws) = crate::workspace::spec_of(dir, org)
         && ws.expired(crate::now_micros())
     {
         return Err(bad(format!("workspace {org} is past its time to live")));
@@ -7258,24 +7513,29 @@ async fn ingest_traces(
             });
         }
         let readers: HashSet<&String> = meta.readers.iter().collect();
-        // Each session's episodes under its prefix, oldest first, still read by exactly these readers.
-        let candidates: Vec<(String, Vec<String>)> = decoded
-            .sessions()
+        // Each session's episodes under its prefix, oldest first, still read by exactly these readers: the documents
+        // under any of the prefixes are found in one pass over the memory's.
+        let under: Vec<(String, String)> = (decoded.sessions().into_iter())
+            .map(|s| (crate::otel::session_documents(namespace, &writer, &s), s))
+            .collect();
+        let found = match under.is_empty() {
+            true => vec![],
+            false => vis.document_versions_where(|k| under.iter().any(|(p, _)| k.starts_with(p))),
+        };
+        let candidates: Vec<(String, Vec<String>)> = under
             .into_iter()
-            .map(|session| {
-                let prefix = crate::otel::session_documents(namespace, &writer, &session);
-                let ids =
-                    vis.document_versions(&prefix)
-                        .into_iter()
-                        .flat_map(|(_, versions)| versions)
-                        .filter(|id| {
-                            !vis.is_gone(id)
-                                && vis.acls.get(*id).is_some_and(|acl| {
-                                    acl.iter().collect::<HashSet<_>>() == readers
-                                })
-                        })
-                        .map(str::to_string)
-                        .collect();
+            .map(|(prefix, session)| {
+                let ids = (found.iter().filter(|(k, _)| k.starts_with(&prefix)))
+                    .flat_map(|(_, versions)| versions.iter().copied())
+                    .filter(|id| {
+                        !vis.is_gone(id)
+                            && vis
+                                .acls
+                                .get(*id)
+                                .is_some_and(|acl| acl.iter().collect::<HashSet<_>>() == readers)
+                    })
+                    .map(str::to_string)
+                    .collect();
                 (session, ids)
             })
             .collect();
@@ -7611,6 +7871,10 @@ fn ingest_reply(done: Result<Value>) -> (StatusCode, Value) {
         Err(ref e) if let Some(f) = e.downcast_ref::<Forbidden>() => {
             (StatusCode::FORBIDDEN, json!({"error": f.0}))
         }
+        // Its memory was deleted or cleared meanwhile: not retried, and no failure of the server's.
+        Err(ref e) if let Some(why) = crate::retry::refused_for_good(e) => {
+            (StatusCode::FORBIDDEN, json!({"error": why}))
+        }
         // Widening who reads an episode that facts on owned entities cite waits for those owners: not retried,
         // as the same batch gets the same answer until they approve.
         Err(ref e) if crate::governance::OwnerApprovalRequired::caused(e) => (
@@ -7879,12 +8143,23 @@ fn index_round(state: &Arc<State>, wait: chrono::Duration) -> bool {
             // partway, whoever uses the org.
             let deletes = {
                 let store = store.clone();
-                tokio::spawn(async move { search::dropping::finish_pending(&store).await })
+                tokio::spawn(crate::loops::carry(silence::watched("deletes", async move {
+                    search::dropping::finish_pending(&store).await
+                })))
             };
             // Requests select the scopes a serving server indexes; a worker is sent none, so it indexes every
             // scope in the directory that holds memory.
             if st.role == Role::Worker {
-                scopes = WALK.lock().await.next(&st, &store).await;
+                let walk = async { WALK.lock().await.next(&st, &store).await };
+                scopes = match silence::watched("orgs", walk).await {
+                    Ok(scopes) => scopes,
+                    Err(e) => {
+                        eprintln!("index round: the orgs to go over not found: {e}");
+                        deletes.abort();
+                        given_up(&st, None);
+                        return;
+                    }
+                };
             }
             let started = std::time::Instant::now();
             let mut all = true;
@@ -7894,13 +8169,21 @@ fn index_round(state: &Arc<State>, wait: chrono::Duration) -> bool {
                     all = false;
                     break;
                 }
-                round.step(format!("index round {scope}"));
-                // Its index is being deleted: the round after that builds it again.
-                if search::dropping::pending(&store, &scope.namespace()).await.unwrap_or(false) {
+                // Given up not long ago: left out for now, so that it keeps no other waiting round after round.
+                if STUCK.lock().unwrap().rests(&scope) {
                     all = false;
                     continue;
                 }
-                let r = crate::log_org::with(scope.org_name(), async {
+                round.step(format!("index round {scope}"));
+                // Given up, it is dropped where it is. What it already sent to storage may still land, so its turn is
+                // kept from everyone, this server too, until that is past (`writer::Turn`). The next update goes on
+                // from what it finds: rows recorded as written are kept, any others are cleared and written again.
+                let r = crate::log_org::with(scope.org_name(), silence::watched("update", async {
+                    // Its index is being deleted: the round after that builds it again.
+                    let ns = scope.namespace();
+                    if search::dropping::pending(&store, &ns).await.unwrap_or(false) {
+                        return Ok(None);
+                    }
                     let turn = writer::Turn::acquire(
                         &store,
                         &format!("index:{scope}"),
@@ -7917,14 +8200,35 @@ fn index_round(state: &Arc<State>, wait: chrono::Duration) -> bool {
                     // Caught inside the turn, which is given back either way.
                     let result = crate::rounds::tried("index", &scope, update).await;
                     turn.finish().await;
-                    result
-                })
+                    result.map(Some)
+                }))
                 .await;
+                let r = match r {
+                    Ok(r) => r,
+                    Err(e) => {
+                        all = false;
+                        metrics.index_failures.inc();
+                        eprintln!(
+                            "index update of {scope} {e} (search keeps the previous index; tried again later)"
+                        );
+                        if given_up(&st, Some(&scope)) {
+                            deletes.abort();
+                            return;
+                        }
+                        continue;
+                    }
+                };
+                if matches!(r, Ok(Some(_))) {
+                    let mut stuck = STUCK.lock().unwrap();
+                    stuck.in_a_row = 0;
+                    stuck.resting.remove(&scope);
+                }
                 match r {
+                    Ok(None) => all = false,
                     // Up to date with what it holds: nothing to index until something is committed there.
                     // (Unless a first build of the deduplicated passage layout stopped at its budget: more to do.)
                     // (Nor while people's turns are still being built.)
-                    Ok(turns)
+                    Ok(Some(turns))
                         if turns
                             && st.role == Role::Worker
                             && !crate::search::passages::v2::unfinished(&scope) =>
@@ -7945,19 +8249,34 @@ fn index_round(state: &Arc<State>, wait: chrono::Duration) -> bool {
                 *index_ok.lock().unwrap() = Some(started);
             }
             // The next round builds the index of each again.
-            match deletes.await.map_err(anyhow::Error::from).flatten() {
-                Ok(dropped) => {
+            match deletes.await.map_err(anyhow::Error::from) {
+                Ok(Err(e)) => {
+                    eprintln!("index deletes that stopped partway: {e} (tried again next round)");
+                    if given_up(&st, None) {
+                        return;
+                    }
+                }
+                Ok(Ok(Err(e))) | Err(e) => {
+                    eprintln!("index deletes that stopped partway not looked for: {e:#}")
+                }
+                Ok(Ok(Ok(dropped))) => {
                     let mut walk = WALK.lock().await;
                     dropped.iter().for_each(|scope| walk.unsettle(scope));
                 }
-                Err(e) => eprintln!("index deletes that stopped partway not looked for: {e:#}"),
             }
             // A worker answers no searches, so what its round loaded into the index and metadata caches (largely the
             // segments and versions the round itself replaced) is let go once the round is done; the next round
             // loads what it needs. Only a round that went over a scope: one with nothing to do loaded nothing.
             if st.role == Role::Worker && went {
                 round.step("index round: letting go of the index caches");
-                let held = search::clear_lance_caches().await;
+                let held = match silence::watched("end", search::clear_lance_caches()).await {
+                    Ok(held) => held,
+                    Err(e) => {
+                        eprintln!("index round: the index caches not let go of: {e}");
+                        given_up(&st, None);
+                        0
+                    }
+                };
                 if held >= 1 << 20 {
                     eprintln!(
                         "index round done: let go of {} MB of index and metadata caches (a worker serves no searches)",
@@ -7967,11 +8286,66 @@ fn index_round(state: &Arc<State>, wait: chrono::Duration) -> bool {
             }
             drop(turn);
             round.step("index round: hot vectors past their time");
-            search::hot::sweep(&store).await;
+            if let Err(e) = silence::watched("end", search::hot::sweep(&store)).await {
+                eprintln!("index round: hot vectors past their time: {e}");
+            }
         });
         return true;
     }
     false
+}
+
+/// What of the index rounds was given up ([`silence`]).
+struct Stuck {
+    /// How many parts since an update last finished.
+    in_a_row: u32,
+    /// The orgs whose update was, and hasn't finished since: how many times, and until when it is left out.
+    resting: BTreeMap<Scope, (u32, Instant)>,
+}
+
+static STUCK: std::sync::Mutex<Stuck> = std::sync::Mutex::new(Stuck {
+    in_a_row: 0,
+    resting: BTreeMap::new(),
+});
+
+impl Stuck {
+    fn rests(&self, scope: &Scope) -> bool {
+        self.resting
+            .get(scope)
+            .is_some_and(|(_, until)| Instant::now() < *until)
+    }
+
+    /// 30 minutes the first time, twice as long each time after, 4 hours at most.
+    fn rest(&mut self, scope: &Scope) {
+        let first = crate::settings::fixed("index_rest_secs", 1_800);
+        let (times, until) = self
+            .resting
+            .entry(scope.clone())
+            .or_insert((0, Instant::now()));
+        *until = Instant::now() + Duration::from_secs(first << (*times).min(3));
+        *times += 1;
+    }
+}
+
+/// Part of an index round (`scope`'s update) was given up: the next starts with nothing the last may have left held.
+/// If the one before it was too, with no update finished between them, that wasn't enough, and a worker ends itself
+/// to be started again: true. A server that answers people goes on, and tries again next round.
+fn given_up(state: &State, scope: Option<&Scope>) -> bool {
+    search::start_anew();
+    let mut stuck = STUCK.lock().unwrap();
+    stuck.in_a_row += 1;
+    if let Some(scope) = scope {
+        stuck.rest(scope);
+    }
+    if stuck.in_a_row < 2 || state.role != Role::Worker {
+        return false;
+    }
+    eprintln!(
+        "index round: {} parts given up in a row and no update finished between them: this worker ends itself",
+        stuck.in_a_row
+    );
+    state.ending.notify_one();
+    true
 }
 
 async fn handle(
@@ -8420,12 +8794,12 @@ async fn handle(
     let turns_route = !internal
         && matches!(
             path.as_str(),
-            "/turns/search" | "/turns/sessions" | "/turns/read"
+            "/turns/search" | "/turns/sessions" | "/turns/read" | "/turns/resume"
         );
     if turns_route && req.method() != hyper::Method::POST {
         return Ok(reply(
             StatusCode::METHOD_NOT_ALLOWED,
-            json!({"error": "POST {query?, session_id?, app?, role?, since?, until?, limit?} to /turns/search, {app?, since?, limit?, offset?} to /turns/sessions, {session_id, app?, from_seq?, kind?, limit?} to /turns/read"}),
+            json!({"error": "POST {query?, session_id?, app?, role?, since?, until?, limit?} to /turns/search, {app?, since?, limit?, offset?} to /turns/sessions, {session_id, app?, from_seq?, kind?, limit?} to /turns/read, {repo?, not_app?, app?, session_id?, max_bytes?} to /turns/resume"}),
         ));
     }
     if sessions_route && req.method() != hyper::Method::POST {
@@ -9284,6 +9658,14 @@ async fn handle(
                 Err(ref e) if let Some(l) = crate::limits::LimitReached::of(e) => {
                     reply(limit_status(l), l.body())
                 }
+                Err(ref e)
+                    if let Some(f) =
+                        e.downcast_ref::<crate::people::directory::StillForgetting>() =>
+                {
+                    crate::people::directory::StillForgetting::log(&f.org, f.since);
+                    let said = json!({"error": f.to_string(), "code": "forget_unfinished"});
+                    reply(StatusCode::CONFLICT, said)
+                }
                 Err(e) => {
                     eprintln!("directory change by {} refused: {e:#}", who.user());
                     match e.downcast_ref::<crate::people::directory::Refused>() {
@@ -9352,6 +9734,20 @@ async fn handle(
                         }
                         None if let Some(w) = e.downcast_ref::<crate::offboard::WrittenAgain>() => {
                             reply(StatusCode::CONFLICT, w.answer())
+                        }
+                        None if let Some(g) = e.downcast_ref::<crate::offboard::OrgGone>() => {
+                            reply(StatusCode::CONFLICT, g.answer())
+                        }
+                        // Nothing changed, or what is left is done by the same request later, as it says.
+                        None if let Some(b) = (e
+                            .downcast_ref::<crate::people::directory::Busy>())
+                        .filter(|_| !memstore_core::is_transient(&e)) =>
+                        {
+                            in_a_while(&b.0, 60)
+                        }
+                        // A save only sending it again settles, whose words may be a storage failure's too.
+                        None if let Some(why) = crate::retry::send_again(&e) => {
+                            send_again_reply(why)
                         }
                         None if memstore_core::is_transient(&e) => {
                             let message = match e.downcast_ref::<crate::people::directory::Busy>() {
@@ -9499,6 +9895,8 @@ async fn handle(
         //   platform's operator, or a super admin, signed in as themselves, who read all of the org's memory.
         // - `about`: the caller's own About you (`/about`): a person signed in as themselves, in the org;
         // - `context`: the org's and its teams' context (`/browse` `context`): whoever reads the org.
+        // - `member_decisions`: the org lets its people decide between themselves (the setting): a person ratifies the
+        //   advice their sessions taught (`ratify_advice`) and shares a note of their own (`share_note`).
         // - `open_traces`: every member's traces, unnamed (`/browse` `open_traces`): the org's members, while it opens them.
         // A server before these says none of them, so a host hides those pages there.
         // `/admin` itself is refused to every key (a directory key manages its org's members only), to a provisioner
@@ -9521,6 +9919,7 @@ async fn handle(
                         "advice_everyone": reads_all && reads,
                         "about": themselves(&state, &via) && member,
                         "context": reads && member,
+                        "member_decisions": manages && member && d.member_decisions(o),
                         "open_traces": signed_in_themselves(&via) && member && d.opens_traces(o),
                     });
                     (o.clone(), can)
@@ -9553,12 +9952,19 @@ async fn handle(
         Ok(s) => s,
         // The catalog or the object store failed (BigLake throttles a burst of reads, as when every pod restarts
         // at once): not a refusal, which a client takes for "not a member", but a moment to wait.
-        Err(e) if upstream_failure(&e) => {
+        // Nor is any other error of theirs, as of a table whose files are gone, nor one its sender is told to send
+        // again for, whatever stopped it.
+        Err(e)
+            if upstream_failure(&e)
+                || storage_failed(&e)
+                || crate::retry::send_again(&e).is_some() =>
+        {
             eprintln!("scope unavailable for {path} ({user}): {e:#}");
-            let mut r = reply(
-                StatusCode::SERVICE_UNAVAILABLE,
-                json!({"error": "memory is unavailable for a moment, try again"}),
-            );
+            let why = match crate::missing::is_missing(&e) {
+                true => crate::retry::TABLE_GONE,
+                false => "memory is unavailable for a moment, try again",
+            };
+            let mut r = reply(StatusCode::SERVICE_UNAVAILABLE, json!({"error": why}));
             r.headers_mut()
                 .insert(hyper::header::RETRY_AFTER, "5".parse().unwrap());
             return Ok(r);
@@ -9681,8 +10087,12 @@ async fn handle(
         let store = state.store.read().unwrap().clone();
         match store.directory_behind().await {
             Ok(f) => via.read_only = f.dir.reads_only(w.user(), &via, &scope),
-            // The catalog throttled or failed: a moment to wait, as for the scope itself, never a refusal.
-            Err(e) if upstream_failure(&e) => {
+            // The catalog or the object store failed: a moment to wait, as for the scope itself, never a refusal.
+            Err(e)
+                if upstream_failure(&e)
+                    || storage_failed(&e)
+                    || crate::retry::send_again(&e).is_some() =>
+            {
                 eprintln!("{path} for {}: directory unavailable: {e:#}", w.user());
                 let mut r = reply(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -10625,9 +11035,21 @@ async fn handle(
                 ));
             }
         };
-        let args = match remember_route_for(&state, &who, args) {
+        let rule = args["for"] == TEAM_RULE;
+        let store = state.store.read().unwrap().clone();
+        let args = match rule {
+            true => remember_rule(&state, &store, &scope, &who, &via, &args).await,
+            false => remember_route_for(&state, &who, args),
+        };
+        let args = match args {
             Ok(a) => a,
             Err(e) => {
+                if e.downcast_ref::<ToolError>().is_none() {
+                    eprintln!("remember failed: {e:#}");
+                    if let Some(r) = not_answering(&e, None) {
+                        return Ok(r);
+                    }
+                }
                 return Ok(reply(
                     StatusCode::BAD_REQUEST,
                     json!({"error": e.to_string()}),
@@ -10640,7 +11062,6 @@ async fn handle(
             .unwrap_or_default()
             .trim()
             .to_string();
-        let store = state.store.read().unwrap().clone();
         let done = match writes {
             Writes::Inbox => remember(&state, &who, &args)
                 .await
@@ -10653,7 +11074,7 @@ async fn handle(
                 Ok(json!({"episode_id": null, "forgotten": true, "scope": scope.to_string(),
                           "why": crate::sessions::FORGOTTEN_WHOLE}))
             }
-            _ => commit_note_counted(&state, &store, &scope, &who, &args, false, None, vec![])
+            _ => commit_note_counted(&state, &store, &scope, &who, &args, rule, None, vec![])
                 .await
                 .map(|(id, readers, redacted)| {
                     json!({"episode_id": id, "scope": scope.to_string(), "readers": readers,
@@ -10808,10 +11229,29 @@ async fn handle(
         }
         Err(e) => {
             eprintln!("refused {path}: {e:#} (app {app})");
-            return Ok(reply(
-                StatusCode::BAD_REQUEST,
-                json!({"error": e.to_string()}),
-            ));
+            // A past state named by the caller may be gone for good: that isn't one to send again.
+            if view.at.is_none() && crate::retry::is_swept(&e) {
+                return Ok(send_again_reply(crate::retry::unreadable(&e)));
+            }
+            let call = (path == "/mcp" && !hook_traffic).then_some(&body[..]);
+            if let Some(r) = not_answering(&e, call) {
+                return Ok(r);
+            }
+            // Main as it is now, which every request may ask for: whatever failed, it wasn't what was asked, and it is
+            // sent again. But a memory that is gone (deleted since it was looked up) won't be back.
+            if view.branch.is_none() && view.at.is_none() {
+                let code = match is_gone(&store, &scope).await {
+                    None => return Ok(send_later(crate::retry::SEND_AGAIN_SECS, call)),
+                    Some(true) => StatusCode::BAD_REQUEST,
+                    Some(false) => StatusCode::INTERNAL_SERVER_ERROR,
+                };
+                return Ok(reply(code, json!({"error": "the memory couldn't be read"})));
+            }
+            let why = match storage_failed(&e) {
+                true => "the memory asked for can't be read".to_string(),
+                false => e.to_string(),
+            };
+            return Ok(reply(StatusCode::BAD_REQUEST, json!({"error": why})));
         }
     };
     if path == "/mcp" {
@@ -11006,6 +11446,10 @@ async fn handle(
             {
                 Ok(s) => s,
                 Err(e) => {
+                    if let Some(r) = not_answering(&e, None) {
+                        eprintln!("{path} failed: {e:#}");
+                        return Ok(r);
+                    }
                     return Ok(reply(
                         StatusCode::BAD_REQUEST,
                         json!({"error": e.to_string()}),
@@ -11226,7 +11670,13 @@ async fn handle(
                 Ok(v) => reply(StatusCode::OK, v),
                 Err(e) => match e.downcast_ref::<crate::people::directory::Refused>() {
                     Some(r) => reply(StatusCode::FORBIDDEN, json!({"error": r.0.clone()})),
-                    None => reply(StatusCode::BAD_REQUEST, json!({"error": format!("{e:#}")})),
+                    None => match not_answering(&e, None) {
+                        Some(r) => {
+                            eprintln!("{path} failed: {e:#}");
+                            r
+                        }
+                        None => reply(StatusCode::BAD_REQUEST, json!({"error": format!("{e:#}")})),
+                    },
                 },
             },
         );
@@ -11242,7 +11692,10 @@ async fn handle(
     if local_usage_route {
         let who = who.expect("public port");
         let store = state.store.read().unwrap().clone();
-        let refused = |e: &str| reply(StatusCode::FORBIDDEN, json!({"error": e}));
+        let refused = |e: &str| {
+            crate::local_usage::log_refused(scope.org_name().unwrap_or_default(), &who, e);
+            reply(StatusCode::FORBIDDEN, json!({"error": e}))
+        };
         // A person's usage is their org's, whichever of its teams their client reads.
         let scope = match &scope {
             Scope::Org | Scope::NamedOrg(_) => scope.clone(),
@@ -11300,18 +11753,38 @@ async fn handle(
             };
             return Ok(reply(
                 StatusCode::OK,
-                // `by_agent`: a kind of work and a skill may name the agent they were in.
-                json!({"local_usage": true, "repos": repos.of(&who), "by_agent": true}),
+                // `by_agent`: a kind of work and a skill may name the agent they were in. `failures`: a machine that
+                // can't work its totals out may say so.
+                json!({"local_usage": true, "repos": repos.of(&who), "by_agent": true, "failures": true}),
             ));
+        }
+        if !args["failed"].is_null() {
+            return Ok(match crate::local_usage::failed(&who, &args) {
+                Ok(()) => reply(StatusCode::OK, json!({"local_usage": true})),
+                Err(e) => {
+                    crate::local_usage::log_refused(org, &who, &format!("{e}"));
+                    reply(StatusCode::BAD_REQUEST, json!({"error": format!("{e}")}))
+                }
+            });
         }
         return Ok(
             match crate::local_usage::keep(&store, &scope, &who, &args).await {
                 Ok(days) => reply(StatusCode::OK, json!({"local_usage": true, "days": days})),
                 Err(e) => match e.downcast_ref::<crate::local_usage::Refused>() {
-                    Some(r) => reply(StatusCode::BAD_REQUEST, json!({"error": r.0})),
+                    Some(r) => {
+                        crate::local_usage::log_refused(org, &who, &r.0);
+                        reply(StatusCode::BAD_REQUEST, json!({"error": r.0}))
+                    }
                     None => {
                         eprintln!("usage/local failed: {e:#}");
-                        crate::report::failure("usage_local", &e);
+                        // Its memory was deleted or cleared meanwhile, or that couldn't be told: no failure of the
+                        // server's, answered 403 or 503 ([`crate::retry::watching`]). The client sends it again
+                        // after either.
+                        let refused = crate::retry::refused_for_good(&e).is_some()
+                            || crate::retry::send_again(&e).is_some();
+                        if !refused {
+                            crate::report::failure("usage_local", &e);
+                        }
                         reply(
                             StatusCode::INTERNAL_SERVER_ERROR,
                             json!({"error": "usage couldn't be kept"}),
@@ -11471,6 +11944,7 @@ async fn handle(
                 "/turns/sessions" => {
                     turns::sessions(&store, &session, reader.as_ref(), &args).await
                 }
+                "/turns/resume" => turns::resume(&store, &session, reader.as_ref(), &args).await,
                 _ => turns::read(&store, &session, reader.as_ref(), &args).await,
             }
         }
@@ -12472,10 +12946,12 @@ async fn handle(
             Err(e) => {
                 // Details stay in the service log; callers get a generic message.
                 eprintln!("search failed for {user}: {e:#}");
-                reply(
-                    StatusCode::BAD_REQUEST,
-                    json!({"error": "bad request or search failed"}),
-                )
+                not_answering(&e, None).unwrap_or_else(|| {
+                    reply(
+                        StatusCode::BAD_REQUEST,
+                        json!({"error": "bad request or search failed"}),
+                    )
+                })
             }
         },
     )
@@ -12990,6 +13466,7 @@ const PERSONAL_KEY_ROUTES: &[&str] = &[
     "/usage/local",
     "/turns/search",
     "/turns/read",
+    "/turns/resume",
     "/advice",
     "/runs",
     "/runs/reward",
@@ -13196,12 +13673,14 @@ async fn skill_review_op(
             v["versions"] = json!(rs::versions(session, store, &reader, &s).await?);
             v["proposal"] = p.unwrap_or(Value::Null);
             v["may_review"] = json!(may_review);
+            v["may_approve"] = json!(may_review);
             if s.origin == rs::Origin::Imported {
                 let me = crate::auth::norm_id(who.user());
                 let by = rs::importer(session, store, &s).await?;
                 let identified = by.as_deref().is_some_and(crate::auth::is_user_id);
                 let mine = by.map(|u| crate::auth::norm_id(&u)) == Some(me);
                 v["may_delete"] = json!(!as_admin && (may_review || mine));
+                v["may_approve"] = json!(!as_admin && (may_review || (identified && mine)));
                 // Who reads it, and whether this reader may change that (by importing it again): its importer.
                 v["share"] = json!(rs::shared_with(session, &s));
                 v["readers"] = json!(rs::readers(session, &s));
@@ -13378,18 +13857,41 @@ async fn skill_review_op(
             crate::kept_answers::changed(&scope.namespace(), "a skill's revision undone");
             Ok(json!({"proposal": p}))
         }
-        "approve" => {
-            if !may_review {
-                return Err(bad("a revision is approved by the memory's admins"));
-            }
+        // A person decides on a waiting revision: approves it, edits its text first, or rejects it. The
+        // memory's admins, and whoever imported the skill (they may import any text of it anyway).
+        "approve" | "edit" | "reject" => {
             let s = one().await?;
-            let p = rs::approve(store, scope, who, &s).await.map_err(refused)?;
-            // The Skills lists (kept answers) show it approved at once.
-            crate::kept_answers::changed(&scope.namespace(), "a skill's pull request approved");
+            let mine = s.origin == rs::Origin::Imported
+                && rs::importer(session, store, &s).await?.is_some_and(|by| {
+                    crate::auth::is_user_id(&by)
+                        && crate::auth::norm_id(&by) == crate::auth::norm_id(who.user())
+                });
+            if !may_review && !mine {
+                return Err(bad(
+                    "a revision is decided by the memory's admins, or whoever imported the skill",
+                ));
+            }
+            // The revision they saw. An approval by name alone (`admin skills approve`) is of the newest.
+            let at = args["at"].as_i64();
+            let p = match (op, at, args["text"].as_str()) {
+                ("approve", at, _) => rs::approve(store, scope, who, &s, at).await,
+                ("edit", Some(at), Some(text)) => {
+                    crate::skill_dream::edit(store, scope, &s, at, text).await
+                }
+                ("reject", Some(at), _) => crate::skill_dream::reject(store, scope, &s, at).await,
+                _ => {
+                    return Err(bad(
+                        "edit and reject take at, the revision's proposed_at, and edit its text, the whole SKILL.md",
+                    ));
+                }
+            }
+            .map_err(refused)?;
+            // The Skills lists (kept answers) show it at once.
+            crate::kept_answers::changed(&scope.namespace(), "a skill's revision decided");
             Ok(json!({"proposal": p}))
         }
         op => Err(bad(&format!(
-            "op is list, get, review, approve, undo, import, from_repo, imported, delete, retire_copy or merge_copy, not {op:?}"
+            "op is list, get, review, approve, edit, reject, undo, import, from_repo, imported, delete, retire_copy or merge_copy, not {op:?}"
         ))),
     }
 }
@@ -14227,6 +14729,7 @@ const LOCAL_USER_ROUTES: &[&str] = &[
     "/turns/sessions",
     "/turns/search",
     "/turns/read",
+    "/turns/resume",
     "/advice",
     "/runs",
     "/runs/reward",
@@ -14448,6 +14951,9 @@ const LOCAL_ADMIN_OPS: &[&str] = &[
     "check_conflicts",
     "list_conflicts",
     "resolve_conflict",
+    "list_resolutions",
+    "reopen_conflict",
+    "share_note",
     "dream_decisions",
     "undo_dream_decision",
     "dismiss_dream_decision",
@@ -14455,6 +14961,7 @@ const LOCAL_ADMIN_OPS: &[&str] = &[
     "dream_now",
     "forget_user",
     "forget_source",
+    "session_delete",
     "forget_repo_seeds",
     "export_org",
     "purge_retracted",
@@ -14829,7 +15336,7 @@ async fn directory_change(
     body: &[u8],
 ) -> Result<Value> {
     use crate::people::directory::{
-        Actor, Change, Directory, Invalid, Refused, apply, apply_or_leave, plan, teams_left_out,
+        Actor, Change, Directory, Invalid, Refused, apply, apply_or_leave, left_out, plan,
     };
     // A server that identifies no one manages nothing, but for `serve --local`'s caller, the admin of its org.
     if state.fixed() && via.local_admin.is_none() {
@@ -15044,7 +15551,7 @@ async fn directory_change(
             .await
             .map_err(|e| match e.is::<Invalid>() {
                 true => e,
-                false => Refused(format!("{e:#}")).into(),
+                false => refusal(e),
             });
     }
     if matches!(
@@ -15062,6 +15569,9 @@ async fn directory_change(
                 | "check_conflicts"
                 | "list_conflicts"
                 | "resolve_conflict"
+                | "list_resolutions"
+                | "reopen_conflict"
+                | "share_note"
         )
     ) {
         // A malformed request stays one (400); anything else is refused (403) with its reason.
@@ -15069,7 +15579,7 @@ async fn directory_change(
             .await
             .map_err(|e| match e.is::<Invalid>() {
                 true => e,
-                false => Refused(format!("{e:#}")).into(),
+                false => refusal(e),
             });
     }
     if req["op"] == "set_schema" {
@@ -15197,7 +15707,7 @@ async fn directory_change(
             store
                 .set_schema(&scope, MAIN, who.user(), &schema, false)
                 .await
-                .map_err(|e| Refused(format!("{e:#}")))?;
+                .map_err(refusal)?;
         }
         let mut change = format!(
             "{org} memory uses schema {} v{}",
@@ -15761,11 +16271,29 @@ async fn directory_change(
                 "conversation: {} read their own {id} in {scope}",
                 who.user()
             );
-            session_reads::audit_conversation(state, &dir, who, via, org, &scope, &log, id);
-            if req["full"] == true {
+            // Asked for its chain alone: where its work went, and none of the session's own record.
+            let chain_only = req["chain"] == true && req["full"] != true;
+            if chain_only {
+                v = json!({"id": id});
+            } else {
+                session_reads::audit_conversation(state, &dir, who, via, org, &scope, &log, id);
+            }
+            if req["full"] == true || req["chain"] == true {
                 let from = req["from"].as_u64().unwrap_or(0);
                 full_transcript(
-                    state, &store, &dir, who, via, org, &scope, &log, id, from, &mut v,
+                    state,
+                    &store,
+                    &dir,
+                    who,
+                    via,
+                    org,
+                    &scope,
+                    &log,
+                    id,
+                    (req["full"] == true).then_some(from),
+                    req["chain"] == true,
+                    &req["member"],
+                    &mut v,
                 )
                 .await?;
             }
@@ -15835,12 +16363,30 @@ async fn directory_change(
                 return Err(Refused(format!("no entry {id:?} in {scope}'s answer log")).into());
             };
             eprintln!("conversation: {} read {id} in {scope}", who.user());
-            session_reads::audit_conversation(state, &dir, who, via, org, &scope, &log, id);
-            if req["full"] == true {
+            // Asked for its chain alone: where its work went, and none of the session's own record.
+            let chain_only = req["chain"] == true && req["full"] != true;
+            if chain_only {
+                v = json!({"id": id});
+            } else {
+                session_reads::audit_conversation(state, &dir, who, via, org, &scope, &log, id);
+            }
+            if req["full"] == true || req["chain"] == true {
                 let from = req["from"].as_u64().unwrap_or(0);
                 let dir = Directory::load(&store).await?;
                 full_transcript(
-                    state, &store, &dir, who, via, org, &scope, &log, id, from, &mut v,
+                    state,
+                    &store,
+                    &dir,
+                    who,
+                    via,
+                    org,
+                    &scope,
+                    &log,
+                    id,
+                    (req["full"] == true).then_some(from),
+                    req["chain"] == true,
+                    &req["member"],
+                    &mut v,
                 )
                 .await?;
             }
@@ -16167,10 +16713,7 @@ async fn directory_change(
             return Err(Invalid("branch must name a branch other than main".into()).into());
         }
         if req["op"] == "branch_diff" {
-            let d = store
-                .branch_diff(&scope, branch)
-                .await
-                .map_err(|e| Refused(format!("{e:#}")))?;
+            let d = store.branch_diff(&scope, branch).await.map_err(refusal)?;
             // Each conflict's values on both sides, those the admin may read: what the key's owner decides between.
             let values: Vec<Value> = store
                 .conflict_values(&scope, branch, &as_member(who, org))
@@ -16206,7 +16749,7 @@ async fn directory_change(
         let commit = store
             .merge_resolving(&scope, branch, who.user(), &keep)
             .await
-            .map_err(|e| Refused(format!("{e:#}")))?;
+            .map_err(refusal)?;
         eprintln!(
             "merge: {} merged {branch:?} into main of {scope}, resolving {} conflict(s)",
             who.user(),
@@ -16332,7 +16875,16 @@ async fn directory_change(
         let dir = Directory::load(&store).await?;
         let ratifying = req["op"] == "ratify_advice";
         let verb = if ratifying { "ratify" } else { "hold" };
-        if !superuser && !dir.is_admin(who.user(), via, org) {
+        // A person ratifies what their own sessions taught, where the org lets its people decide between themselves
+        // (`crate::advice::check_taught`, below): never holds or releases a note, nor withdraws a ratification.
+        let member = !superuser && !dir.is_admin(who.user(), via, org);
+        let teaches = ratifying
+            && req["ratify"].as_bool() != Some(false)
+            && req["acl"].is_null()
+            && dir.member_decisions(org)
+            && via.person
+            && via.key.is_none();
+        if member && !teaches {
             return Err(Refused(format!(
                 "{} may not {verb} advice in org {org} (only its admins may)",
                 who.user()
@@ -16344,8 +16896,18 @@ async fn directory_change(
             Some(t) => dir
                 .resolve(who.user(), via, Some(org), Some(t))
                 .map_err(|e| Refused(format!("{e:#}")))?,
+            None if member => dir
+                .resolve(who.user(), via, Some(org), None)
+                .map_err(|e| Refused(format!("{e:#}")))?,
             None => Scope::org(org).map_err(|e| Invalid(e.to_string()))?,
         };
+        if member && dir.reads_only(who.user(), via, &scope) {
+            return Err(Refused(format!(
+                "{} only reads: they are a viewer of org {org}",
+                who.user()
+            ))
+            .into());
+        }
         let keys: std::collections::BTreeSet<String> = serde_json::from_value(req["keys"].clone())
             .ok()
             .filter(|k: &std::collections::BTreeSet<String>| !k.is_empty())
@@ -16362,6 +16924,14 @@ async fn directory_change(
                 "{org} is served by its own cell: select it (?org={org} or x-memstore-org) to {verb} its advice"
             ))
             .into());
+        }
+        if member {
+            crate::advice::check_taught(&store, &scope, &acl, &keys, who.user())
+                .await
+                .map_err(|e| match e.downcast_ref::<crate::extract::Refused>() {
+                    Some(r) => Refused(r.to_string()).into(),
+                    None => e,
+                })?;
         }
         // Not the server doing the background writing (a serving pod, whose cell's worker writes): checked here, so a
         // key with no note is refused now, and queued for the writer (`crate::advice_requests`).
@@ -16386,6 +16956,7 @@ async fn directory_change(
                 force: false,
                 note: None,
                 own: false,
+                member,
             };
             let id = crate::advice_requests::queue(&store, &scope, &r).await?;
             let doing = match (ratifying, if ratifying { ratify } else { hold }) {
@@ -16417,7 +16988,7 @@ async fn directory_change(
         };
         if ratifying {
             let ratified =
-                crate::advice::ratify(&state.writing_store(), &scope, &acl, &keys, ratify)
+                crate::advice::ratify(&state.writing_store(), &scope, &acl, &keys, ratify, member)
                     .await
                     .map_err(refused)?;
             eprintln!(
@@ -16568,6 +17139,7 @@ async fn directory_change(
                 force: false,
                 note: Some(note),
                 own: true,
+                member: false,
             };
             let id = crate::advice_requests::queue(&store, &scope, &r).await?;
             return Ok(json!({"org": org, "scope": scope.to_string(), "queued": id,
@@ -16692,6 +17264,7 @@ async fn directory_change(
                 force: false,
                 note: Some(note),
                 own: false,
+                member: false,
             };
             let id = crate::advice_requests::queue(&store, &scope, &r).await?;
             eprintln!(
@@ -16747,7 +17320,7 @@ async fn directory_change(
             .await
             .map_err(|e| match crate::limits::LimitReached::of(&e) {
                 Some(_) => e,
-                None => Refused(format!("{e:#}")).into(),
+                None => refusal(e),
             });
     }
     if req["op"] == "learn_advice" {
@@ -16816,6 +17389,7 @@ async fn directory_change(
                 force,
                 note: None,
                 own: false,
+                member: false,
             };
             let id = crate::advice_requests::queue(&store, &scope, &r).await?;
             eprintln!(
@@ -16962,20 +17536,15 @@ async fn directory_change(
                     "sessions held here couldn't be written before the clear: nothing cleared",
                 )?;
             }
-            let done = crate::offboard::clear_org(&store, &actor, &org, confirm.as_deref()).await;
+            let clear = crate::offboard::clear_org(&store, &actor, &org, confirm.as_deref()).await;
             // Not held through the training log's purge below: the store is replaced, and its caches go with it.
             drop(store);
             // Nothing of what was there is served from this server's caches, nor kept in the training log: also
-            // after a clear that stopped partway (run again, it finishes). Not after a refusal, which changed nothing.
-            let refused = done.as_ref().err().is_some_and(|e| {
-                e.downcast_ref::<crate::people::directory::Invalid>()
-                    .is_some()
-                    || e.downcast_ref::<crate::people::directory::Refused>()
-                        .is_some()
-            });
-            if superuser && !refused {
+            // after a clear that stopped partway (run again, it finishes). One that never began changed nothing.
+            if clear.begun {
                 after_org_delete(&state, &org).await;
             }
+            let done = clear.done;
             match &done {
                 Ok(v) => eprintln!("clear_org {org}: done: {v}"),
                 Err(e) => eprintln!("clear_org {org}: failed: {e:#}"),
@@ -16989,6 +17558,18 @@ async fn directory_change(
     }
     if req["op"] == "retract_facts" {
         return fact_retract::handle(state, &store, via, &req).await;
+    }
+    if req["op"] == "session_delete" {
+        // A delete waits its turn behind a busy memory's other writes, for minutes at worst: it runs on its own, so
+        // a caller that stops waiting (a client's timeout, a closed page) never leaves a session half deleted.
+        let (state, who, via) = (state.clone(), who.clone(), via.clone());
+        let deleting = crate::log_org::spawn(async move {
+            session_delete::handle(&state, &store, &who, &via, superuser, &req).await
+        });
+        return deleting
+            .await
+            .map_err(crate::crash::stopped)
+            .context("the delete stopped")?;
     }
     if req["op"] == "forget_source" {
         // An import undone, or agents' notes and sessions' records by their exact sources: an org's admins in their
@@ -17192,9 +17773,6 @@ async fn directory_change(
         Some("delete_org") => req["org"].as_str().map(String::from),
         _ => None,
     };
-    if deleting.is_some() && req["dry_run"] != true {
-        before_org_delete(state, &store).await;
-    }
     let mut change: Change = match serde_json::from_value(req.clone()) {
         Ok(change) => change,
         // The operator and the named org's admins hear what is wrong with it; anyone else is refused, as
@@ -17306,15 +17884,15 @@ async fn directory_change(
             );
         }
     }
-    // The teams an import leaves for the next one.
-    let mut left = Default::default();
+    // What an import leaves for the next one.
+    let mut left = crate::people::directory::LeftOut::default();
     let events = if dry_run {
         let dir = Directory::load(&store).await?;
         let events = match plan(&dir, &actor, &change) {
             Ok(events) => events,
             Err(e) => return Err(crate::team_purge::explained(&store, e).await),
         };
-        left = teams_left_out(&dir, &change);
+        left = left_out(&dir, &change);
         events
     } else if let Some(org) = &deleting {
         // In a task of its own, as `DELETE /tenants/{id}`'s: an org's purge paced to the catalog's update rate
@@ -17322,6 +17900,8 @@ async fn directory_change(
         // each retry stopping in its turn. This server's caches of the org go even when the purge stops.
         // One at a time: a caller asking again while it runs here is told so, not given a second purge. Only a
         // caller who may delete the org hears it is under way (`apply` checks again, inside its CAS).
+        // Everything after that check is the task's, this server's audit rows written first too: from there on the
+        // delete no longer needs its caller.
         plan(&Directory::load(&store).await?, &actor, &change)?;
         if !ORGS_DELETING.lock().unwrap().insert(org.clone()) {
             let msg =
@@ -17338,6 +17918,7 @@ async fn directory_change(
         );
         crate::log_org::spawn(async move {
             let _held = held;
+            before_org_delete(&st, &store).await;
             let done = apply(&store, &actor, &change).await;
             after_org_delete(&st, &org).await;
             done
@@ -17346,8 +17927,8 @@ async fn directory_change(
         .map_err(crate::crash::stopped)
         .unwrap_or_else(|e| Err(anyhow::anyhow!("the delete stopped: {e}")))?
     } else {
-        let (events, not_made) = apply_or_leave(&store, &actor, &change).await?;
-        left = not_made;
+        let (events, waits) = apply_or_leave(&store, &actor, &change).await?;
+        left = waits;
         events
     };
     if !dry_run {
@@ -17399,11 +17980,10 @@ async fn directory_change(
         said[crate::offboard::FOLDER_NOT_CHECKED] = json!(why);
     }
     if !left.is_empty() {
-        let why = crate::team_purge::left_out_why(&store).await;
-        said["left_out"] = left
-            .iter()
-            .map(|t| json!({"team": t, "why": why}))
-            .collect();
+        for since in left.people.values().filter(|_| !dry_run) {
+            crate::people::directory::StillForgetting::log(change.org(), *since);
+        }
+        said["left_out"] = left.said(&store).await.into();
     }
     Ok(said)
 }
@@ -18165,7 +18745,7 @@ fn telemetry_state(state: &State) -> Result<crate::telemetry::Envelope> {
     })
 }
 
-/// The inventory payload this server would send now (`crate::telemetry::inventory`), counting it
+/// The inventory payload this server would send now (`crate::telemetry::holdings`), counting it
 /// only when none was counted yet: the count reads every scope's episode sources.
 async fn latest_inventory(state: &State) -> Result<crate::telemetry::Envelope> {
     if let Some(e) = state.inventory.lock().unwrap().clone() {
@@ -18180,7 +18760,12 @@ async fn latest_inventory(state: &State) -> Result<crate::telemetry::Envelope> {
 async fn telemetry_inventory(state: &State) -> Result<crate::telemetry::Envelope> {
     use crate::telemetry::{CONTRACT, DeploymentId, Envelope, Payload};
     let store = state.store.read().unwrap().clone();
-    let (inventory, by_org) = crate::telemetry::holdings(&store).await?;
+    let mut counted = reports::counted(state).await;
+    let last = counted.clone();
+    let (inventory, by_org) = crate::telemetry::holdings(&store, &mut counted).await?;
+    if counted != last {
+        reports::keep_counted(state, &counted).await;
+    }
     crate::usage::METER.gauges(by_org);
     Ok(Envelope {
         contract: CONTRACT,
@@ -18355,7 +18940,9 @@ async fn full_transcript(
     scope: &Scope,
     log: &[Arc<crate::qa_log::Logged>],
     id: &str,
-    from: u64,
+    from: Option<u64>,
+    with_chain: bool,
+    member: &Value,
     v: &mut Value,
 ) -> Result<()> {
     use crate::people::directory::user_id;
@@ -18373,6 +18960,38 @@ async fn full_transcript(
     let Some((harness, session)) = crate::transcripts::of_session(l) else {
         v["full_transcript_why"] =
             json!("the session names no conversation of a harness whose transcripts are kept");
+        return Ok(());
+    };
+    // The chain its work was carried along, where it was (`chain`): the same reader, the same author's sessions
+    // alone, and no text; asked for alone with `chain` (no `from`). `member` reads another session of that chain in
+    // place of this one, and no other.
+    let asked = (member["app"].as_str(), member["session_id"].as_str());
+    // Followed only where asked for: a plain read of the session's own transcript reads nothing more.
+    let chain = match with_chain || asked.0.is_some() {
+        true => crate::transcripts::chain(store, scope, log, &l.asker, harness, session).await?,
+        false => None,
+    };
+    let (harness, session) = match asked {
+        (Some(app), Some(sid)) => {
+            let of_it = chain
+                .as_ref()
+                .and_then(|c| c.value["members"].as_array())
+                .is_some_and(|m| m.iter().any(|m| m["app"] == app && m["session_id"] == sid));
+            if !of_it {
+                v["full_transcript_why"] =
+                    json!("that session isn't of this one's chain of resumed sessions");
+                return Ok(());
+            }
+            (app, sid)
+        }
+        _ => (harness, session),
+    };
+    if let Some(c) = chain.filter(|_| with_chain) {
+        let route = crate::audit::TRANSCRIPT_READS[1];
+        audit_transcripts(state, dir, who, via, org, scope, route, &c);
+        v["chain"] = c.value;
+    }
+    let Some(from) = from else {
         return Ok(());
     };
     match crate::transcripts::read(store, scope, Some(&l.asker), harness, session, from).await? {
@@ -18672,10 +19291,19 @@ fn episode_kinds(v: &Value) -> std::result::Result<Vec<&'static str>, String> {
         .collect()
 }
 
-/// The part of a passage's text that best matches `query`, at most [`PASSAGE_CHARS`]: a whole thread or call kept as
-/// JSON reads as its lines (`[0] Dana Reyes: …`).
-fn passage_text(reads: &Reads, p: &search::passages::PassageHit, query: &str) -> String {
-    let text = reads
+/// The part of a passage's text ([`passage_lines`]) that best matches `query`, at most [`PASSAGE_CHARS`].
+fn passage_text(text: &str, query: &str) -> String {
+    // A whole episode (a call, a long thread, a session) is longer than any chunk: what matched may be a few places
+    // in it, so the reader is shown up to three of them rather than one.
+    if text.chars().count() > LONG_PASSAGE_CHARS {
+        return best_windows(text, query, PASSAGE_CHARS * 2 / 3, 3);
+    }
+    best_window(text, query, PASSAGE_CHARS)
+}
+
+/// A passage's text as a person reads it: a whole thread or call kept as JSON, as its lines (`[0] Dana Reyes: …`).
+fn passage_lines(reads: &Reads, p: &search::passages::PassageHit) -> String {
+    reads
         .episode_type(&p.passage.episode_id)
         .and_then(|k| crate::episode_types::by_name(k).ok())
         .filter(|_| p.passage.text.trim_start().starts_with('{'))
@@ -18684,18 +19312,104 @@ fn passage_text(reads: &Reads, p: &search::passages::PassageHit, query: &str) ->
             t.units(&ep).ok()
         })
         .map(|u| crate::episode_types::render(&u))
-        .unwrap_or_else(|| p.passage.text.clone());
-    // A whole episode (a call, a long thread, a session) is longer than any chunk: what matched may be a few places
-    // in it, so the reader is shown up to three of them rather than one.
-    if text.chars().count() > LONG_PASSAGE_CHARS {
-        return best_windows(&text, query, PASSAGE_CHARS * 2 / 3, 3);
-    }
-    best_window(&text, query, PASSAGE_CHARS)
+        .unwrap_or_else(|| p.passage.text.clone())
 }
 
 /// A passage this long (characters) is a whole episode rather than a chunk of one (chunks are about 1,500 bytes):
 /// [`passage_text`] shows several windows of it.
 const LONG_PASSAGE_CHARS: usize = 3_000;
+
+/// What `search_memory`'s text answer shows of an episode where it has the room (`cards`): most notes come whole, as
+/// the words a query matches and the answer are often in different parts of one.
+#[derive(Clone, Debug)]
+struct Fuller {
+    text: String,
+    /// How many characters the whole text has, where `text` is parts of it.
+    cut_from: Option<usize>,
+}
+
+/// The most characters of an episode [`Fuller`] holds, and how many parts of a longer one.
+const FULLER_CHARS: usize = 1_500;
+const FULLER_PARTS: usize = 3;
+
+impl Fuller {
+    /// `text` whole, or of a long one the parts that hold the most of the query's informative terms and then those
+    /// nearest the best of them, in the order they come in it, those apart joined by ` … `. Parts are windows that step
+    /// by half their length, and the last ends where `text` does: stepping alone can stop short of its last lines.
+    fn of(text: &str, query: &str) -> Self {
+        let chars: Vec<char> = text.chars().collect();
+        if chars.len() <= FULLER_CHARS {
+            return Self {
+                text: text.to_string(),
+                cut_from: None,
+            };
+        }
+        let n = FULLER_CHARS / FULLER_PARTS;
+        let terms: Vec<String> = search::terms(query)
+            .into_iter()
+            .filter(|t| search::informative(t))
+            .collect();
+        let hits = |start: usize| {
+            let w = chars[start..start + n]
+                .iter()
+                .collect::<String>()
+                .to_lowercase();
+            terms
+                .iter()
+                .map(|t| w.matches(t.as_str()).count())
+                .sum::<usize>()
+        };
+        let last = chars.len() - n;
+        let windows: Vec<(usize, usize)> = (0..last)
+            .step_by(n / 2)
+            .chain([last])
+            .map(|start| (hits(start), start))
+            .collect();
+        let mut picked: Vec<usize> = vec![];
+        let pick = |picked: &mut Vec<usize>, start: usize| {
+            let free = picked.len() < FULLER_PARTS && picked.iter().all(|p| p.abs_diff(start) >= n);
+            if free {
+                picked.push(start);
+            }
+            free
+        };
+        // Most hits first; among equals, the earlier.
+        let mut best: Vec<usize> = (0..windows.len()).filter(|&i| windows[i].0 > 0).collect();
+        best.sort_by_key(|&i| (std::cmp::Reverse(windows[i].0), i));
+        for i in best {
+            let (held, start) = windows[i];
+            // Where the next one, half over this one, holds as many, they are in its first half, and what is said of
+            // them follows: the next one, then.
+            let next = windows.get(i + 1).filter(|w| w.0 == held).map(|w| w.1);
+            if !next.is_some_and(|next| pick(&mut picked, next)) {
+                pick(&mut picked, start);
+            }
+        }
+        if picked.is_empty() {
+            picked.push(0);
+        }
+        let from = picked[0];
+        let mut near: Vec<usize> = windows.iter().map(|w| w.1).collect();
+        near.sort_by_key(|s| s.abs_diff(from));
+        for start in near {
+            pick(&mut picked, start);
+        }
+        picked.sort_unstable();
+        let mut out = String::new();
+        let mut end = None;
+        for s in picked {
+            if end.is_some_and(|e| e < s) {
+                out.push_str(" … ");
+            }
+            out.extend(&chars[s..s + n]);
+            end = Some(s + n);
+        }
+        Self {
+            text: out,
+            cut_from: Some(chars.len()),
+        }
+    }
+}
 
 /// Up to `k` windows of `n` characters of `body` (longer than `n`) holding the most of the query's informative
 /// terms, apart from each other, in the order they come in `body` and joined by ` … `; the first `n` characters
@@ -19284,7 +19998,7 @@ async fn facts(
         let rank = fact_search::rank(&reads, store, &plan).await;
         (named, rank)
     };
-    let (named, rank) = match begun.as_mut() {
+    let (mut named, rank) = match begun.as_mut() {
         Ok(hybrid) => match futures::future::select(std::pin::pin!(ahead), hybrid).await {
             futures::future::Either::Left((ahead, _)) => ahead,
             futures::future::Either::Right(((), ahead)) => ahead.await,
@@ -19298,7 +20012,7 @@ async fn facts(
     let (gathered, mut items) = {
         // A pull request or ticket the query names: source text searches by its title (`universal::About`). A search
         // begun above can't have named one.
-        let about = universal::About::of(&named);
+        let about = universal::About::of(&named, query);
         let hybrid: futures::future::BoxFuture<'_, Vec<universal::Item>> = match begun {
             Ok(mut hybrid) => Box::pin(async move {
                 (&mut hybrid).await;
@@ -19309,7 +20023,7 @@ async fn facts(
             Err(hybrid) => hybrid(about),
         };
         let (found, mut items) =
-            universal::lists(&reads, store, who, &plan, rank, &named, hybrid, facts).await?;
+            universal::lists(&reads, store, who, &plan, rank, &mut named, hybrid, facts).await?;
         crate::phases::mark("hybrid and graph lists");
         universal::cut(&reads, query, &found, &mut items);
         if !first {
@@ -19532,9 +20246,11 @@ async fn facts(
         {
             if !snippets.contains_key(src.as_str()) && snippets.len() < SNIPPET_EPISODES {
                 // the reader's own access applies: an episode they can't see gives no text
-                let body = reads.episode_body(store, who, src).await?;
-                let text = body
-                    .map(|(_, b)| best_window(&String::from_utf8_lossy(&b), query, snippet_chars));
+                let ids = [src.to_string()];
+                let mut read = reads.episodes_to_answer(store, who, &ids).await?;
+                let text = read.remove(src.as_str()).map(|(_, ep)| {
+                    best_window(&String::from_utf8_lossy(&ep.body), query, snippet_chars)
+                });
                 snippets.insert(src.to_string(), text);
             }
             if let Some(Some(t)) = snippets.get(src.as_str()) {
@@ -19851,6 +20567,7 @@ async fn mcp(
             }
             if turns::reader(state, session, who, via).is_some() {
                 tools.as_array_mut().unwrap().push(turns::tool());
+                tools.as_array_mut().unwrap().push(turns::resume_tool());
             }
             // Skills compiled from the scope's documents (`crate::compile`), and their AIP graphs, those learned from
             // runs (`crate::advice`: a note is `advice/<category>/<situation>`), and those the team's admins imported
@@ -19973,9 +20690,26 @@ async fn mcp(
             crate::phases::mark("call");
             let name = req["params"]["name"].as_str().unwrap_or_default();
             let _running = crate::running::running(format!("tool {name}"));
+            // The Codex conversation an agent's own call is made in, and what a session it opens there is kept under.
+            let store = state.store.read().unwrap().clone();
+            let agent = match name {
+                "get_advice" | "start_session" | "end_session" => {
+                    match codex_agent(&store, scope, who, app, &req["params"]).await {
+                        Ok(a) => a,
+                        Err(e) => return ok(text(format!("{e:#}"), true)),
+                    }
+                }
+                _ => None,
+            };
             // The advice and session tools carry what a person typed: masked before anything reads it.
             let said = matches!(name, "get_advice" | "start_session" | "end_session").then(|| {
                 let mut a = said_redacted(req["params"]["arguments"].clone());
+                // Never `codex` alone, whatever the agent says: that is a session Codex's own hooks opened.
+                if let Some((_, label)) = &agent
+                    && a.is_object()
+                {
+                    a["harness"] = json!(label);
+                }
                 // A session an agent opens without naming its client is kept under the app the call came from.
                 if a.is_object()
                     && a["harness"].as_str().is_none_or(|h| h.trim().is_empty())
@@ -19999,9 +20733,41 @@ async fn mcp(
                     && let Some(o) = a.as_object_mut()
                 {
                     o.remove(CODEX_THREAD);
-                    if let Some(t) = codex_thread(&req["params"]) {
+                    if let Some((t, _)) = &agent {
                         o.insert(CODEX_THREAD.into(), json!(t));
                     }
+                }
+                // An agent's own start, where its host names the conversation on every call (ChatGPT:
+                // [`chatgpt_thread`]; Codex: [`codex_agent`]), is of that conversation: the session it has open there
+                // (Codex's hooks', where they run), not one more for each start the agent makes in it. A `thread` the
+                // call gave stands.
+                if name == "start_session" && !hook {
+                    // Which keys a host sends with a call, never their values: what tells whether it names its
+                    // conversation, and how.
+                    let keys: Vec<&str> = (req["params"]["_meta"].as_object())
+                        .map(|m| m.keys().map(String::as_str).take(16).collect())
+                        .unwrap_or_default();
+                    let keys: Vec<String> = (keys.iter())
+                        .map(|k| {
+                            k.chars()
+                                .filter(|c| c.is_ascii_graphic())
+                                .take(48)
+                                .collect()
+                        })
+                        .collect();
+                    eprintln!(
+                        "mcp start_session: app={app} meta keys: [{}]",
+                        keys.join(", ")
+                    );
+                }
+                if name == "start_session"
+                    && !hook
+                    && a["thread"].as_str().is_none_or(|t| t.trim().is_empty())
+                    && let Some(t) = (agent.as_ref().map(|(t, _)| t.clone()))
+                        .or_else(|| chatgpt_thread(&req["params"]))
+                    && let Some(o) = a.as_object_mut()
+                {
+                    o.insert("thread".into(), json!(t));
                 }
                 // When a session happened (a backfill of past sessions), what it used and its name are the hook
                 // client's to say: an agent's own end is dated when it ends, and says nothing of its cost or name.
@@ -20020,7 +20786,6 @@ async fn mcp(
                 a
             });
             let args = said.as_ref().unwrap_or(&req["params"]["arguments"]);
-            let store = state.store.read().unwrap().clone();
             if acting && !ACTING_TOOLS.contains(&name) {
                 eprintln!("mcp {name} refused for {}: acting for a member", who.user());
                 return ok(text(
@@ -20042,6 +20807,12 @@ async fn mcp(
                             Ok(s) => {
                                 on_branch = Reads::alone(s);
                                 (&on_branch, &on_branch)
+                            }
+                            Err(e) if crate::retry::is_transient(&e) => {
+                                eprintln!("mcp tool failed: {e:#}");
+                                let mut answer = text(crate::retry::NOT_ANSWERING.into(), true);
+                                answer["_meta"] = json!({"retry_after_secs": not_answering_secs(&e), "send_again": true});
+                                return ok(answer);
                             }
                             Err(e) => return ok(text(format!("{e:#}"), true)),
                         },
@@ -20425,6 +21196,16 @@ async fn mcp(
                         }),
                     }
                 }
+                turns::RESUME => {
+                    let reader = turns::reader(state, session, who, via);
+                    match turns::resume(&store, session, reader.as_ref(), args).await {
+                        Ok(v) => Ok(v["text"].as_str().unwrap_or_default().to_string()),
+                        Err(e) => Err(match e.downcast::<BadRequest>() {
+                            Ok(b) => ToolError(b.0).into(),
+                            Err(e) => e,
+                        }),
+                    }
+                }
                 "query_memory" => run_query(reads, &store, who, &args["query"]).await,
                 // For the memory browser page (an artifact calls them by name): never in DEFAULT_TOOLS, and
                 // `tools/list` doesn't offer them, so an agent in a run isn't handed a way to page the whole
@@ -20502,9 +21283,14 @@ async fn mcp(
                 }
                 "remember_memory" if writes == Writes::Inbox => remember(state, who, args).await,
                 "remember_memory" if writes == Writes::Scope => {
-                    match remember_for(state, who, args) {
+                    let rule = args["for"] == TEAM_RULE;
+                    let args = match rule {
+                        true => remember_rule(state, &store, scope, who, via, args).await,
+                        false => remember_for(state, who, args),
+                    };
+                    match args {
                         Err(e) => Err(e),
-                        Ok(args) => remember_here(state, &store, scope, who, &args).await,
+                        Ok(args) => remember_here(state, &store, scope, who, &args, rule).await,
                     }
                 }
                 "forget_memory" if !may_write => {
@@ -20749,8 +21535,11 @@ async fn mcp(
                             let same = match context {
                                 Some(c) if !crate::sessions::harness_own_request(c) => {
                                     let request = crate::sessions::request_of(c);
-                                    same_work_now(state, &store, scope, who, via, &id, request)
-                                        .await
+                                    same_work_now(
+                                        state, &store, scope, who, via, &id, request, None,
+                                    )
+                                    .lines()
+                                    .await
                                 }
                                 _ => vec![],
                             };
@@ -20773,10 +21562,20 @@ async fn mcp(
                     Err(ToolError(reads_only_why(who, via, None)).into())
                 }
                 "end_session" if writes == Writes::Scope => {
-                    end_session(state, &store, scope, who, via, args)
-                        .await
-                        .map(|v| v.to_string())
-                        .map_err(runs_error)
+                    // Codex's hooks end the session they opened, with the whole conversation: ended by the agent's
+                    // call first, theirs would be refused, and the conversation lost.
+                    let hooks = match &agent {
+                        Some((t, _)) => crate::sessions::hooks_have(&store, scope, who, t).await,
+                        None => Ok(false),
+                    };
+                    match hooks {
+                        Ok(false) => end_session(state, &store, scope, who, via, args)
+                            .await
+                            .map(|v| v.to_string())
+                            .map_err(runs_error),
+                        Ok(true) => Ok(HOOKS_END.into()),
+                        Err(e) => Err(e),
+                    }
                 }
                 "get_advice" => {
                     // Routed to the note of the repository the session runs in, when its hook said.
@@ -20829,7 +21628,7 @@ async fn mcp(
                 use crate::usage::Op;
                 let op = match name {
                     "search_memory" | "query_memory" | turns::TOOL => Some(Op::Search),
-                    "get_episode" | "get_entity" => Some(Op::Read),
+                    "get_episode" | "get_entity" | turns::RESUME => Some(Op::Read),
                     "remember_memory" => Some(Op::Turn),
                     "ask_memory" => Some(Op::Ask { byok: state.byok }),
                     _ => None,
@@ -20854,9 +21653,29 @@ async fn mcp(
                     answer["_meta"] = json!({"retry_after_secs": crate::retry::SEND_AGAIN_SECS, "send_again": true});
                     ok(answer)
                 }
-                Err(e) if format!("{e:#}").contains(crate::retry::FORGOTTEN) => {
+                Err(e) if name == "start_session" && crate::retry::is_swept(&e) => {
                     eprintln!("mcp tool failed: {e:#}");
-                    ok(text(crate::retry::FORGOTTEN.into(), true))
+                    let mut answer = text(crate::retry::unreadable(&e).into(), true);
+                    answer["_meta"] = json!({"retry_after_secs": crate::retry::SEND_AGAIN_SECS, "send_again": true});
+                    ok(answer)
+                }
+                Err(e) if let Some(why) = crate::retry::refused_for_good(&e) => {
+                    eprintln!("mcp tool failed: {e:#}");
+                    ok(text(why.into(), true))
+                }
+                // Neither a mistake of the caller's nor a limit: the storage failed. It says when to send it again, or the
+                // hooks drop the write.
+                Err(e)
+                    if e.downcast_ref::<ToolError>().is_none()
+                        && e.downcast_ref::<crate::workspace::CapReached>().is_none()
+                        && crate::limits::LimitReached::of(&e).is_none()
+                        && crate::retry::is_transient(&e) =>
+                {
+                    eprintln!("mcp tool failed: {e:#}");
+                    let mut answer = text(crate::retry::NOT_ANSWERING.into(), true);
+                    answer["_meta"] =
+                        json!({"retry_after_secs": not_answering_secs(&e), "send_again": true});
+                    ok(answer)
                 }
                 Err(e) => {
                     eprintln!("mcp tool failed: {e:#}");
@@ -21037,21 +21856,23 @@ fn article(word: &str) -> &'static str {
 /// and between them an agent looks up facts and their sources and remembers what it learns. Six tools leave an
 /// agent little to choose wrongly among; `record_run` stays callable for harnesses that record runs themselves.
 /// And `feedback_memory`, where the memory is written: whether a skill or a fact helped, which grades it.
-/// And `search_sessions`, for a person signed in as themselves: their own past sessions, word for word.
-const DEFAULT_TOOLS: [&str; 9] = [
+/// And `search_sessions`, for a person signed in as themselves: their own past sessions, word for word; and
+/// `resume_session`, which hands one of them on to the agent they open next.
+const DEFAULT_TOOLS: [&str; 10] = [
     "start_session",
     "get_advice",
     "end_session",
     "search_memory",
     "get_episode",
     turns::TOOL,
+    turns::RESUME,
     "remember_memory",
     "forget_memory",
     "feedback_memory",
 ];
 
 /// The routes that background loops step aside for ([`crate::priority`]), including all agent tools.
-const INTERACTIVE_ROUTES: [&str; 19] = [
+const INTERACTIVE_ROUTES: [&str; 20] = [
     "/mcp",
     "/mcp/hook",
     "/sessions",
@@ -21068,14 +21889,16 @@ const INTERACTIVE_ROUTES: [&str; 19] = [
     "/turns/sessions",
     "/turns/search",
     "/turns/read",
+    "/turns/resume",
     "/advice",
     "/search",
     "/episode",
 ];
 
 /// The mark each tool's call sets in a slow request's steps (`crate::phases`, which takes static names).
-const MCP_TOOL_MARKS: [(&str, &str); 19] = [
+const MCP_TOOL_MARKS: [(&str, &str); 20] = [
     (turns::TOOL, "tool search_sessions"),
+    (turns::RESUME, "tool resume_session"),
     ("search_memory", "tool search_memory"),
     ("get_episode", "tool get_episode"),
     ("query_memory", "tool query_memory"),
@@ -22202,7 +23025,7 @@ fn session_tools() -> Vec<Value> {
                 end_session.",
             "inputSchema": {"type": "object", "properties": {
                 "context": {"type": "string", "description": "The user's message word for word, as they typed it: not a summary of it or a description of them (\"User wants ...\")"},
-                "harness": {"type": "string", "description": "The client: claude-ai, chatgpt, copilot, ..."},
+                "harness": {"type": "string", "description": "The client: codex, chatgpt, claude-ai, copilot, ..."},
                 "thread": {"type": "string", "description": "The client's own id for this conversation, if it has one: the sessions one conversation is split into share it, so they read as one"},
                 "split": {"type": "string", "enum": ["train", "test"], "description": "Only for an eval harness: train (teaches advice by end_session's reward) or test (reads advice, teaches nothing)"},
                 "after": {"type": "string", "description": "When the user moved on to a different task in the same conversation: the session_id of the task before, which you ended with cut: true. Needs the same thread"},
@@ -22315,8 +23138,12 @@ async fn open_session(
     // A start naming a conversation the caller has a session open for (the agent's own start, where the hooks
     // opened one before their line reached it, or the hooks' start after the agent's) is that session: one
     // conversation is one session, recorded and read for facts once. Its advice is the next get_advice's.
+    // One start of a conversation at a time, until its session is held: two at once would each find none open.
+    let one = crate::sessions::starting(session.scope(), who, args).await;
     let (open, today) = crate::sessions::open_in_thread(store, session.scope(), who, args).await?;
     if let Some(l) = open {
+        drop(one);
+        let l = crate::sessions::taken_by_hooks(store, session.scope(), l, args);
         // A hook's start with the first prompt that finds the session already opened without one (the harness's
         // session-start hook, whose open in a copy reached the memory first: a program types its prompt at once) is
         // that prompt's lookup: otherwise the task's advice is never routed, and the prompt goes without it.
@@ -22346,6 +23173,7 @@ async fn open_session(
     // person's sessions of the day from the log as the thread's look read it.
     let l =
         crate::sessions::start(store, session.scope(), who, &acl, args, None, false, today).await?;
+    drop(one);
     crate::phases::mark("session opened");
     let context = args["context"].as_str().unwrap_or_default().trim();
     // Nothing for a request the harness made for itself ([`crate::sessions::harness_own_request`]); the request
@@ -22553,15 +23381,17 @@ async fn apply_advice_requests(st: &State, store: &Store, scope: &Scope) -> bool
                             r.keys
                         )
                     }),
-                "ratify" => crate::advice::ratify(store, scope, &r.acl, &r.keys, r.ratify)
-                    .await
-                    .map(|ratified| {
-                        format!(
-                            "{} {:?}; ratified now {ratified:?}",
-                            if r.ratify { "ratified" } else { "withdrew" },
-                            r.keys
-                        )
-                    }),
+                "ratify" => {
+                    crate::advice::ratify(store, scope, &r.acl, &r.keys, r.ratify, r.member)
+                        .await
+                        .map(|ratified| {
+                            format!(
+                                "{} {:?}; ratified now {ratified:?}",
+                                if r.ratify { "ratified" } else { "withdrew" },
+                                r.keys
+                            )
+                        })
+                }
                 "learn" => match crate::extract::Extractor::advice_from_env() {
                     Ok(Some(cx)) => {
                         // The org's (or team's) learning model, where the operator chose one.
@@ -23523,6 +24353,17 @@ async fn advise_tool(
     };
     let remembered = hook_first || owed;
     let question = args["question"].as_str().unwrap_or_default();
+    // The sessions running now on the same work as this ask ([`same_work_now`]): at what a task starts with (a hook's
+    // ask of each prompt the person types, an agent's ask with no moment, a first ask owed its notes), never at a
+    // step. Each session is told of another once. Looked for from here, alongside the advice, where the session is
+    // named; one this call opens, once it is.
+    let starts = remembered || (asks && lookup_moment(args) == "agent");
+    let mut same_work = match (starts && asked_task, id) {
+        (true, Some(sid)) => Some(same_work_now(
+            state, store, scope, who, via, sid, question, until,
+        )),
+        _ => None,
+    };
     // The notes that bear on the task, within what they may take, and which shared note each of the team's is.
     let read_notes = || async {
         let (_, notes, ids) = measure!(
@@ -23798,12 +24639,16 @@ async fn advise_tool(
     {
         crate::sessions::notes_at_start(scope, who, r, false);
     }
-    // The sessions running now on the same work as this ask ([`same_work_now`]): at what a task starts with (a hook's
-    // ask of each prompt the person types, an agent's ask with no moment, a first ask owed its notes), never at a
-    // step. Each session is told of another once.
-    let starts = remembered || (asks && lookup_moment(args) == "agent");
-    let same = match (starts && asked_task, resolved.as_deref().or(id)) {
-        (true, Some(sid)) => same_work_now(state, store, scope, who, via, sid, question).await,
+    // The sessions on the same work, looked for since the ask began where its id is the session's own; else (a session
+    // this call opened, or a harness's own name for one) from now, for the session it stands for.
+    let sid = resolved.as_deref().or(id);
+    let same = match (same_work.take(), starts && asked_task, sid) {
+        (Some(looking), _, Some(sid)) if Some(sid) == id => looking.lines().await,
+        (_, true, Some(sid)) => {
+            same_work_now(state, store, scope, who, via, sid, question, until)
+                .lines()
+                .await
+        }
         _ => vec![],
     };
     if let Some((notes, ids)) = notes {
@@ -23869,9 +24714,11 @@ async fn advise_tool(
 }
 
 /// The sessions running now on the same work as `who`'s session `id`, whose request is `request`, as its agent is
-/// told of them ([`crate::same_work::running`]): none where the caller isn't told of others here
-/// ([`told_of_others`]), or on a failure, which the log says.
-async fn same_work_now(
+/// told of them ([`crate::same_work::running`]), looked for from now in a task of its own: a hook's ask starts it
+/// alongside its advice, so the decisions model's question has what the hook's wait (`until`) leaves, not what the
+/// advice leaves of it. None where the caller isn't told of others here ([`told_of_others`]).
+#[allow(clippy::too_many_arguments)]
+fn same_work_now(
     state: &State,
     store: &Store,
     scope: &Scope,
@@ -23879,16 +24726,60 @@ async fn same_work_now(
     via: &SignIn,
     id: &str,
     request: &str,
-) -> Vec<String> {
+    until: Option<Instant>,
+) -> SameWork {
     if !told_of_others(state, via) || request.trim().is_empty() {
-        return vec![];
+        return SameWork(None);
     }
-    crate::same_work::running(store, scope, (who, told_of_own_only(state)), id, request)
-        .await
-        .unwrap_or_else(|e| {
-            eprintln!("same work: no check for session {id}: {e:#}");
-            vec![]
-        })
+    let own_only = told_of_own_only(state);
+    let (store, scope, who) = (store.clone(), scope.clone(), who.clone());
+    let (sid, request) = (id.to_string(), request.to_string());
+    let task = tokio::spawn(async move {
+        crate::same_work::running(&store, &scope, (&who, own_only), &sid, &request, until).await
+    });
+    SameWork(Some((id.to_string(), task)))
+}
+
+/// A look for the sessions on the same work, under way ([`same_work_now`]): stopped if its answer is never sent, so no
+/// session is remembered as told of one it wasn't.
+struct SameWork(
+    Option<(
+        String,
+        tokio::task::JoinHandle<Result<crate::same_work::Found>>,
+    )>,
+);
+
+impl SameWork {
+    /// Its lines, the agent remembered as told of them ([`crate::same_work::Found::tell`]): none on a failure, which
+    /// the log says.
+    async fn lines(mut self) -> Vec<String> {
+        let found = match self.0.as_mut() {
+            Some((_, task)) => task.await,
+            None => return vec![],
+        };
+        let Some((id, _)) = self.0.take() else {
+            return vec![];
+        };
+        match found {
+            Ok(Ok(found)) => found.tell(),
+            Ok(Err(e)) => {
+                eprintln!("same work: no check for session {id}: {e:#}");
+                vec![]
+            }
+            Err(e) => {
+                eprintln!("same work: the check for session {id} stopped: {e}");
+                vec![]
+            }
+        }
+    }
+}
+
+impl Drop for SameWork {
+    fn drop(&mut self) {
+        if let Some((_, task)) = &self.0 {
+            task.abort();
+        }
+    }
 }
 
 /// `text` with the sessions on the same work after it ([`same_work_now`]), where there are any: an agent's answer.
@@ -23971,6 +24862,7 @@ async fn get_advice_step(
                 args["harness"].as_str(),
                 // The conversation its hooks say they are in, else its own where it is opened by the conversation's id.
                 args["thread"].as_str().or(thread.filter(|t| *t == i)),
+                false,
                 false,
             )
             .await
@@ -24283,7 +25175,12 @@ async fn session_fire(
             answer,
         ))
         .await
-        .map_err(|e| crate::runs::Refused(format!("{e:#}")))?;
+        .map_err(
+            |e| match crate::retry::is_transient(&e) || storage_failed(&e) {
+                true => e,
+                false => crate::runs::Refused(format!("{e:#}")).into(),
+            },
+        )?;
         crate::phases::mark("answered");
         if !team.is_empty() {
             let runs = held_out || crate::sessions::holdout_runs(store, session.scope()).await;
@@ -24422,6 +25319,7 @@ async fn end_session(
         task,
         args["harness"].as_str(),
         args["thread"].as_str(),
+        ran.is_some(),
         backfill,
     )
     .await?;
@@ -24472,7 +25370,7 @@ async fn end_session(
 /// gave it, opened on its first step or its end, so a harness can use its own session id and skip start_session. A
 /// caller whose sessions can't be kept to it (a key) opens nothing, and is refused by the step as before. A session
 /// it opens takes the `harness` the call names, if any, marked backfilled when `backfill`
-/// ([`crate::sessions::BACKFILL`]). With what it read of the log, for the session's row to be read from
+/// ([`crate::sessions::BACKFILL`]); a `past` one had here before isn't opened. With what it read of the log, for the session's row to be read from
 /// ([`crate::sessions::find_in`]).
 #[allow(clippy::too_many_arguments)]
 async fn open_named(
@@ -24485,6 +25383,7 @@ async fn open_named(
     context: &str,
     harness: Option<&str>,
     thread: Option<&str>,
+    past: bool,
     backfill: bool,
 ) -> Result<(String, Option<crate::sessions::Read>)> {
     if !via.may_write() {
@@ -24503,7 +25402,7 @@ async fn open_named(
         .then(|| crate::sessions::recorded_harness(harness));
     let harness = marked.as_deref().or(harness);
     crate::sessions::open_named(
-        store, scope, who, &acl, id, context, harness, thread, backfill,
+        store, scope, who, &acl, id, context, harness, thread, past, backfill,
     )
     .await
     .map(|(id, read)| (id, Some(read)))
@@ -24613,6 +25512,47 @@ fn codex_thread(params: &Value) -> Option<String> {
         .trim();
     (!t.is_empty() && t.len() <= 128).then(|| t.to_string())
 }
+
+/// The conversation a ChatGPT tool call was made in: `_meta`'s `openai/session`, its anonymized id for the
+/// conversation, the same on every call made in it. ChatGPT runs no hooks, so nothing else joins its calls.
+fn chatgpt_thread(params: &Value) -> Option<String> {
+    let t = params["_meta"]["openai/session"].as_str()?.trim();
+    (!t.is_empty() && t.len() <= 128).then(|| t.to_string())
+}
+
+/// The conversation a call through OpenAI's connector was made in: `_meta`'s `sessionId`, in Codex the `session_id` it
+/// gives its hooks. ChatGPT's calls carry one too, so it doesn't say which of them is calling ([`codex_agent`]).
+fn connector_thread(app: &str, params: &Value) -> Option<String> {
+    let t = params["_meta"]["sessionId"].as_str()?.trim();
+    (app == "openai-mcp" && !t.is_empty() && t.len() <= 128).then(|| t.to_string())
+}
+
+/// The conversation a Codex agent's own call was made in, and the harness a session it opens there is kept under, by
+/// the way the call came: our plugin's (or the person's own) entry for this server, or OpenAI's connector. Through the
+/// connector it is Codex where the agent says so, or where `who` has a Codex session open in that conversation.
+async fn codex_agent(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    app: &str,
+    params: &Value,
+) -> Result<Option<(String, &'static str)>> {
+    use crate::sessions::{AGENT, CONNECTOR};
+    if let Some(t) = codex_thread(params) {
+        return Ok(Some((t, AGENT)));
+    }
+    let Some(t) = connector_thread(app, params) else {
+        return Ok(None);
+    };
+    let says = (params["arguments"]["harness"].as_str())
+        .is_some_and(|h| h.trim().to_ascii_lowercase().starts_with("codex"));
+    let codex = says || (crate::sessions::codex_in(store, scope, who, &t).await?).is_some();
+    Ok(codex.then_some((t, CONNECTOR)))
+}
+
+/// What an agent's end of a session Codex's hooks have open is answered.
+const HOOKS_END: &str = "AmpUp Memory's hooks end this session themselves, with the whole conversation, when it ends: \
+    there is nothing to end now.";
 
 /// A session's advice step with nothing new to serve.
 const NO_NEW_ADVICE: &str =
@@ -24767,6 +25707,11 @@ fn sessions_reply(e: anyhow::Error) -> Response<Full<Bytes>> {
             eprintln!("sessions throttled: {e:#}");
             crate::report::failure("sessions", &e);
             throttled_reply(&e)
+        }
+        None if crate::retry::is_swept(&e) => {
+            eprintln!("sessions failed: {e:#}");
+            crate::report::failure("sessions", &e);
+            send_again_reply(crate::retry::unreadable(&e))
         }
         None => {
             eprintln!("sessions failed: {e:#}");
@@ -25190,8 +26135,9 @@ fn remember_tool(writes: Writes, scope: &Scope, shared_at: usize) -> Value {
              a preference, corrects you, or settles a decision or procedure, in that turn, and when they ask you \
              to remember something. It is theirs alone (`for` \"me\", the default for a person): AmpUp Memory \
              shares it with everyone in {scope} once at least {shared_at} people have said the same. `for` \
-             \"team\" is for a document or note that isn't anyone's feedback. Never small talk, secrets or raw \
-             tool output.",
+             \"team\" is for a document or note that isn't anyone's feedback. `for` \"team_rule\" is a standing \
+             rule for everyone, handed to each person's sessions it bears on: only when the user asks for one, and \
+             only an org admin may set it. Never small talk, secrets or raw tool output.",
         ),
         _ => "Queue text (a decision, a meeting note, a thread) for the team memory; facts are \
               extracted from it at the next scheduled ingest (about 15 minutes). By default it's visible to \
@@ -25202,8 +26148,8 @@ fn remember_tool(writes: Writes, scope: &Scope, shared_at: usize) -> Value {
     // Who reads it, where it is written now: whose it is (`for`), named by the server from who signed in, not an
     // ACL the agent spells out (`acl` still works by name). A queued write keeps its ACL.
     let whose = match writes {
-        Writes::Scope => json!({"type": "string", "enum": ["me", "team"],
-            "description": "Whose it is: \"me\", the user alone (the default for a person); \"team\", everyone who reads this memory (the default for a service key, which no one person is and which is refused \"me\")"}),
+        Writes::Scope => json!({"type": "string", "enum": ["me", "team", "team_rule"],
+            "description": "Whose it is: \"me\", the user alone (the default for a person); \"team\", everyone who reads this memory (the default for a service key, which no one person is and which is refused \"me\"); \"team_rule\", a short rule an org admin sets for everyone, one rule a call"}),
         _ => json!({"type": "array", "items": {"type": "string"}, "description": "Who may see it"}),
     };
     let key = if writes == Writes::Scope {
@@ -25242,6 +26188,54 @@ fn remember_for(state: &State, who: &Principal, args: &Value) -> Result<Value> {
         }
     }
     Ok(args)
+}
+
+/// `for`'s value that sets a rule for the whole team ([`remember_rule`]).
+const TEAM_RULE: &str = "team_rule";
+
+/// `remember_memory`'s arguments with `for` "team_rule": a rule for everyone who reads `scope`, filed under
+/// [`crate::origin::RULE`] so it is handed to each of them ([`crate::keep::with_about`]). It goes into everyone's
+/// sessions, so only an org admin signed in as themselves sets one (or the one caller of a server that identifies no
+/// one), and it is refused where it would never be handed: longer than a note is, or for some people only.
+async fn remember_rule(
+    state: &State,
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    via: &SignIn,
+    args: &Value,
+) -> Result<Value> {
+    let (source, body) = remember_args(args)?;
+    let Some(org) = scope.org_name() else {
+        return Err(ToolError(format!("{scope} has no team to set a rule for")).into());
+    };
+    let admin = match state.fixed() {
+        true => !auth::is_user_id(who.user()),
+        false => {
+            via.key.is_none()
+                && crate::people::directory::Directory::load(store)
+                    .await?
+                    .is_admin(who.user(), via, org)
+        }
+    };
+    if !admin {
+        return Err(ToolError(format!(
+            "only an admin of {org} sets a rule for the team: leave `for` out to keep it for yourself, or ask an admin"
+        ))
+        .into());
+    }
+    if args["acl"].as_array().is_some_and(|a| !a.is_empty()) {
+        return Err(ToolError("a team rule is for everyone: leave acl out".into()).into());
+    }
+    let long = body.trim().chars().count();
+    if long > crate::keep::HANDED_CHARS {
+        return Err(ToolError(format!(
+            "a team rule is at most {} characters, this is {long}: set one rule a call",
+            crate::keep::HANDED_CHARS
+        ))
+        .into());
+    }
+    Ok(json!({"source": format!("{}:{source}", crate::origin::RULE), "body": body}))
 }
 
 /// `/remember`'s `for`, read as `remember_memory` reads it ([`remember_for`]): "me" the caller's alone, "team"
@@ -26013,6 +27007,10 @@ async fn forget(
                  done yet. Forget it again: that is safe, and finishes it"
             ))
         };
+        // First what the dream made of it, which others words of it may still be read in.
+        let settled = crate::dream_notes::settle(store, scope, Some(me), state.fixed()).await;
+        let settled = settled.map_err(unfinished)?;
+        crate::phases::mark("forget: suggestions");
         let rest = crate::sessions::forget_rest(store, scope, episode_id, me).await;
         rest.map_err(unfinished)?;
         crate::phases::mark("forget: the rest of its session");
@@ -26068,6 +27066,19 @@ async fn forget(
                 if n == 1 { "s" } else { "" },
                 if n == 1 { "s" } else { "" },
                 if n == 1 { "it" } else { "them" },
+            );
+        }
+        if !settled.written.is_empty() {
+            said += ". A suggestion you applied had put its words in another note of yours: that note is gone too";
+        }
+        match settled.back.len() {
+            0 => {}
+            1 => said += ". The other note it had put aside is yours again",
+            n => said += &format!(". The {n} other notes it had put aside are yours again"),
+        }
+        for id in &settled.left {
+            said += &format!(
+                ". Note {id} was made from it and changed since, so it stays: forget it too if it should go"
             );
         }
         if note.into_inner().unwrap() {
@@ -26333,7 +27344,8 @@ fn remember_args(args: &Value) -> Result<(&str, &str)> {
 }
 
 /// [`remember_args`], where `learned` (what a person added in Studio, which `/learn` files) lets the source be one the
-/// server files that under ([`crate::origin::LEARNED`], [`crate::origin::RECORDED`]): no caller's note may take it.
+/// server files that under ([`crate::origin::LEARNED`], [`crate::origin::RECORDED`]), as a rule an admin set is
+/// ([`remember_rule`]): no caller's note may take it.
 fn remember_args_as(args: &Value, learned: bool) -> Result<(&str, &str)> {
     let source = args["source"].as_str().unwrap_or_default().trim();
     let body = args["body"].as_str().unwrap_or_default();
@@ -26345,7 +27357,10 @@ fn remember_args_as(args: &Value, learned: bool) -> Result<(&str, &str)> {
     if source
         .get(..9)
         .is_some_and(|s| s.eq_ignore_ascii_case("memstore:"))
-        && !(learned && (crate::origin::learned(source) || crate::origin::recorded(source)))
+        && !(learned
+            && (crate::origin::learned(source)
+                || crate::origin::recorded(source)
+                || crate::origin::rule(source)))
     {
         return Err(ToolError(format!(
             "source {source:?}: sources under memstore: are AmpUp Memory's own"
@@ -26377,9 +27392,10 @@ async fn remember_here(
     scope: &Scope,
     who: &Principal,
     args: &Value,
+    rule: bool,
 ) -> Result<String> {
     let (id, readers, redacted) =
-        commit_note_counted(state, store, scope, who, args, false, None, vec![]).await?;
+        commit_note_counted(state, store, scope, who, args, rule, None, vec![]).await?;
     let sent = args["source"].as_str().unwrap_or_default().trim();
     let masked = match redacted {
         0 => String::new(),
@@ -26387,8 +27403,12 @@ async fn remember_here(
             "; {n} credential(s) or personal identifier(s) in it were masked before it was stored"
         ),
     };
+    let handed = match rule {
+        true => "; a team rule, handed to everyone's sessions it bears on",
+        false => "",
+    };
     Ok(format!(
-        "remembered in {scope} as episode {id}, visible to {readers}; stored under source {}{masked}",
+        "remembered in {scope} as episode {id}, visible to {readers}{handed}; stored under source {}{masked}",
         provenance(who, sent)
     ))
 }
@@ -26874,6 +27894,11 @@ async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) ->
     )
     .await?;
     let mut sources = String::new();
+    // An episode's text, less what its sayer forgot of it: the model is told nothing a search doesn't say.
+    let whole = async |id: String| -> Result<Option<Vec<u8>>> {
+        let mut read = (read.episodes_to_answer(store, who, std::slice::from_ref(&id))).await?;
+        Ok(read.remove(&id).map(|(_, ep)| ep.body))
+    };
     if args["use_sources"].as_bool().unwrap_or(true) {
         // What the question names, whole (to 6000 characters): a pull request's or ticket's best-matching text
         // is a snippet that can stop before its why, author or state, and an answer from it says what it
@@ -26882,9 +27907,8 @@ async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) ->
         for (n, i) in named.iter().chain(&items).take(5).enumerate() {
             let e = &i.episode_id;
             // the caller's own access applies, as for the cited episodes below
-            let whole = if n < named.len() {
-                session
-                    .episode_body(store, who, e)
+            let text = if n < named.len() {
+                whole(e.clone())
                     .await?
                     .map(|b| excerpt(&String::from_utf8_lossy(&b), None, 6000))
             } else {
@@ -26896,7 +27920,7 @@ async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) ->
                 i.kind,
                 i.source,
                 i.title,
-                whole.as_deref().unwrap_or(&i.text)
+                text.as_deref().unwrap_or(&i.text)
             ));
         }
         let mut seen = Vec::new();
@@ -26910,7 +27934,7 @@ async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) ->
                 if seen.len() < 5 && !seen.contains(&e) {
                     seen.push(e);
                     // the caller's own access applies: an episode they can't see gives no text
-                    if let Some(b) = session.episode_body(store, who, e).await? {
+                    if let Some(b) = whole(e.to_string()).await? {
                         let text = excerpt(&String::from_utf8_lossy(&b), h["quote"].as_str(), 4000);
                         sources
                             .push_str(&format!("[episode {}]\n{text}\n\n", &e[..e.len().min(12)]));

@@ -514,6 +514,15 @@ impl Store {
         Ok(self.fact_rows_of(ns, &rows).await)
     }
 
+    /// Whether this store holds `ns`'s facts decoded, of batches the table cache still holds: [`Store::fact_rows`] then
+    /// reads and decodes only what was written since. Asked of the batches, not of the last snapshot answered for: the
+    /// table cache swaps that for one without the quotes as soon as it is decoded ([`Store::shed_facts`]).
+    pub fn fact_rows_held(&self, ns: &str) -> bool {
+        let by = self.cache.facts.by_ns.lock().unwrap();
+        by.get(ns)
+            .is_some_and(|d| d.chunks.values().any(Chunk::live))
+    }
+
     /// [`Store::fact_rows`], of the table's snapshot `at_least` or a later one when given ([`Store::rows_at_least`]),
     /// with the sequence number of the snapshot they are of ([`crate::Snapshot::sequence_number`]).
     pub async fn fact_rows_at_least(

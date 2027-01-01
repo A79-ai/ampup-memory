@@ -89,7 +89,8 @@ pub(super) fn describe(tools: &mut [Value], scope: &Scope, writes_scope: bool, s
                  remember and what is clearly worth remembering: what would help you or them in a later \
                  conversation. It is theirs alone (`for` \"me\", the default): AmpUp Memory shares it with everyone in \
                  {scope} once at least {} people have said the same. `for` \"team\" is for a document or note that \
-                 isn't anyone's feedback. Never small talk, secrets or raw tool output.",
+                 isn't anyone's feedback, \"team_rule\" for a rule an org admin asks you to set for everyone. Never small \
+                 talk, secrets or raw tool output.",
                 shared_at
             ),
             _ => continue,

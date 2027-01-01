@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -78,20 +78,28 @@ pub fn at(phase: &'static str) {
 }
 
 /// Held while `what` runs; it leaves the list when dropped.
-pub struct Running(u64);
+///
+/// With the loop it is a round of, or in ([`crate::loops`]).
+pub struct Running(u64, Option<Arc<crate::loops::Loop>>);
+
+/// An id no other running thing has.
+pub(crate) fn next() -> u64 {
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Notes that `what` runs until the returned guard is dropped.
 pub fn running(what: impl Into<String>) -> Running {
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    NOW.lock()
-        .unwrap()
-        .insert(id, (label(what.into()), "", Instant::now()));
-    Running(id)
+    let id = next();
+    let what = label(what.into());
+    crate::silence::step(&what);
+    let of = crate::loops::begins(id, &what);
+    NOW.lock().unwrap().insert(id, (what, "", Instant::now()));
+    Running(id, of)
 }
 
 /// `what` as the log shows it: a caller's text in it (a tool's name) can't break the line or run on, so escaped
 /// and cut to [`MAX_LABEL`] characters.
-fn label(what: String) -> String {
+pub(crate) fn label(what: String) -> String {
     what.chars()
         .take(MAX_LABEL)
         .collect::<String>()
@@ -106,6 +114,10 @@ impl Running {
     /// Says it has moved on to `what`, timed from now.
     pub fn step(&self, what: impl Into<String>) {
         let what = label(what.into());
+        crate::silence::step(&what);
+        if let Some(l) = &self.1 {
+            l.runs(self.0, &what);
+        }
         let was = NOW
             .lock()
             .unwrap()
@@ -119,6 +131,9 @@ impl Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
+        if let Some(l) = &self.1 {
+            l.ends(self.0);
+        }
         let was = NOW.lock().unwrap().remove(&self.0);
         if let Some(was) = was {
             note_ended(was);

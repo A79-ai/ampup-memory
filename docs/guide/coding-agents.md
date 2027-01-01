@@ -111,8 +111,9 @@ once, and 3 days later the client updates it in the background. `AMPUP_MEMORY_PL
   passed on only if a decisions model finds it useful now: 0.6 at a step a new message from the user came with,
   0.7 at one where Claude only moves on to its next step. At most one ask per 30 seconds and 12 pieces of advice per session.
 - **Same work.** Each prompt is checked against the agent sessions running now in that memory: one in the same
-  repository whose first request names an issue the prompt names, or says most of the same, comes with a line about
-  it, ahead of the notes (whose it is, its agent, when it started and was last active, and why; never its request),
+  repository whose request names an issue the prompt names, or that the decisions model reads as the same task however
+  it is worded (where the server has none, or it doesn't answer in time: one that says most of the same), comes with a
+  line about it, ahead of the notes (whose it is, its agent, when it started and was last active, and why; never its request),
   so Claude can check with that person before doing the work twice. Each session is told of another once.
 - **Recall.** Facts the memory holds about the repo are asked for once the session is open, in it, and reach Claude
   with the next hook (the first prompt); the first prompt's best-matching facts come with the advice.
@@ -135,7 +136,18 @@ once, and 3 days later the client updates it in the background. `AMPUP_MEMORY_PL
   transcript: each prompt, each answer and each tool call with its input and result (whole up to 64 KB, else its
   first and last 32 KB), never thinking. It goes in parts as the session grows, at most 32 MB a session, and is never
   searched, extracted or read for the team. You search and read your own, turn by turn (the `search_sessions` tool,
-  [`/turns/search`](http-api.md#your-own-sessions)), and nobody else's. You read whole parts of your own, and so do
+  [`/turns/search`](http-api.md#your-own-sessions)), and nobody else's. It is sent after each turn (30 seconds apart
+  at least), so it is also a checkpoint: a session you began in one agent is picked up in another where it stopped
+  (`/ampup-memory:resume` in Claude Code, the `ampup-memory-resume` skill elsewhere, both the `resume_session` tool),
+  and `/ampup-memory:checkpoint` sends it at once. Carried on again from there, the sessions are one chain that the
+  first one's id names in every agent: whoever names any of them gets the session that took the work up last, which
+  holds it (`--exact`, or `exact`, reads the one named). A session whose work was taken up elsewhere says so once at
+  its next prompt, and what it does from then on is a branch. Each checkpoint also says where the checkout stood
+  (origin, branch, commit, and whether anything was uncommitted or unpushed), so a run on another machine, a cloud
+  sandbox or a fresh clone, is told which commit to be on and what it can't have. Where Claude Code stops a turn at
+  a usage limit (its `StopFailure` hook, `rate_limit`) the session is checkpointed at once and marked so, and the
+  next session another agent starts in that directory offers to carry it on; Codex's rollouts say which limit was
+  reached, and are marked the same. You read whole parts of your own, and so do
   your org's admins, through `/admin`
   (`transcripts`, `transcript`, and `conversation` with `full`), each of their reads in the org's audit naming whose
   it was; no other member does. An org stops its admins reading them with `transcripts_admins: false` (or `activity:
@@ -143,6 +155,11 @@ once, and 3 days later the client updates it in the background. `AMPUP_MEMORY_PL
   with `AMPUP_MEMORY_TRANSCRIPTS=0`, unless a scope sets `transcripts: true`. Forgetting a part forgets every version
   of it, for your admins too, and a part you forgot is never sent again. `get_episode {"document":
   "transcripts/claude-code/<session>/"}` lists a session's parts.
+- **One session, one memory.** A session is kept where its first hook sent it: that server, org and team (or your own
+  memory), as whoever was signed in. Sign in to another org, server or account while it runs and its hooks send nothing while you are; what
+  it says meanwhile is never sent, also once you are back where it began. A new session is kept where you are
+  signed in now. What couldn't be sent waits on your machine for the sign-in that left it, and never goes as
+  someone else's.
 - **An org that publishes traces.** In an org whose `open_traces` setting is on, every member reads every member's
   transcripts, those kept before it was turned on too, without names. Everything you run with that org selected is
   shared as it is kept, private repositories included: select it only where you mean to
@@ -167,7 +184,7 @@ values of `password=`, `token:` and similar).
 | Command | What it does |
 |---|---|
 | `/ampup-memory:login [<server>] [--org <org>]` | Signs in through the browser, then asks, where they apply, whether to send Claude Code's telemetry to the org too and whether to index your last 30 days of sessions. |
-| `/ampup-memory:index [days]` | Indexes your last days of Claude Code sessions (30 unless you say) into the memory. |
+| `/ampup-memory:index [days]` | Indexes your last days of Claude Code sessions (30 unless you say) into the memory, after asking which repositories to send and who reads their skills. |
 | `+` or `-` | Rates the session good or bad (typed alone as a prompt; never sent to Claude). |
 | `/ampup-memory:good [why]`, `/ampup-memory:bad [why]` | The same, with your reason. |
 | `/ampup-memory:outcome good\|bad [why]` | The same, as one command. |
@@ -187,7 +204,7 @@ The prompt hook records a rating command before it expands, so none of them cost
 | `AMPUP_MEMORY_ORG` | the CLI context's org | The org, with `AMPUP_MEMORY_URL`. |
 | `AMPUP_MEMORY_TOKEN` | the CLI's sign-in | A bearer to send instead (an API key, for CI). |
 | `AMPUP_MEMORY_SCOPE` | the team's | `mine` keeps sessions, notes and recall in your own memory. |
-| `AMPUP_MEMORY_CAPTURE` | on | `off`: no notes, no session trace, no transcript. Advice and recall still work (the session is still opened, and advised). |
+| `AMPUP_MEMORY_CAPTURE` | on | `off`: no notes, no session trace, no transcript. Advice and recall still work (the session is still opened, and advised, so each prompt is still asked for advice). What a session says while it is off is never sent, also once it is on again, and what was waiting to be sent stays on the machine until it is. |
 | `AMPUP_MEMORY_USAGE` | on | `off`: this machine sends no totals of what its agents used ([Usage totals](#usage-totals)). |
 | `AMPUP_MEMORY_HOOKS` | on | `off`: the hooks do nothing: no session, no advice, no call to any server. For `claude -p` run as a tool, where managed settings turn the plugin on. |
 | `AMPUP_MEMORY_RECALL` | first prompt | `every` recalls facts on every prompt. |
@@ -334,6 +351,8 @@ set these in the environment Claude Code starts in:
   someone else stays, and the forget says so; an org admin can remove it. To forget a whole conversation, with
   everything the hooks kept of it, send its app and session id to `POST /turns/forget`
   ([http-api.md](http-api.md#your-own-sessions)): nothing more of it is kept, and a new conversation is kept as usual.
+  What you export to another tool stays there: no forget, purge or org delete here reaches it. Delete it in that tool,
+  or have it expire there.
 - **Caps.** A session the plugin records too counts toward the org's plan cap once: its exported copy isn't
   counted (a copy that arrives before the session's transcript counts for up to five minutes). A session only
   exported counts. At the cap an export is answered 403 with the cap's message, and an exporter does not send it

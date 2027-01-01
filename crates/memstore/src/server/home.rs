@@ -17,8 +17,8 @@
 //!   last 30 days (`by_day`);
 //! - `proposals`: those that wait on the caller, and all that wait for review; `conflicts`: those on what the
 //!   caller owns;
-//! - `dream` (an org's admins): its last pass, what waits and what it applied (as `dream_decisions` answers, with
-//!   no decisions);
+//! - `dream`: its last pass, what waits and what it applied (as `dream_decisions` answers, with no decisions): the
+//!   whole org's for its admins, and for a member what it decided over their own memory;
 //! - `branches`: the memory's branches with their skills (`branches`), a branch whose state isn't built with none
 //!   known; `schema`: how many types it declares.
 //!
@@ -98,6 +98,7 @@ static WEEK: std::sync::LazyLock<crate::kept_answers::Kept<Value>> =
     std::sync::LazyLock::new(|| {
         crate::kept_answers::Kept::summary(500)
             .however_old()
+            .newest_stays()
             .sized("home week", crate::kept_answers::value_bytes)
     });
 
@@ -193,6 +194,7 @@ static AHEAD: std::sync::LazyLock<crate::kept_answers::Kept<Value>> =
     std::sync::LazyLock::new(|| {
         crate::kept_answers::Kept::summary(500)
             .leaves_out_uncounted()
+            .newest_stays()
             .sized("home ahead", crate::kept_answers::value_bytes)
     });
 
@@ -676,11 +678,9 @@ async fn answer(
         c.map(|c| c["result"]["total"].clone())
     };
     let dream = async {
-        if !admins.dream {
-            return None;
-        }
+        let view = if admins.dream { "org" } else { "mine" };
         let d = admin(
-            json!({"op": "dream_decisions", "view": "org", "status": "applied", "since": since, "limit": 1}),
+            json!({"op": "dream_decisions", "view": view, "status": "applied", "since": since, "limit": 1}),
         )
         .await;
         crate::phases::mark("home dream");
@@ -754,52 +754,52 @@ async fn answer(
     Ok(out)
 }
 
-/// The week's part for `reader` on `session`, counted from `since` (see [`week`]): kept by memory state for main as it
-/// is now ([`WEEK`]), and only when main's state is still the one `session` pinned, read after the scope's loss count
-/// ([`crate::kept_answers::Mark`]). Kept by the reader (who, every group they read as, and whether they read every
-/// session), never shared with another; the hour it counts from is part of its state, not its key
+/// The week's part for `reader`, counted from `since` (see [`week`]): of main as it is now, kept by the memory state it
+/// was worked out at ([`WEEK`]). Main is pinned here, after the scope's loss count is read
+/// ([`crate::kept_answers::Mark`]): main may have moved on since `session` pinned it, and a week worked out at a state
+/// already behind would have to be thrown away. Kept by the reader (who, every group they read as, and whether they
+/// read every session), never shared with another; the hour it counts from is part of its state, not its key
 /// ([`crate::kept_answers::At::counted_from`]), so the last hour's answer is answered while the next is worked out,
-/// never past a loss. With it, how old the kept answer it was answered from is, when it was (peeked at just before,
-/// [`crate::kept_answers::Kept::peek_within`]: for the log).
+/// never past a loss: one counted while it was worked out has it worked out again, for as long as the caller waits (an
+/// ask's week is pending past that, [`part`]). With it, how old the kept answer it was answered from is, when it was
+/// (peeked at just before, [`crate::kept_answers::Kept::peek_within`]: for the log).
 async fn week_kept(
     store: &Store,
     session: &Session,
     reader: crate::browse::Reader<'_>,
     since: i64,
 ) -> (Result<Value>, Option<Duration>) {
+    // Off main as it is now, nothing is kept.
+    if !session.on_main_now() {
+        return (week(store, session, reader, since).await, None);
+    }
+    loop {
+        match week_of_main(store, session.scope(), reader, since).await {
+            Ok((week, kept, true)) => return (Ok(week), kept),
+            Ok((_, _, false)) => crate::phases::mark("home week: a loss meanwhile"),
+            Err(e) => return (Err(e), None),
+        }
+    }
+}
+
+/// [`week_kept`]'s week of main, pinned now, how old it is when it was kept, and whether the scope lost nothing here
+/// since main was pinned: one that did is no answer.
+async fn week_of_main(
+    store: &Store,
+    scope: &Scope,
+    reader: crate::browse::Reader<'_>,
+    since: i64,
+) -> Result<(Value, Option<Duration>, bool)> {
     let who = reader.who;
-    let work = || {
-        let (store, session, who) = (store.clone(), session.clone(), who.clone());
-        let every_session = reader.every_session;
-        async move {
-            let reader = crate::browse::Reader {
-                who: &who,
-                every_session,
-                teams: &[],
-            };
-            week(&store, &session, reader, since).await
-        }
-    };
-    let at = match session.on_main_now() {
-        true => async {
-            let mark = crate::kept_answers::Mark::read(store, session.scope()).await?;
-            let now = store
-                .lagging_visibility(session.scope(), crate::MAIN)
-                .await?;
-            anyhow::Ok(
-                std::ptr::eq(session.vis(), &*now)
-                    .then(|| crate::kept_answers::At::of(mark, &now).counted_from(since)),
-            )
-        }
-        .await
-        .unwrap_or_default(),
-        false => None,
-    };
+    let ns = scope.namespace();
+    #[cfg(debug_assertions)]
+    crate::pause_here("pause_week_begun").await?;
+    let mark = crate::kept_answers::Mark::read(store, scope).await?;
+    // Not the state this request's reads have been served so far, which was pinned before the mark.
+    let pin = store.pin_lagging(scope, crate::MAIN);
+    let session = crate::one_state_per_request(pin).await?;
+    let at = crate::kept_answers::At::of(mark, session.vis()).counted_from(since);
     crate::phases::mark("week pinned");
-    let Some(at) = at else {
-        return (work().await, None);
-    };
-    let ns = session.scope().namespace();
     let key = format!(
         "{}\n{}",
         crate::kept_answers::reader_key(who),
@@ -809,8 +809,23 @@ async fn week_kept(
     let kept = WEEK
         .peek_within(&ns, &key, &at, Duration::MAX)
         .map(|(_, _, age)| age);
-    let got = WEEK.get(&ns, &key, at, true, work).await;
-    (got.map(|v| (*v).clone()), kept)
+    let work = || {
+        let (store, who) = (store.clone(), who.clone());
+        let every_session = reader.every_session;
+        async move {
+            let reader = crate::browse::Reader {
+                who: &who,
+                every_session,
+                teams: &[],
+            };
+            let got = week(&store, &session, reader, since).await;
+            #[cfg(debug_assertions)]
+            crate::pause_here("pause_week_made").await?;
+            got
+        }
+    };
+    let got = WEEK.get(&ns, &key, at.clone(), true, work).await?;
+    Ok(((*got).clone(), kept, at.lost_nothing_here(&ns)))
 }
 
 /// Makes `reader`'s week again on `scope`'s main as it is now ([`week_kept`], as their Home's ask reads it), for the
@@ -829,7 +844,7 @@ pub(super) async fn week_ahead(
         let session = store.pin_lagging(scope, crate::MAIN).await?;
         week_kept(store, &session, reader, week_since()).await.0
     });
-    crate::lagging_past_endings(true, read).await?;
+    tokio::time::timeout(REFRESH_WAIT, crate::lagging_past_endings(true, read)).await??;
     Ok(())
 }
 
@@ -840,8 +855,8 @@ fn ahead_key(reader: crate::browse::Reader<'_>, standing: &str) -> String {
     format!("{}{standing}", crate::kept_answers::reader_key(reader.who))
 }
 
-/// The parts that only an org's admins read, as a reader stands: what the org's people did, only while the org shows
-/// it, and what the dream did.
+/// What only an org's admins read, as a reader stands: what the org's people did, only while the org shows it, and
+/// what the dream did over the whole org (a member reads what it did over their own memory).
 #[derive(Clone, Copy)]
 struct Admins {
     activity: bool,

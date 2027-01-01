@@ -1096,8 +1096,9 @@ async fn forget_and_org_delete_remove_the_bytes_from_object_storage() {
             assert_ne!(status, 200, "the first try was to stop halfway: {body}");
             drop(stops);
             // The rerun's caller hangs up long before the paced purge is done (the CLI's wait, a proxy's): the
-            // purge goes on without it. Asked again while it runs, the server says so; once it's done, acme is
-            // no org to delete.
+            // purge goes on without it. Asked again while it runs, the server says so. Its end is read from dry
+            // runs, never from another delete, which would do itself what this one left: a dry run lists nothing
+            // while the purge is under way, and once it's done, the delete an org already purged can be given again.
             let again = serve(&rest, &limited, dir.path(), &issuer).await;
             let hangs_up = reqwest::Client::builder()
                 .timeout(Duration::from_secs(2))
@@ -1116,16 +1117,21 @@ async fn forget_and_org_delete_remove_the_bytes_from_object_storage() {
             // Acme's own admin may not delete it, and isn't told a delete is under way.
             let (status, body) = admin_as(&again.url, &alice, &delete).await;
             assert_eq!(status, 403, "alice's delete during the purge: {body}");
+            let (status, body) = admin_as(&again.url, ADMIN_KEY, &delete).await;
+            assert!(
+                status == 200 && body["purging"] == true,
+                "a delete asked again while one runs: {status} {body}"
+            );
+            let mut look = delete.clone();
+            look["dry_run"] = json!(true);
             let t = std::time::Instant::now();
             loop {
-                let (status, body) = admin_as(&again.url, ADMIN_KEY, &delete).await;
-                if status == 403 {
+                let (status, body) = admin_as(&again.url, ADMIN_KEY, &look).await;
+                assert_eq!(status, 200, "a dry run of the delete: {body}");
+                if body["changes"] == json!([format!("delete org {acme}")]) {
                     break;
                 }
-                assert!(
-                    status == 200 && body["purging"] == true,
-                    "a delete asked again while one runs: {status} {body}"
-                );
+                assert_eq!(body["changes"], json!([]), "a dry run of the delete");
                 assert!(
                     t.elapsed() < Duration::from_secs(300),
                     "acme's purge never finished once its caller hung up"
@@ -1949,7 +1955,7 @@ async fn a_home_worked_out_at_start_is_answered_only_to_its_own_reader() {
         "alice's Home on A holds bob's episode: {h}"
     );
     assert!(
-        !h["dream"].is_null(),
+        h["dream"]["view"] == "org",
         "alice's Home on A has no admin's part: {h}"
     );
     // Bob opens the Skills list on A: his own, with his skill.
@@ -2288,7 +2294,7 @@ async fn a_home_worked_out_at_start_is_answered_only_to_its_own_reader() {
         "bob's first Home on B wasn't his own, worked out at start: {h}"
     );
     assert!(
-        h["dream"].is_null(),
+        h["dream"]["view"] != "org",
         "bob, a member, read an admin's part: {h}"
     );
     // Gina's is hers as she reads now, out of her group: at once, without the group's episode.
@@ -2364,13 +2370,13 @@ async fn a_home_worked_out_at_start_is_answered_only_to_its_own_reader() {
     let (status, h) = first_home(b.clone(), alice.clone()).await;
     assert_eq!(status, 200, "{h}");
     assert!(
-        h["kept"].is_null() && h["dream"].is_null(),
+        h["kept"].is_null() && h["dream"]["view"] != "org",
         "alice, no longer an admin, was answered the Home B worked out for her as one: {h}"
     );
     // Asked again for every part (a first ask that ran out of time leaves them all pending): none is an admin's.
     let again: Value = serde_json::from_str(&home(&b, &sel, &alice).await).unwrap();
     assert!(
-        again["dream"].is_null(),
+        again["dream"]["view"] != "org",
         "alice, no longer an admin, read an admin's part on B: {again}"
     );
     assert!(
@@ -2408,7 +2414,7 @@ async fn a_home_worked_out_at_start_is_answered_only_to_its_own_reader() {
     let (status, h) = first_home(b.clone(), bob.clone()).await;
     assert_eq!(status, 200, "{h}");
     assert!(
-        h["kept"].is_null() && (!h["dream"].is_null() || pending(&h, "dream")),
+        h["kept"].is_null() && (h["dream"]["view"] == "org" || pending(&h, "dream")),
         "bob, an admin now, was answered his Home as a member: {h}"
     );
 }

@@ -276,19 +276,23 @@ impl Decoded {
         out
     }
 
-    /// Its traces with no AI span in this export: a trace whose conversation came in an earlier one goes with it.
-    pub fn unplaced(&self) -> Vec<String> {
+    /// Its traces with no AI span in this export, each with when its first span here started (µs, as stored): a trace
+    /// whose conversation came in an earlier one goes with it.
+    pub fn unplaced(&self) -> Vec<(String, i64)> {
         let mut ai: HashSet<&str> = HashSet::new();
-        let mut all: BTreeMap<&str, ()> = BTreeMap::new();
+        let mut all: BTreeMap<&str, i64> = BTreeMap::new();
         for s in &self.spans {
-            all.insert(&s.trace, ());
+            let at = (s.start / 1000) as i64;
+            all.entry(&s.trace)
+                .and_modify(|first| *first = at.min(*first))
+                .or_insert(at);
             if s.is_ai() {
                 ai.insert(&s.trace);
             }
         }
-        all.into_keys()
-            .filter(|t| !ai.contains(t))
-            .map(str::to_string)
+        all.into_iter()
+            .filter(|(t, _)| !ai.contains(t))
+            .map(|(t, first)| (t.to_string(), first))
             .collect()
     }
 }

@@ -154,15 +154,46 @@ struct Served {
 /// The reads held for sessions ([`of_session`]), by scope (namespace) and caller, oldest first.
 type HeldReads = HashMap<(String, String), VecDeque<Served>>;
 static SERVED: LazyLock<Mutex<HeldReads>> = LazyLock::new(Default::default);
-/// What extraction cost per scope, as last read, for a session's figure: read at most every [`ANSWER_FOR`].
-type Spent = HashMap<String, (Instant, crate::reuse::ExtractionSpend)>;
-static SPEND: LazyLock<Mutex<Spent>> = LazyLock::new(Default::default);
+/// What extraction cost per scope (namespace), as last read, for a session's figure ([`spend_of`]).
+static SPEND: LazyLock<Mutex<HashMap<String, Spent>>> = LazyLock::new(Default::default);
+
+/// One scope's extraction spend as read.
+#[derive(Clone, Copy)]
+struct Spent {
+    read: Instant,
+    /// The scope's loss count ([`crate::losses`]) before it was read: answered only while nothing of the scope was taken
+    /// away since.
+    losses: u64,
+    spend: crate::reuse::ExtractionSpend,
+}
+
 /// Answers kept, by scope and days: when worked out, and the answer.
 static ANSWERS: LazyLock<Mutex<HashMap<(String, u64), Answer>>> = LazyLock::new(Default::default);
 /// An answer kept: when it was worked out, and it.
 type Answer = (Instant, Value);
 /// The answers being worked out again in the background, by scope and days.
 static REFRESHING: LazyLock<Mutex<HashSet<(String, u64)>>> = LazyLock::new(Default::default);
+/// The scopes (namespaces) whose extraction spend is being read again in the background.
+static SPEND_REFRESHING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+
+/// A scope's place in [`SPEND_REFRESHING`], freed when its read ends, however it ends (an error, a panic, a server
+/// stopping): left there, its spend would never be read again in the background.
+struct SpendRefresh(String);
+
+impl SpendRefresh {
+    /// None while the scope's spend is being read again already.
+    fn begin(ns: &str) -> Option<SpendRefresh> {
+        let mut all = SPEND_REFRESHING.lock().unwrap();
+        all.insert(ns.to_string())
+            .then(|| SpendRefresh(ns.to_string()))
+    }
+}
+
+impl Drop for SpendRefresh {
+    fn drop(&mut self) {
+        SPEND_REFRESHING.lock().unwrap().remove(&self.0);
+    }
+}
 
 /// This process's section name: its host and when it started.
 static SECTION: LazyLock<String> = LazyLock::new(|| {
@@ -327,29 +358,13 @@ pub async fn session(
         .values()
         .flat_map(|k| k.episodes.keys().cloned())
         .collect();
-    let sizes = match ids.is_empty() {
-        true => HashMap::new(),
-        false => store.episode_sizes(scope, &ids).await?,
-    };
-    let kept = SPEND
-        .lock()
-        .unwrap()
-        .get(&scope.namespace())
-        .filter(|(at, _)| at.elapsed() < ANSWER_FOR)
-        .map(|(_, s)| *s);
-    let spend = match kept {
-        Some(s) => s,
-        None => {
-            let s = store
-                .extraction_spend(scope, now_micros() - SPEND_DAYS * DAY_MICROS)
-                .await?;
-            SPEND
-                .lock()
-                .unwrap()
-                .insert(scope.namespace(), (Instant::now(), s));
-            s
+    let sizes = async {
+        match ids.is_empty() {
+            true => Ok(HashMap::new()),
+            false => store.episode_sizes(scope, &ids).await,
         }
     };
+    let (sizes, spend) = tokio::try_join!(sizes, spend_of(store, scope))?;
     let p = Prices::of(&spend);
     let (mut asked, mut unasked) = (Sum::default(), Sum::default());
     for (name, k) in kinds {
@@ -363,6 +378,60 @@ pub async fn session(
     v["read_as"] = json!(READ_AS);
     v["recall"] = json!({"reads": unasked.reads, "facts_served": unasked.facts});
     Ok(v)
+}
+
+/// What `scope`'s extraction cost over the last [`SPEND_DAYS`], for a session's figure: read from storage, every record
+/// file of those days, which a person opening a session shouldn't wait for each time the last reading is
+/// [`ANSWER_FOR`] old. Such a one (younger than [`STALE_FOR`], and nothing of the scope taken away since) answers at once
+/// while it is read again in the background, as Home's figure does ([`run`]): three months' price of a fact moves
+/// little in hours.
+async fn spend_of(store: &Store, scope: &Scope) -> Result<crate::reuse::ExtractionSpend> {
+    let ns = scope.namespace();
+    let kept = SPEND.lock().unwrap().get(&ns).copied();
+    if let Some(k) = kept.filter(|k| k.losses == crate::losses(&ns) && k.read.elapsed() < STALE_FOR)
+    {
+        if k.read.elapsed() >= spend_again_after()
+            && let Some(refresh) = SpendRefresh::begin(&ns)
+        {
+            let (store, scope) = (store.clone(), scope.clone());
+            tokio::spawn(crate::loads::by("fact_reuse", async move {
+                let _refresh = refresh;
+                if let Err(e) = read_spend(&store, &scope).await {
+                    eprintln!("extraction spend of {scope}: not read again: {e:#}");
+                }
+            }));
+        }
+        return Ok(k.spend);
+    }
+    read_spend(store, scope).await
+}
+
+/// How old a kept spend is when an ask for it has it read again in the background: [`ANSWER_FOR`].
+fn spend_again_after() -> Duration {
+    Duration::from_secs(crate::settings::fixed(
+        "extraction_spend_secs",
+        ANSWER_FOR.as_secs(),
+    ))
+}
+
+/// Reads `scope`'s extraction spend ([`spend_of`]) and keeps it.
+async fn read_spend(store: &Store, scope: &Scope) -> Result<crate::reuse::ExtractionSpend> {
+    let ns = scope.namespace();
+    let losses = crate::losses(&ns);
+    let spend = store
+        .extraction_spend(scope, now_micros() - SPEND_DAYS * DAY_MICROS)
+        .await?;
+    let mut all = SPEND.lock().unwrap();
+    all.retain(|_, k| k.read.elapsed() < STALE_FOR);
+    all.insert(
+        ns,
+        Spent {
+            read: Instant::now(),
+            losses,
+            spend,
+        },
+    );
+    Ok(spend)
 }
 
 /// Write each scope's counts this process holds that changed since its last write: every [`FLUSH_EVERY`], and at
@@ -598,10 +667,8 @@ async fn work_out(store: &Store, scope: &Scope, days: u64) -> Result<Value> {
         if !read.contains(s) {
             continue;
         }
-        match store
-            .extraction_spend(s, now - SPEND_DAYS * DAY_MICROS)
-            .await
-        {
+        // Kept for the scope's sessions too ([`spend_of`]): one read serves both.
+        match read_spend(store, s).await {
             Ok(x) => {
                 spend.reads += x.reads;
                 spend.usd += x.usd;

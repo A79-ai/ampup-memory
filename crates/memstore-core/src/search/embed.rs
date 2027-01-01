@@ -679,7 +679,15 @@ fn normalize(e: &mut [f32]) {
     e.iter_mut().for_each(|x| *x /= n);
 }
 
-static HTTP: LazyLock<reqwest::Client> = LazyLock::new(reqwest::Client::new);
+/// A request that hears nothing for two minutes has failed, and is tried again as one. With no limit, a reply that never
+/// comes would hold up an index round and every one after it.
+static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .read_timeout(std::time::Duration::from_secs(120))
+        .build()
+        .expect("a client with only time limits set")
+});
 
 /// `text` as API inputs: never empty (the API refuses that), and in pieces of at most
 /// `max_bytes` when it is longer than one input may be. The pieces' vectors are averaged back
@@ -804,6 +812,7 @@ async fn post_json(
             tokio::time::sleep(std::time::Duration::from_millis(500 << attempt)).await;
         }
         attempt += 1;
+        crate::silence::moved();
         let mut req = HTTP.post(url).bearer_auth(bearer).json(body);
         if openrouter {
             req = crate::genai_trace::to_openrouter(req);
@@ -842,7 +851,10 @@ async fn post_json(
         let parsed = serde_json::from_slice::<serde_json::Value>(&body);
         if status.is_success() {
             match parsed {
-                Ok(out) if out["data"].is_array() => return Ok(out),
+                Ok(out) if out["data"].is_array() => {
+                    crate::silence::moved();
+                    return Ok(out);
+                }
                 // OpenRouter answers 200 when the host it picked failed after the reply had begun, with the error
                 // (if any) in the body and no vectors: retried like the server error it is.
                 Ok(out) => {

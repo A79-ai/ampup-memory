@@ -157,7 +157,10 @@ ampup-memory apikey revoke laptop
   (`transcripts`, `transcript`, `conversation` with `full`), each read audited with whose it was; an org turns that off
   with `transcripts_admins: false` (or `activity: false`). No search of the memory, extraction,
   profile or advice reads them. Their turns are searched by the person alone (`/turns/search`, `/turns/read`,
-  `search_sessions`), in an index of their own: the caller's sign-in says whose, never the request. An org
+  `search_sessions`), and handed on to the agent they open next by them alone (`/turns/resume`, `resume_session`:
+  the sessions one piece of work was carried through are linked by ids kept in the parts themselves, so a link goes
+  when its part does, and only the caller's own sessions are followed),
+  in an index of their own: the caller's sign-in says whose, never the request. An org
   that opens its traces (below) opens none of that: each member still searches their own alone.
 - Whoever operates the server can read an org's transcripts too: AmpUp's staff on the service AmpUp hosts, your own
   operator on one you host. Reading or exporting the text of someone else's transcript through the server or its CLI
@@ -210,6 +213,7 @@ appear twice.
 ampup-memory org export acme --out ./acme-export      # org admins, or the operator
 ampup-memory users forget carol@acme.com --org acme   # delete what she wrote, and remove her
 ampup-memory org purge acme                           # delete from storage what was retracted or aged out
+ampup-memory org clear acme --confirm acme            # the operator only; empties its memory and keeps the org
 ampup-memory org delete acme --confirm acme           # the operator only; no undo
 ```
 
@@ -217,7 +221,8 @@ ampup-memory org delete acme --confirm acme           # the operator only; no un
   citing one, and their quotes and closures, by rewriting each table so nothing is left in any snapshot, or in any file
   a snapshot named.
   A note, message, question, session or vote of theirs still being saved is refused, and its sender told that nothing
-  was saved, also if they are invited again before it ends. What they save once they are back is kept.
+  was saved, also if they are invited again before it ends. What they save once they are back is kept. Someone can be
+  added to the org again once their forget is done; one that stopped is run again first.
   The search indexes are dropped and rebuilt. A tombstone records who forgot whom and how much went, never what.
   What their machines sent of their agents' usage goes too, and so do the traces and logs their own personal keys sent
   over OpenTelemetry, by a key revoked before as well.
@@ -242,6 +247,14 @@ ampup-memory org delete acme --confirm acme           # the operator only; no un
     names it, and the search indexes, which are built again. A fact that cites someone else's record too goes with it, and
     is drawn again from the other if that one is read again. A single fact someone forgot goes as well; the sentence
     saved with it, which keeps the same words from being served again, stays until the note it was in is erased.
+  - What dreaming suggested about a forgotten note goes with it, whatever this setting: the suggestion is shown to no one
+    from the forget on, and its text is deleted by the next purge. One the person had applied is taken back without that
+    note: the note it wrote goes, and the others it had put aside are theirs again. A note they saved again or changed
+    since stays, and the answer names it. A suggestion about a note past its retention is deleted too, by the next night,
+    and what the person had applied stays as it is: forgetting another of the notes it was about, later on, leaves the
+    note it wrote, which is theirs to forget as well. A change dreaming made or suggested to a team task note goes the same
+    way once a version of the note it quotes, or a team rule it names, is deleted: shown to no one from then on, and
+    deleted by the next night. The task note stays as it is.
   - What stays: one row that says who forgot the record and when, which keeps the same text out if it is sent again. A
     note's source, document and subjects are cleared from it, so it says nothing of the note but its author. One of a
     conversation still says which conversation and which messages. The tables' older versions, which held the rest, go
@@ -269,6 +282,11 @@ ampup-memory org delete acme --confirm acme           # the operator only; no un
   given for it. The count and the deletion look at a table's data and metadata files. The stored text of a note whose
   save was cut short before its record was written isn't among them. `org delete` and a team's purge delete both with
   the tables.
+- **Clear** deletes all of an org's memory, its teams' too, and keeps its people, keys and settings. It is for an org
+  nobody is using while it runs: what is written to it meanwhile may outlive the clear, and may go with it, even where
+  its sender was told that it was saved. Run it again to clear what is there then.
+- **Delete** goes over the org's tables again until none is left, and only then says it is done. A save still on its way
+  makes none of them again: it is refused, and its sender told that nothing was saved.
 - **Stored texts:** the nightly window also counts each memory's stored texts against its records, both ways: texts older
   than 7 days that no record names, and current records whose text isn't there. It logs numbers only, with an `ALERT`
   line when a record has lost its text (`memstore_stored_texts_counted_total`), and changes nothing. A memory where
@@ -301,6 +319,17 @@ ampup-memory org delete acme --confirm acme           # the operator only; no un
   `DROP_WITH_PURGE_ENABLED`).
 - The model-call cache, the embedding cache and backups keep what they hold after a forget. A deployment that must
   erase leaves the caches off, or clears them, and expires backups within the period it must.
+- **Exported model calls** stay where they were sent. With `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` set, the server sends
+  that tool each model call it makes, prompt and reply included, and those can hold text someone later forgets. No
+  forget, purge or org delete here reaches that copy: delete it in the tool, or have it expire there. Where the tool is
+  an AmpUp Memory server, the copy is the receiving org's: it goes with a delete by its source or a retention rule
+  there (sources start with `otel:`), then a purge, or with that org. No setting exports the calls without their
+  prompts and replies: leave the endpoint unset to export none, or name the orgs to export with
+  `AMPUP_MEMORY_TRACE_ORGS`.
+- **The server's log** can name a forgotten record. A forget can log who forgot it and parts of its source name, the
+  last part included (`mcp:…:note:…:pricing`). That part can be the writer's own words. Other lines name sources too,
+  some of them whole. No forget, purge or org delete changes the log: whoever runs the server sets how long it is
+  kept.
 
 ## Retention
 

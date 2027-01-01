@@ -17,9 +17,8 @@ pub(super) async fn handle(
     // A read is decided by the directory requests are signed in by (`Directory::behind`); a change, by the
     // directory at most the max staleness old.
     let dir = match field("op") {
-        "entity_owners" | "list_proposals" | "entity_graph" | "get_proposal" | "list_conflicts" => {
-            Directory::behind(store).await?
-        }
+        "entity_owners" | "list_proposals" | "entity_graph" | "get_proposal" | "list_conflicts"
+        | "list_resolutions" => Directory::behind(store).await?,
         _ => Directory::load(store).await?,
     };
     crate::phases::mark("governance directory");
@@ -34,7 +33,12 @@ pub(super) async fn handle(
     // A viewer reads the review lists and the graph, and changes nothing: no owner, proposal, decision or fact.
     let reads = matches!(
         field("op"),
-        "entity_owners" | "list_proposals" | "entity_graph" | "get_proposal" | "list_conflicts"
+        "entity_owners"
+            | "list_proposals"
+            | "entity_graph"
+            | "get_proposal"
+            | "list_conflicts"
+            | "list_resolutions"
     );
     if !reads && dir.reads_only(who.user(), via, &scope) {
         return Err(crate::people::directory::Refused(format!(
@@ -43,9 +47,14 @@ pub(super) async fn handle(
         ))
         .into());
     }
+    // Whether its people decide between themselves (the org's `member_decisions`), and the caller is one: signed in as
+    // themselves, never a key.
+    let members = dir.member_decisions(org) && via.person && via.key.is_none();
     let result = match field("op") {
-        "add_fact" | "check_conflicts" | "list_conflicts" | "resolve_conflict" => {
-            Ok(super::conflict_ops::handle(store, &reader, admin, &scope, req).await?)
+        "share_note" => Ok(super::note_share::handle(store, &reader, members, &scope, req).await?),
+        "add_fact" | "check_conflicts" | "list_conflicts" | "resolve_conflict"
+        | "list_resolutions" | "reopen_conflict" => {
+            Ok(super::conflict_ops::handle(store, &reader, admin, members, &scope, req).await?)
         }
         "set_entity_owner" => serde_json::to_value(
             store
@@ -146,7 +155,12 @@ pub(super) async fn handle(
     // What an action changed (an owner, a proposal, a decision, a fact) shows on the next graph read, built then.
     if !matches!(
         field("op"),
-        "entity_owners" | "list_proposals" | "entity_graph" | "get_proposal" | "list_conflicts"
+        "entity_owners"
+            | "list_proposals"
+            | "entity_graph"
+            | "get_proposal"
+            | "list_conflicts"
+            | "list_resolutions"
     ) {
         // And on the next read of the review lists, for whoever changed it first of all.
         // Named by its op, one of those matched above (never who made it, nor what it named).

@@ -44,8 +44,23 @@ impl std::error::Error for Panicked {}
 /// How long after a panic a loop starts again ([`restarted`]): well within what waits on one (the writer lease).
 const AGAIN: Duration = Duration::from_secs(5);
 
-/// `work`, `job`'s for `of` (a scope, an episode's id, a step), its panic an error.
-pub async fn caught<T>(
+/// `work`, `job`'s for `of` (a scope, an episode's id, a step), its panic an error. A round of the loop runs meanwhile
+/// ([`crate::loops`]).
+pub fn caught<T>(
+    job: &'static str,
+    of: impl Display,
+    work: impl Future<Output = T>,
+) -> impl Future<Output = Result<T, Panicked>> {
+    // Boxed now: a piece in a piece otherwise takes twice the stack of the one in it, at each level.
+    let work = Box::pin(work);
+    async move {
+        let _piece = crate::loops::piece(&of);
+        whole(job, of, work).await
+    }
+}
+
+/// [`caught`], for a whole loop: with its sleeps between two rounds.
+pub async fn whole<T>(
     job: &'static str,
     of: impl Display,
     work: impl Future<Output = T>,
@@ -72,7 +87,7 @@ pub async fn tried<T>(
 
 /// Runs `job`'s loop, and starts it again after a panic; it ends when the loop returns.
 pub async fn restarted<F: Future<Output = ()>>(job: &'static str, mut start: impl FnMut() -> F) {
-    while caught(job, "its loop, started again", start())
+    while whole(job, "its loop, started again", start())
         .await
         .is_err()
     {

@@ -13,7 +13,7 @@ use std::path::Path;
 use anyhow::{Result, bail};
 use serde_json::Value;
 
-use super::{Conversation, Found, Item, Turn, base, files_in, read_json, time};
+use super::{Conversation, Found, Item, NOTHING_SAID, Turn, base, files_in, read_json, time};
 
 pub fn read(path: &Path) -> Result<Found> {
     let files = files_in(path, &|n| is_conversations(base(n)))?;
@@ -37,7 +37,7 @@ pub fn read(path: &Path) -> Result<Found> {
                     found.items.push(Item::Conversation(conv))
                 }
                 Some(_) => {}
-                None => found.skip("with nothing said in them"),
+                None => found.skip(NOTHING_SAID),
             }
         }
     }

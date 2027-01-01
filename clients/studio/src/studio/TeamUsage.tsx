@@ -3,7 +3,8 @@
 // `/browse {op: "team_usage"}` (usageData.ts), which answers everyone's to an org's admin while the org shows its
 // people's activity, and the reader's own alone to anyone else.
 import { useContext, useEffect, useMemo, useRef, useState } from "react";
-import { ago } from "../memory/format";
+import { browse } from "../memory/api";
+import { ago, when } from "../memory/format";
 import { useOption } from "../memory/hashOptions";
 import { InfoTip } from "../memory/InfoTip";
 import type { Selection } from "../memory/types";
@@ -44,6 +45,7 @@ import {
   comparable,
   FOLDERS,
   counting,
+  prsUnsplit,
   medianOf,
   short,
   namesOf,
@@ -69,7 +71,9 @@ import {
   type Unit,
   type View,
 } from "./usageData";
+import { MemoryWork, TaughtBy, helpShares, isFigure, useContributors, type Contrib } from "./usageMemory";
 import { METRICS, type Metric } from "./usageMetrics";
+import { isWork, LookList, MERGED_GITHUB, WorkDetail, type Look } from "./usageWork";
 import { count } from "./traceStats";
 import "./learned.css";
 import "./usage.css";
@@ -91,7 +95,9 @@ const TIPS = {
   sessions: "Conversations with an agent. One picked up again later is the same session.",
   merged: "Pull requests merged that an agent session opened or pushed to. One that several sessions touched counts once.",
   looks: "Figures well outside the rest of the team's, with enough work behind them to mean something. A place to ask, not a verdict.",
+  advice: "Of all the help advice gave teammates' sessions, how much came of this person's sessions. Advice several people taught is split between them, and their own sessions don't count. It is over all their sessions, whatever the page is narrowed to.",
   last: "When they last took a step in an agent session.",
+  undone: "Pull requests an agent session opened or pushed to that were reverted, or that broke something a later one fixed. The newest first; select one to open its session.",
 };
 const LEAST = "At least this: some of their sessions haven't said what they used, and their machine hasn't sent its own count yet";
 const same = (a: string | undefined, b: string | undefined) => (a ?? "").toLowerCase() === (b ?? "").toLowerCase();
@@ -270,6 +276,9 @@ function LeftOut({ b, ps, f, unit, error }: { error?: Error; b: Book; ps: Person
   const says = [
     (old || error) && `These figures are from ${ago(b.at)}${error ? ", and couldn't be read again" : ""}.`,
     share > 0 && `The list price leaves out ${listed(models)}, ${pc(share)} of the tokens: no list price is known for ${models.length === 1 ? "it" : "them"}.`,
+    b.prsFrom === "reading" && "Still counting pull requests on GitHub: these are the ones the sessions saw.",
+    !b.prsFrom && ps.some((p) => p.prs.length) && "Pull requests are the ones the sessions saw merged or closed: there may be more.",
+    prsUnsplit(ps, f) && "GitHub doesn't say which agent wrote a pull request, so they aren't counted for one agent.",
     told < all && `Tokens are known for ${n0(told)} of ${n0(all)} sessions, so totals are at least this: the rest ran before the plugin counted them, or haven't ended.`,
     b.scripts > 0 && ps.length === b.people.length && `${n0(b.scripts)} ${b.scripts === 1 ? "session" : "sessions"} opened by scripts and test runs ${b.scripts === 1 ? "isn't" : "aren't"} counted.`,
   ].filter((x): x is string => typeof x === "string");
@@ -468,7 +477,6 @@ function Sent({ ps: who, vs: rival, f }: { ps: Person[]; vs?: Person; f: Filter 
           <Ranked
             rows={sentRows(ps, k, vs)}
             two={!!vs}
-            most={8}
             say={(x) => (k === "work" || vs ? count(x) : `${n0(x)} ${x === 1 ? "turn" : "turns"}`)}
           />
         </Panel>
@@ -482,16 +490,22 @@ const useCorners = (b?: Book) => useMemo(() => (b ? cornersOf(b) : { axes: [], t
 
 /* ---------- Team usage ---------- */
 
-function Meter({ s, id, was }: { s: Side; id: string; was?: Side }) {
+function Meter({ s, id, was, onOpen }: { s: Side; id: string; was?: Side; onOpen?: () => void }) {
   const m = metric(id);
   const say = (v: number) => sayOf(m, v);
   const [v, v0] = [s.figures[id], was?.figures[id]];
   const up = m.best > m.worst;
   const moved = v != null && v0 != null && say(v) !== say(v0);
   return (
-    <div className="tu-meter">
+    <div className={`tu-meter${onOpen ? " tu-opens" : ""}`}>
       <span className="tu-named">
-        {m.name}
+        {onOpen ? (
+          <button type="button" className="tu-open" onClick={onOpen}>
+            {m.name}
+          </button>
+        ) : (
+          m.name
+        )}
         <HowTip m={m} sides={[{ ...s, name: "Here" }]} />
       </span>
       <b>{v == null ? "—" : say(v)}</b>
@@ -503,7 +517,6 @@ function Meter({ s, id, was }: { s: Side; id: string; was?: Side }) {
   );
 }
 
-type Look = { tone: "bad" | "warn"; big: string; title: string; text: string; act: string; go: () => void };
 const DAY = 86_400_000_000;
 /** The fewest pull requests before someone's are worth calling out by name: more than a rate needs to show. */
 const LOOK_PRS = 10;
@@ -538,6 +551,7 @@ function looksOf(b: Book, sides: { p: Person; s: Side }[], roster: () => void): 
       big: pc(s.figures.green!),
       title: `${p.name}'s PRs rarely pass CI first time`,
       text: peer ? `${peer.p.name} works in the same repo and passes ${pc(peer.s.figures.green!)}.` : "Running the tests before the PR opens would save a round.",
+      of: "merged",
       act: peer ? "Compare the two" : `Open ${p.name}`,
       go: open(p, peer?.p),
       who: [p],
@@ -549,6 +563,7 @@ function looksOf(b: Book, sides: { p: Person; s: Side }[], roster: () => void): 
       big: pc(1 - s.figures.kept!),
       title: `Much of ${p.name}'s work doesn't land`,
       text: "The share of their finished PRs that were closed unmerged, or undone after merging.",
+      of: "merged",
       act: `Open ${p.name}`,
       go: open(p),
       who: [p],
@@ -561,6 +576,7 @@ function looksOf(b: Book, sides: { p: Person; s: Side }[], roster: () => void): 
       big: String(quiet.length),
       title: `${listed(quiet.map((p) => p.name))} ${quiet.length === 1 ? "hasn't" : "haven't"} used an agent this week`,
       text: "They did earlier this month. Ask what got in the way.",
+      of: "sessions",
       act: "See the team",
       go: roster,
       who: quiet,
@@ -592,54 +608,123 @@ function looksOf(b: Book, sides: { p: Person; s: Side }[], roster: () => void): 
 const COLS: { id: string; name: string; tip?: string; how?: string; num?: boolean }[] = [
   { id: "name", name: "Person" },
   { id: "spend", name: "List price", num: true, tip: TIPS.spend },
+  { id: "each", name: "Per person", num: true, tip: "The team's total divided by its people with a session, or any tokens used, in the period. It compares teams of different sizes." },
   { id: "sessions", name: "Sessions", num: true, tip: TIPS.sessions },
   { id: "merged", name: "PRs merged", num: true, tip: TIPS.merged },
-  { id: "kept", name: "Kept", num: true, how: "kept" },
+  { id: "kept", name: metric("kept").name, num: true, how: "kept" },
   { id: "green", name: "CI first time", num: true, how: "green" },
-  { id: "stepped", name: "Stepped in", num: true, how: "stepped" },
+  { id: "stepped", name: metric("stepped").name, num: true, how: "stepped" },
+  { id: "advice", name: "Advice share", num: true, tip: TIPS.advice },
   { id: "plan", name: "Plan", num: true, tip: TIPS.plan },
   { id: "last", name: "Last used", num: true, tip: TIPS.last },
 ];
 
-function Roster({ b, f, unit, v: view }: { b: Book; f: Filter; unit: Unit; v: View }) {
+/** The people the table shows at first, and how many more each ask adds. */
+const ROSTER = 8;
+const ROSTER_MORE = 25;
+/** The people past which the table opens by team, where there are teams. */
+const BY_TEAM = 100;
+/** A row: one person, or a team's people together. */
+type Line = { key: string; name: string; under: string; title?: string; link?: string; ps: Person[] };
+
+function Roster({ b, f, unit, v: view, contrib }: { b: Book; f: Filter; unit: Unit; v: View; contrib: Contrib }) {
+  const [most, setMost] = useState(ROSTER);
+  const [q, setQ] = useState("");
+  const helps = useMemo(() => helpShares(contrib), [contrib.data]);
+  const helpOf = (l: Line) => {
+    const each = l.ps.flatMap((p) => helps?.get(p.user.toLowerCase()) ?? []);
+    return each.length ? { share: sum(each, (h) => h.share), taught: sum(each, (h) => h.taught) } : undefined;
+  };
+  const [listRaw, setList] = useOption("list");
+  const teamed = b.teams.length > 1;
+  const teams = teamed && (listRaw === "teams" || (listRaw !== "people" && b.people.length > BY_TEAM));
+  const lines = useMemo((): Line[] => {
+    if (!teams)
+      return b.people.map((p) => ({ key: p.user, name: p.name, under: listed(namesOf(p, "repo", b)), title: p.user, link: usageLink(p.user), ps: [p] }));
+    const on = new Set(b.teams.flatMap((t) => t.people));
+    const none = b.people.filter((p) => !on.has(p));
+    const size = (ps: Person[]) => `${n0(ps.length)} ${ps.length === 1 ? "person" : "people"}`;
+    return [
+      ...b.teams.map((t) => ({ key: `team:${t.name}`, name: t.name, under: size(t.people), link: whoseLink({ team: t.name }), ps: t.people })),
+      ...(none.length ? [{ key: "none", name: "On no team", under: size(none), ps: none }] : []),
+    ];
+  }, [b, teams]);
   const mid = useMemo(() => medianOf(b.people.map((p) => sideOf(p.name, [p], f, b))), [b, f]);
   // `-spend` sorts down, `spend` up.
   const [sort, setSort] = useOption("sort", "-spend");
   // A column of dashes says nothing: plans show once someone's machine sent one.
   const { axes } = useContext(CornersOf);
   const cols = COLS.filter(
-    (c) => (c.id !== "plan" || b.people.some((p) => p.plans.length)) && (c.id !== "green" || axes.some((x) => x.id === "green")),
+    (c) => (c.id !== "each" || teams) && (c.id !== "plan" || (!teams && b.people.some((p) => p.plans.length))) && (c.id !== "green" || axes.some((x) => x.id === "green")) && (c.id !== "advice" || !!helps),
   );
   const by = cols.find((c) => c.id === sort.replace(/^-/, ""))?.id ?? "spend";
   const down = sort.startsWith("-");
-  const rows = b.people.map((p) => {
-    const mine = useOf(p, f);
+  const asked = q.trim().toLowerCase();
+  // A team is found by its people too, as someone looks for whose team a person is on.
+  const found = asked
+    ? lines.filter((l) => `${l.name} ${l.ps.map((p) => `${p.name} ${p.user} ${teams ? "" : namesOf(p, "repo", b).join(" ")}`).join(" ")}`.toLowerCase().includes(asked))
+    : lines;
+  const rows = found.map((l) => {
+    const each = seriesOf(l.ps, "person", f, unit, b);
     return {
-      p,
-      s: sideOf(p.name, [p], f, b),
-      v: total([p], f, unit),
-      tokens: sum(mine, (c) => c.tokens),
-      days: seriesOf([p], "person", f, unit, b)[0]?.days ?? [],
+      l,
+      s: sideOf(l.name, l.ps, f, b),
+      v: total(l.ps, f, unit),
+      tokens: sum(l.ps, (p) => sum(useOf(p, f), (c) => c.tokens)),
+      days: Array.from({ length: b.days }, (_, k) => sum(each, (x) => x.days[k] ?? 0)),
+      last: Math.max(...l.ps.map((p) => p.lastAt)),
     };
   });
-  const key = ({ p, s, v }: (typeof rows)[number]): number | string | null =>
-    by === "name" ? p.name : by === "spend" ? v : by === "plan" ? (planOf(p, view.on.harness)?.used ?? null) : by === "last" ? p.lastAt : by === "sessions" || by === "merged" ? s[by] : (s.figures[by] ?? null);
+  const key = ({ l, s, v, last }: (typeof rows)[number]): number | string | null =>
+    by === "name" ? l.name.toLowerCase() : by === "spend" ? v : by === "each" ? v / l.ps.length : by === "plan" ? (planOf(l.ps[0]!, view.on.harness)?.used ?? null) : by === "last" ? last : by === "advice" ? (helpOf(l)?.share ?? 0) : by === "sessions" || by === "merged" ? s[by] : (s.figures[by] ?? null);
   // Someone with no figure comes last, whichever way it is sorted.
   const sorted = [...rows].sort((x, y) => {
     const [a, z] = [key(x), key(y)];
     if (a == null || z == null) return a === z ? 0 : a == null ? 1 : -1;
     return (a < z ? -1 : a > z ? 1 : 0) * (down ? -1 : 1);
   });
+  const shown = sorted.length <= most + 1 ? sorted : sorted.slice(0, most);
+  const left = sorted.length - shown.length;
   const rate = (x: number | null | undefined, say: (v: number) => string, weak: boolean) => (
     <td className={`tu-n${x != null && weak ? " tu-weak" : ""}`}>{x == null ? <i className="tu-few">too few</i> : say(x)}</td>
   );
   return (
     <Panel
       id="tu-roster"
-      title="The team"
+      title={teams ? "Teams" : "The team"}
       cls="tu-w12 tu-roster"
-      tip={`Everyone with a session in the period. A rate shows once there are at least ${RATE_MIN} sessions or PRs behind it. The shape is each person's spider chart: bigger is better. A + is at least that much: not all their sessions are counted yet.`}
-      end={<span className="tu-aside">Select someone to open their profile</span>}
+      tip={`${teams ? "Each team's people together, wherever they worked. Someone on two teams counts in both, so teams can add up to more than the whole." : "Everyone with a session in the period."} A rate shows once there are at least ${RATE_MIN} sessions or PRs behind it. The shape is each ${teams ? "team" : "person"}'s spider chart: bigger is better. A + is at least that much: not all their sessions are counted yet.`}
+      end={
+        <span className="tu-aside tu-roster-end">
+          {b.people.length > ROSTER + 1 ? (
+            <input
+              className="tu-q tu-find"
+              type="search"
+              placeholder={teams ? "Find a team or person" : `Find one of ${n0(b.people.length)} people, or a repo`}
+              aria-label={teams ? "Find a team" : "Find a person or repo"}
+              value={q}
+              onChange={(e) => setQ(e.target.value)}
+            />
+          ) : (
+            `Select ${teams ? "a team to see its people" : "someone to open their profile"}`
+          )}
+          {teamed && (
+            <Seg
+              label="Rows"
+              items={[
+                ["teams", "Teams"],
+                ["people", "People"],
+              ]}
+              on={teams ? "teams" : "people"}
+              set={(x) => {
+                setList(x);
+                setQ("");
+                setMost(ROSTER);
+              }}
+            />
+          )}
+        </span>
+      }
     >
       <div className="tu-scroll">
         <table>
@@ -648,15 +733,15 @@ function Roster({ b, f, unit, v: view }: { b: Book; f: Filter; unit: Unit; v: Vi
               {cols.flatMap((c) => {
                 const on = by === c.id;
                 const th = (
-                  <th key={c.id} className={c.num ? "tu-n" : undefined} aria-sort={on ? (down ? "descending" : "ascending") : undefined}>
+                  <th key={c.id} className={c.id === "plan" ? "tu-n tu-c-plan" : c.num ? "tu-n" : undefined} aria-sort={on ? (down ? "descending" : "ascending") : undefined}>
                     <button type="button" className={on ? "tu-on" : ""} onClick={() => setSort(on ? (down ? c.id : `-${c.id}`) : c.id === "name" ? c.id : `-${c.id}`)}>
-                      {c.id === "spend" && unit === "tokens" ? "Tokens" : c.name}
+                      {c.id === "spend" && unit === "tokens" ? "Tokens" : c.id === "name" && teams ? "Team" : c.name}
                       {on && (down ? " ↓" : " ↑")}
                     </button>
                     {c.how ? (
                       <HowTip m={metric(c.how)} name={c.name} />
                     ) : (
-                      c.tip && <InfoTip label={`About ${c.name}`}>{c.id === "spend" && unit === "tokens" ? TIPS.tokens : c.tip}</InfoTip>
+                      c.tip && <InfoTip label={`About ${c.name}`}>{c.id === "spend" && unit === "tokens" ? TIPS.tokens : c.id === "merged" && b.prsFrom === "github" ? MERGED_GITHUB : c.tip}</InfoTip>
                     )}
                   </th>
                 );
@@ -673,46 +758,63 @@ function Roster({ b, f, unit, v: view }: { b: Book; f: Filter; unit: Unit; v: Vi
             </tr>
           </thead>
           <tbody>
-            {sorted.map(({ p, s, v: amt, tokens, days }) => {
+            {shown.map(({ l, s, v: amt, tokens, days, last }) => {
               const max = Math.max(...days, 0);
-              const link = usageLink(p.user);
+              const link = l.link;
+              const least = short(b, l.ps, f);
+              const help = helpOf(l);
+              const who = (
+                <>
+                  {!teams && <Face p={l.ps[0]!} />}
+                  <span>
+                    <b>{l.name}</b>
+                    <small>{l.under}</small>
+                  </span>
+                </>
+              );
               return (
                 <tr
-                  key={p.user}
-                  className={s.sessions || tokens ? undefined : "tu-idle"}
+                  key={l.key}
+                  className={[!(s.sessions || tokens) && "tu-idle", !link && "tu-still"].filter(Boolean).join(" ") || undefined}
                   onClick={(e) => {
-                    if (!(e.target as Element).closest("a")) goTo(link);
+                    if (link && !(e.target as Element).closest("a")) goTo(link);
                   }}
                 >
                   <td>
-                    <a className="tu-who" href={link} title={p.user}>
-                      <Face p={p} />
-                      <span>
-                        <b>{p.name}</b>
-                        <small>{listed(namesOf(p, "repo", b))}</small>
-                      </span>
-                    </a>
+                    {link ? (
+                      <a className="tu-who" href={link} title={l.title}>
+                        {who}
+                      </a>
+                    ) : (
+                      <span className="tu-who">{who}</span>
+                    )}
                   </td>
                   <td className="tu-c-shape">
                     <Mini s={s} />
                   </td>
-                  <td className="tu-n tu-strong" title={short(b, [p], f) ? LEAST : undefined}>
+                  <td className="tu-n tu-strong" title={least ? LEAST : undefined}>
                     {amt || !tokens ? show(unit)(amt) : <i className="tu-few">no price</i>}
-                    {short(b, [p], f) && amt > 0 && <span className="tu-least">+</span>}
+                    {least && amt > 0 && <span className="tu-least">+</span>}
                   </td>
                   <td className="tu-n tu-c-spark">
                     <span className="tu-spark" aria-hidden>
                       {max > 0 && days.map((d, i) => <i key={i} style={{ height: `${Math.max(4, (100 * d) / max)}%` }} />)}
                     </span>
                   </td>
+                  {teams && <td className="tu-n">{show(unit)(amt / l.ps.length)}</td>}
                   <td className="tu-n">{n0(s.sessions)}</td>
                   <td className="tu-n">{n0(s.merged)}</td>
                   {rate(s.figures.kept, pc, (s.figures.kept ?? 1) < 0.6)}
                   {cols.some((c) => c.id === "green") && rate(s.figures.green, pc, (s.figures.green ?? 1) < 0.5)}
                   {rate(s.figures.stepped, (x) => x.toFixed(2), stepsInMore(s, mid))}
+                  {helps && (
+                    <td className="tu-n" title={!teams && help ? `${n0(help.taught)} ${help.taught === 1 ? "note" : "notes"} taught` : undefined}>
+                      {!help?.share ? "—" : help.share < 0.01 ? "<1%" : pc(help.share)}
+                    </td>
+                  )}
                   {cols.some((c) => c.id === "plan") && (
                     <td className="tu-n tu-c-plan">
-                      {p.plans
+                      {l.ps[0]!.plans
                         .filter((x) => !view.on.harness || x.agent === view.on.harness)
                         .map((x) => (
                           <span key={x.agent} title={`${x.agent}${x.per && x.used != null ? `: ${x.used}% of the ${x.per} limit` : ""}`}>
@@ -720,21 +822,39 @@ function Roster({ b, f, unit, v: view }: { b: Book; f: Filter; unit: Unit; v: Vi
                             {x.used != null && <b className={x.used >= HOT ? "tu-weak" : undefined}> {x.used}%</b>}
                           </span>
                         ))}
-                      {!p.plans.length && "—"}
+                      {!l.ps[0]!.plans.length && "—"}
                     </td>
                   )}
-                  <td className="tu-n">{ago(p.lastAt)}</td>
+                  <td className="tu-n" title={when(last)}>{ago(last).replace(/ hours? ago$/, "h ago").replace(/ days? ago$/, "d ago").replace(/ min(ute)?s? ago$/, "m ago")}</td>
                 </tr>
               );
             })}
           </tbody>
         </table>
       </div>
+      {!sorted.length && <p className="tu-none tu-roster-none">No one matches.</p>}
+      {(left > 0 || shown.length > ROSTER + 1) && (
+        <div className="tu-more-row">
+          {left > 0 && (
+            <button type="button" onClick={() => setMost(most + ROSTER_MORE)}>
+              Show {Math.min(left, ROSTER_MORE)} more
+            </button>
+          )}
+          <span>
+            {n0(shown.length)} of {n0(sorted.length)}
+          </span>
+          {shown.length > ROSTER + 1 && (
+            <button type="button" onClick={() => setMost(ROSTER)}>
+              Show fewer
+            </button>
+          )}
+        </div>
+      )}
     </Panel>
   );
 }
 
-function Team({ b, before, v, unit }: { b: Book; before?: Book; v: View; unit: Unit }) {
+function Team({ sel, b, before, v, unit }: { sel: Selection; b: Book; before?: Book; v: View; unit: Unit }) {
   const [byRaw, setBy] = useOption("by", "model");
   const by = byOf(byRaw);
   const [, setSort] = useOption("sort", "-spend");
@@ -758,14 +878,22 @@ function Team({ b, before, v, unit }: { b: Book; before?: Book; v: View; unit: U
   // A change is said only where both periods were counted alike: else it is mostly in the counting.
   const alike = !!was && comparable(counting(b, b.people, f), counting(before!, before!.people, was));
   const change = T0 > 0 && alike ? T / T0 - 1 : null;
+  const contrib = useContributors(sel, v.days, b.of === "everyone");
   const roster = () => {
     setSort("last");
     document.getElementById("tu-roster")?.scrollIntoView({ behavior: "smooth", block: "start" });
   };
   const looks = useMemo(() => looksOf(b, b.people.map((p) => ({ p, s: sideOf(p.name, [p], {}, b) })), roster), [b]);
   const kinds = kindRows(b.people);
+  // Where anyone's plan is known it stands in place of How it ran, which counts the sessions.
+  const plans = b.people.some((p) => p.plans.length);
+  // The figure open in the side panel, if any, by its id: how the work went (`isWork`), or one of the memory's.
+  const [detail, setDetail] = useOption("detail");
   return (
     <div className="tu-grid">
+      {isWork(detail) && (
+        <WorkDetail id={detail} sel={sel} b={b} before={before} f={f} v={v} now={t} was={t0} looks={looks} kinds={kinds} onOpen={setDetail} />
+      )}
       <Panel cls="tu-hero">
         <div className="tu-cell tu-cell-big">
           <h2>
@@ -811,37 +939,51 @@ function Team({ b, before, v, unit }: { b: Book; before?: Book; v: View; unit: U
           </dl>
         </div>
         <div className="tu-cell">
+          {plans && (
+            <div className="tu-opens tu-ran">
+              <h2>
+                <button type="button" className="tu-open" onClick={() => setDetail("sessions")}>
+                  Agent sessions, last {v.days} days
+                </button>
+                <InfoTip label="About agent sessions">{TIPS.sessions}</InfoTip>
+              </h2>
+              <b className="tu-huge">{n0(t.sessions)}</b>
+            </div>
+          )}
           <h2>Did the work land?</h2>
           <div className="tu-two">
-            <div>
+            <div className="tu-opens">
               <b className="tu-big">{n0(t.merged)}</b>
               <span className="tu-named">
-                {t.merged === 1 ? "PR merged" : "PRs merged"}
-                <InfoTip label="About PRs merged">{TIPS.merged}</InfoTip>
+                <button type="button" className="tu-open" onClick={() => setDetail("merged")}>
+                  {t.merged === 1 ? "PR merged" : "PRs merged"}
+                </button>
+                <InfoTip label="About PRs merged">{b.prsFrom === "github" ? MERGED_GITHUB : TIPS.merged}</InfoTip>
               </span>
             </div>
             <div>
               <b className="tu-big">{t.figures.perPr == null ? "—" : usd(t.figures.perPr)}</b>
               <span className="tu-named">
                 {t.noPrice ? "cost not fully known" : t.costed < active ? `each at list price, for the ${t.costed} people fully counted` : "each, at list price"}
-                <HowTip m={metric("perPr")} name="list price per merged PR" sides={[{ ...t, name: "Here" }]} />
+                <HowTip m={metric("perPr")} sides={[{ ...t, name: "Here" }]} />
               </span>
             </div>
           </div>
-          <Meter s={t} id="well" was={t0} />
-          <Meter s={t} id="kept" was={t0} />
-          {t.figures.green != null && <Meter s={t} id="green" was={t0} />}
+          <Meter s={t} id="well" was={t0} onOpen={() => setDetail("well")} />
+          {t.figures.green != null && <Meter s={t} id="green" was={t0} onOpen={() => setDetail("merged")} />}
         </div>
-        {b.people.some((p) => p.plans.length) ? (
+        {plans ? (
           <Plans b={b} agent={v.on.harness} />
         ) : (
         <div className="tu-cell">
           <h2>How it ran</h2>
           <div className="tu-two">
-            <div>
+            <div className="tu-opens">
               <b className="tu-big">{n0(t.sessions)}</b>
               <span className="tu-named">
-                {t.sessions === 1 ? "session" : "sessions"}
+                <button type="button" className="tu-open" onClick={() => setDetail("sessions")}>
+                  {t.sessions === 1 ? "session" : "sessions"}
+                </button>
                 <InfoTip label="About sessions">{TIPS.sessions}</InfoTip>
               </span>
             </div>
@@ -849,7 +991,7 @@ function Team({ b, before, v, unit }: { b: Book; before?: Book; v: View; unit: U
               <b className="tu-big">{t.figures.stepped == null ? "—" : t.figures.stepped.toFixed(2)}</b>
               <span className="tu-named">
                 times stepped in, each
-                <HowTip m={metric("stepped")} name="stepping in" sides={[{ ...t, name: "Here" }]} />
+                <HowTip m={metric("stepped")} sides={[{ ...t, name: "Here" }]} />
               </span>
             </div>
           </div>
@@ -869,25 +1011,31 @@ function Team({ b, before, v, unit }: { b: Book; before?: Book; v: View; unit: U
       </Panel>
       {looks.length > 0 && (
         <Panel title="Worth a look" tip={TIPS.looks} cls="tu-w4 tu-mid12" end={narrowedBy(v.on) ? <span className="tu-aside">All sessions, {v.days} days</span> : undefined}>
-          <ul className="tu-looks">
-            {looks.map((w) => (
-              <li key={w.title}>
-                <button type="button" onClick={w.go}>
-                  <b className={`tu-${w.tone}`}>{w.big}</b>
-                  <span>
-                    <strong>{w.title}</strong>
-                    <span>{w.text}</span>
-                    <em>{w.act} →</em>
-                  </span>
-                </button>
-              </li>
-            ))}
-          </ul>
+          <LookList looks={looks} />
         </Panel>
       )}
-      <Roster b={b} f={f} unit={unit} v={v} />
+      <Roster b={b} f={f} unit={unit} v={v} contrib={contrib} />
+      {b.of === "everyone" && (
+        <>
+          <header className="tu-part">
+            <h2>What the memory did</h2>
+            <span className="tu-aside">{narrowedBy(v.on) ? `All sessions, ${v.days} days` : `Last ${v.days} days`}</span>
+          </header>
+          <MemoryWork
+            sel={sel}
+            b={b}
+            days={v.days}
+            contrib={contrib}
+            open={isFigure(detail) ? detail : null}
+            onOpen={setDetail}
+          />
+        </>
+      )}
+      <header className="tu-part">
+        <h2>Where it goes</h2>
+      </header>
       <Panel
-        title="Where it goes"
+        title="People, models and repos"
         cls="tu-w12"
         tip="From each person, through the model that answered, to the repo it worked in. Select a model or repo to narrow the whole page, or a person to open them."
         end={
@@ -912,7 +1060,7 @@ function Team({ b, before, v, unit }: { b: Book; before?: Book; v: View; unit: U
         <Ranked rows={rowsOf("repo", b.people, f, unit, b)} say={say} />
       </Panel>
       <Panel title="Tools" cls={kinds.length ? "tu-w4" : "tu-w6"} tip={TIPS.tools} end={<Whole v={v} />}>
-        <Ranked rows={toolRows(b.people)} say={(x) => `${count(x)} calls`} />
+        <Ranked rows={toolRows(b.people)} say={(x) => `${count(x)} ${x === 1 ? "call" : "calls"}`} />
       </Panel>
       {kinds.length > 0 && (
         <Panel title="Kinds of task" cls="tu-w4" tip={TIPS.kinds} end={<Whole v={v} />}>
@@ -920,7 +1068,45 @@ function Team({ b, before, v, unit }: { b: Book; before?: Book; v: View; unit: U
         </Panel>
       )}
       <Sent ps={b.people} f={f} />
+      <Undone sel={sel} b={b} v={v} />
     </div>
+  );
+}
+
+type Undone = { repo: string; number: number | null; branch?: string | null; kind: "reverted" | "regression"; at: number; by: number | null; user: string; session: string };
+
+/** The newest reverts and regressions, each opening the session behind it: an org admin's, read only where the page
+ * already counts some. */
+function Undone({ sel, b, v }: { sel: Selection; b: Book; v: View }) {
+  const some = b.of === "everyone" && b.people.some((p) => p.prs.some((r) => r.state === "reverted" || r.state === "regression"));
+  const [got, setGot] = useState<{ days: number; rows: Undone[] } | null>(null);
+  useEffect(() => {
+    if (!some) return;
+    let live = true;
+    browse<{ prs?: { reverts?: Undone[] } | null }>({ op: "agent_sessions", whose: "all", days: v.days, limit: 1, automated: false }, sel).then(
+      (a) => live && setGot({ days: v.days, rows: a.prs?.reverts ?? [] }),
+      () => live && setGot(null),
+    );
+    return () => {
+      live = false;
+    };
+  }, [some, v.days, sel]);
+  if (!some || got?.days !== v.days || !got.rows.length) return null;
+  return (
+    <Panel title="Reverts and regressions" tip={TIPS.undone} cls="tu-w12" end={<span className="tu-aside">{narrowedBy(v.on) ? `All sessions, ${v.days} days` : "From agent sessions"}</span>}>
+      <ul className="tu-undone">
+        {got.rows.map((r) => (
+          <li key={`${r.repo}${r.number ?? r.branch}${r.kind}`}>
+            <a href={`#/sessions?${new URLSearchParams({ show: "all", open: r.session })}`}>
+              <b>{r.number != null ? `${r.repo}#${r.number}` : `${r.repo} (${r.branch ?? "branch"})`}</b>
+              <span>{r.kind === "reverted" ? `Reverted${r.by != null ? ` by #${r.by}` : ""}` : `Broke something${r.by != null ? `, fixed by #${r.by}` : ""}`}</span>
+              <span>{b.people.find((p) => same(p.user, r.user))?.name ?? r.user}</span>
+              <time title={when(r.at)}>{ago(r.at)}</time>
+            </a>
+          </li>
+        ))}
+      </ul>
+    </Panel>
   );
 }
 
@@ -939,7 +1125,7 @@ export function TeamUsage({ sel }: { sel: Selection }) {
     <div className="studio tu">
       <Top b={mineOnly ? undefined : b} v={v} unit={unit} whose={mineOnly ? undefined : v.of ? { team: v.of } : "everyone"}>
         <h1>Usage</h1>
-        <p>{b && !mineOnly ? `${n0(sum(b.people, (p) => p.sessions))} agent sessions by ${b.people.length} ${b.people.length === 1 ? "person" : "people"}${b.team ? ` in ${b.team}` : ""}` : "What your team's agents use, and how it goes"}</p>
+        <p>What your team&apos;s agents use, and how it goes</p>
       </Top>
       <Waiting got={got}>
         {!b ? null : mineOnly ? (
@@ -957,7 +1143,7 @@ export function TeamUsage({ sel }: { sel: Selection }) {
           <>
             <LeftOut b={b} ps={b.people} f={f} unit={unit} error={got.error} />
             <CornersOf.Provider value={corners}>
-              <Team b={b} before={before} v={v} unit={unit} />
+              <Team sel={sel} b={b} before={before} v={v} unit={unit} />
             </CornersOf.Provider>
           </>
         )}
@@ -1022,6 +1208,8 @@ function Figures({ a, other, you, vs, on, setOn }: { a: Side; other?: Side; you:
   );
 }
 
+/** How far apart two figures are, of their scale, before one is said to be ahead: 84% beside 87% isn't. */
+const GAP = 0.1;
 function Summary({ a, mid, own, v }: { a: Side; mid?: Side; own?: boolean; v: View }) {
   const { axes } = useContext(CornersOf);
   if (!shaped(a, axes))
@@ -1048,16 +1236,16 @@ function Summary({ a, mid, own, v }: { a: Side; mid?: Side; own?: boolean; v: Vi
   if (!best || !worst) return <p className="tu-sum">Too few teammates have enough work for a team median.</p>;
   return (
     <p className="tu-sum">
-      {best.gap > 0.02 ? (
+      {best.gap > GAP ? (
         <>
-          {own ? "You're" : `${a.name} is`} furthest ahead of the team median on <b>{best.x.corner!.name}</b> {against(best.x)}.
+          {own ? "You're" : `${a.name} is`} furthest ahead of the team median on <b>{best.x.name}</b> {against(best.x)}.
         </>
       ) : (
-        <>{own ? "You're" : `${a.name} is`} close to or under the team median throughout.</>
+        <>{own ? "You're" : `${a.name} is`} not clearly ahead of the team median on anything.</>
       )}{" "}
-      {worst.gap < -0.02 ? (
+      {worst.gap < -GAP ? (
         <>
-          Furthest behind on <b>{worst.x.corner!.name}</b> {against(worst.x)}.
+          Furthest behind on <b>{worst.x.name}</b> {against(worst.x)}.
         </>
       ) : (
         "Nowhere clearly behind it."
@@ -1124,7 +1312,7 @@ function Compare({ b, p, vs }: { b: Book; p: Person; vs?: Person }) {
   );
 }
 
-function Profile({ b, p, vs, own, v, unit }: { b: Book; p: Person; vs?: Person; own?: boolean; v: View; unit: Unit }) {
+function Profile({ sel, b, p, vs, own, v, unit }: { sel: Selection; b: Book; p: Person; vs?: Person; own?: boolean; v: View; unit: Unit }) {
   const [on, setOn] = useState<string | null>(null);
   const { axes } = useContext(CornersOf);
   const [byRaw, setBy] = useOption("by", "model");
@@ -1229,7 +1417,7 @@ function Profile({ b, p, vs, own, v, unit }: { b: Book; p: Person; vs?: Person; 
         </Panel>
       )}
       <Panel title="Tools" tip={TIPS.tools} cls="tu-w4" end={<Whole v={v} />}>
-        <Ranked rows={toolRows([p], vs)} two={!!vs} say={(x) => (vs ? count(x) : `${count(x)} calls`)} />
+        <Ranked rows={toolRows([p], vs)} two={!!vs} say={(x) => (vs ? count(x) : `${count(x)} ${x === 1 ? "call" : "calls"}`)} />
       </Panel>
       <Panel title="Repos" tip={TIPS.repos} cls="tu-w4">
         <Ranked rows={of("repo")} two={!!vs} say={say} />
@@ -1247,6 +1435,14 @@ function Profile({ b, p, vs, own, v, unit }: { b: Book; p: Person; vs?: Person; 
         </Panel>
       )}
       <Sent ps={[p]} vs={vs} f={f} />
+      <TaughtBy
+        key={`${p.user} ${vs?.user ?? ""}`}
+        sel={sel}
+        days={v.days}
+        own={own}
+        a={{ user: own ? undefined : p.user, name: p.name }}
+        b={vs && { user: vs.user, name: vs.name }}
+      />
     </div>
   );
 }
@@ -1322,7 +1518,7 @@ export function PersonUsage({ sel, person, me }: { sel: Selection; person?: stri
           <>
             <LeftOut b={b} ps={vs ? [p, vs] : [p]} f={f} unit={unit} error={got.error} />
             <CornersOf.Provider value={corners}>
-              <Profile b={b} p={p} vs={vs} own={own} v={v} unit={unit} />
+              <Profile sel={sel} b={b} p={p} vs={vs} own={own} v={v} unit={unit} />
             </CornersOf.Provider>
           </>
         )}

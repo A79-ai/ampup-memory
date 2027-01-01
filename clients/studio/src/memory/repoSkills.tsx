@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { call, keep, keptAs, refused } from "./api";
+import { ApiError, call, keep, keptAs, refused } from "./api";
 import { Markdown } from "./markdown";
 import type { Focus, Selection } from "./types";
 import { transport, type RepoConnection } from "../transport";
@@ -12,7 +12,7 @@ import { ImportSkills } from "./importSkills";
 import { audience } from "./entity";
 import "./playground.css";
 import { useOption } from "./hashOptions";
-import { SessionTable, WentChip } from "../studio/sessionTable";
+import { personLabel, SessionTable, WentChip } from "../studio/sessionTable";
 import {
   BackLink,
   FilterSection,
@@ -51,12 +51,21 @@ type Graded = {
   /** Sessions in the last 7 days. */
   recent?: number;
 };
-type Change = { what?: string; why?: string };
+/** One change of a revision: its short `title` (none on one made before titles), its full text, why, and the sessions
+ * it came from (their ids in the skill's `uses`). */
+type Change = { title?: string | null; what?: string; why?: string; sessions?: string[] };
 type Proposal = {
+  /** An imported skill's revision, approved: agents are served it, unless undone since (a list says only whether). */
+  applied?: { at?: number } | boolean | null;
+  undone?: object | null;
+  /** The revision approved before this one, which agents are served while this one waits. */
+  accepted?: Pick<Proposal, "skill_md" | "applied"> | null;
   verdict: "revise" | "keep";
   summary: string;
   stale?: boolean;
   proposed_at?: number;
+  /** When a review last read the skill (µs), whether or not it proposed anything new. */
+  passed_at?: number;
   changes?: Change[];
   skill_md?: string | null;
   evidence?: { reviewed?: number; excerpts?: boolean };
@@ -70,6 +79,7 @@ type Pr = {
   number?: number;
   url?: string;
   state: "open" | "merged" | "closed";
+  /** Why its reviewers closed it; for an open one, why the approved revision wasn't written to it. */
   reason?: string;
   /** When it was last opened or updated (µs). */
   at?: number;
@@ -92,7 +102,7 @@ type Summary = {
   feedback: Tally;
   proposal: Pick<
     Proposal,
-    "verdict" | "summary" | "stale" | "proposed_at" | "pr" | "approved"
+    "verdict" | "summary" | "stale" | "proposed_at" | "pr" | "approved" | "applied"
   > | null;
 };
 /** A skill's row in a list: what the row shows, the rest read when it is opened ([`Detail`]). */
@@ -112,7 +122,7 @@ type Row = Pick<
     Graded,
     "uses" | "succeeded" | "failed" | "last_used" | "recent"
   >;
-  proposal: Pick<Proposal, "verdict" | "stale" | "pr" | "approved"> | null;
+  proposal: Pick<Proposal, "verdict" | "stale" | "pr" | "approved" | "applied" | "undone"> | null;
   /** An imported skill's readers: "me" (its importer), "org" or "group:<g>". */
   share?: string;
 };
@@ -133,6 +143,8 @@ type Detail = Omit<Summary, "proposal"> & {
   body: string;
   proposal: Proposal | null;
   may_review: boolean;
+  /** Whether this reader decides on its revision: an admin, or whoever imported it. */
+  may_approve?: boolean;
   /** An imported skill this reader may delete: they imported it, or they are an admin. */
   may_delete?: boolean;
   /** An imported skill's readers (its ACL), and who reads it as an import says it: `me`, `group:<g>` or `org`. */
@@ -292,7 +304,43 @@ const down = (t: Tally) => t.negative + t.very_negative;
 
 /** A skill whose newest review proposes a change nobody has acted on yet: what "Needs attention" lists. */
 const needsAttention = (p: Row["proposal"]) =>
-  !!p && p.verdict === "revise" && !p.stale && p.pr?.state !== "merged";
+  !!p && p.verdict === "revise" && !p.stale && !isLive(p) && p.pr?.state !== "merged";
+
+/** An imported skill's revision agents are served: approved, and not undone since. */
+const isLive = (p: Pick<Proposal, "applied" | "undone">) => !!p.applied && !p.undone;
+
+/** Someone approved or rejected its newest review, or it proposed no change: the next review is the dream's, once there
+ * is new evidence. A compiled skill's is never decided on, and the dream leaves those out. */
+const isDecided = ({ origin, proposal: p }: Detail) =>
+  origin !== "compiled" &&
+  !!p &&
+  (p.verdict === "keep" || !!p.applied || !!p.approved || p.pr?.state === "merged" || p.pr?.state === "closed");
+
+/** How long a review the server gave up answering is waited for (ms). */
+const REVIEW_WAIT_MS = 5 * 60_000;
+
+/** An imported skill's approved revision, which agents are served in place of what was imported: its newest, else the
+ * one approved before it. */
+const approvedOf = ({ proposal: p }: Detail) => {
+  const from = !p || p.stale ? null : isLive(p) ? p : p.accepted;
+  return from?.applied && from.skill_md ? from : null;
+};
+
+/** The text agents are served now. */
+const served = (d: Detail) => approvedOf(d)?.skill_md ?? d.body;
+
+/** Its versions, newest first, an approved revision the live one of them. */
+const versionsOf = (d: Detail) => {
+  const vs = d.versions ?? [];
+  const p = approvedOf(d);
+  if (!p?.skill_md) return vs;
+  const at = typeof p.applied === "object" ? (p.applied?.at ?? 0) : 0;
+  return [
+    { episode_id: APPROVED, at, live: true, body: p.skill_md },
+    ...vs.map((v) => ({ ...v, live: false })),
+  ];
+};
+const APPROVED = "approved";
 
 /** How long an approval waits for the connector to say it opened or updated the pull request: past it, the
  * approval failed (the file changed since, say) and may be asked again. */
@@ -490,7 +538,8 @@ function readable(body: string): string {
       ];
       return `**Sources:** ${named.join(", ")}`;
     })
-    .replace(/^\(AIP graph: `[^`]*`\)\s*$/m, "");
+    .replace(/^\(AIP graph: `[^`]*`\)\s*$/m, "")
+    .replace(MARKERS, "");
 }
 
 /** A SKILL.md as a file shows it: its frontmatter as written, then the rest rendered. */
@@ -505,6 +554,9 @@ function SkillFile({ body }: { body: string }) {
   );
 }
 
+/** The lines that mark where what was learned starts and ends: for the engine, not for readers. */
+const MARKERS = /^<!-- (?:learned from the sessions|end of what was learned)[^\n]*-->\n?/gm;
+
 /** A SKILL.md's `## ` sections, each with its text: the parts its Overview folds open one at a time. */
 function sections(
   body: string,
@@ -514,7 +566,8 @@ function sections(
   // line, the compiler's record of it.
   const text = body
     .replace(/^<!-- memstore skill [^\n]*-->\n?/, "")
-    .replace(/^---\n[\s\S]*?\n---\n?/, "");
+    .replace(/^---\n[\s\S]*?\n---\n?/, "")
+    .replace(MARKERS, "");
   let cur: { title: string; lines: string[] } | null = null;
   for (const line of text.split("\n")) {
     const h = /^##\s+(.+)$/.exec(line);
@@ -546,7 +599,8 @@ function Overview({
   onReviewNow: () => void;
   reviewing: boolean;
 }) {
-  const parts = useMemo(() => sections(d.body), [d.body]);
+  // One with no sections of its own is shown whole, not only what was learned.
+  const parts = useMemo(() => (sections(d.body).length ? sections(served(d)) : []), [d]);
   const [version, setVersion] = useState<number | null>(null);
   const [open, setOpen] = useState<number | null>(parts.length ? 0 : null);
   return (
@@ -583,7 +637,7 @@ function Overview({
           </div>
         ) : (
           <div className="card rs-md rs-pad">
-            <SkillFile body={d.body} />
+            <SkillFile body={served(d)} />
           </div>
         )}
         <Activity d={d} />
@@ -865,7 +919,7 @@ function LatestReview({
         >
           {d.graded.uses === 0
             ? "A review reads how the sessions that used it went, so it waits for the first ones."
-            : "It is reviewed on its own after 5 new sessions, a failed one or a 👎 vote, and proposes a revision when the evidence calls for one."}
+            : "It is reviewed on its own after 3 new sessions, a failed one or a 👎 vote, and proposes a revision when the evidence calls for one."}
         </Empty>
       </section>
     );
@@ -877,8 +931,8 @@ function LatestReview({
         {p.stale ? (
           <span className="rs-badge">Changed since review</span>
         ) : p.verdict === "revise" ? (
-          <span className="rs-badge is-attention">
-            {needsAttention(p) ? "Revision proposed" : "Revised"}
+          <span className={`rs-badge ${isLive(p) ? "is-keep" : "is-attention"}`}>
+            {isLive(p) ? "Approved" : needsAttention(p) ? "Revision proposed" : "Revised"}
           </span>
         ) : (
           <span className="rs-badge is-keep">Stands as it is</span>
@@ -890,15 +944,15 @@ function LatestReview({
       </div>
       {p.verdict === "revise" && n > 0 && (
         <strong className="rs-side-title">
-          Proposes {n} {n === 1 ? "change" : "changes"} to{" "}
+          {isLive(p) ? "Made" : "Proposes"} {n} {n === 1 ? "change" : "changes"} to{" "}
           {d.origin !== "compiled" ? "SKILL.md" : "the skill"}
         </strong>
       )}
       <p className="rs-side-text">{p.summary}</p>
       <div className="rs-side-actions">
         {p.verdict === "revise" && p.skill_md && (
-          <button type="button" className="btn btn-primary" onClick={onReview}>
-            Review changes
+          <button type="button" className={isLive(p) ? "btn" : "btn btn-primary"} onClick={onReview}>
+            {isLive(p) ? "See changes" : "Review changes"}
           </button>
         )}
         <PrChip pr={p.pr} approved={p.approved} />
@@ -909,7 +963,7 @@ function LatestReview({
 
 /** Its versions, newest first: what each changed, opened in [`VersionModal`]. */
 function Versions({ d, onOpen }: { d: Detail; onOpen: (i: number) => void }) {
-  const vs = d.versions ?? [];
+  const vs = versionsOf(d);
   if (!vs.length) return null;
   return (
     <section className="card rs-side">
@@ -928,7 +982,9 @@ function Versions({ d, onOpen }: { d: Detail; onOpen: (i: number) => void }) {
               <i className={`rs-vdot ${v.live ? "is-live" : ""}`} />
               <span>
                 <span className="rs-version-what">
-                  {i === vs.length - 1
+                  {v.episode_id === APPROVED
+                    ? "Revision approved"
+                    : i === vs.length - 1
                     ? d.origin === "repo"
                       ? `Read from ${forgeOf(d.repo)}`
                       : d.origin === "imported"
@@ -939,7 +995,7 @@ function Versions({ d, onOpen }: { d: Detail; onOpen: (i: number) => void }) {
                       : d.origin === "imported"
                         ? "Imported again"
                         : "Compiled again"}{" "}
-                  <code>{short(v.episode_id)}</code>
+                  {v.episode_id !== APPROVED && <code>{short(v.episode_id)}</code>}
                   {v.live && <span className="rs-badge is-keep">Live</span>}
                 </span>
                 <span className="muted rs-small">{when(v.at)}</span>
@@ -973,7 +1029,7 @@ function VersionModal({
   at: number;
   onClose: () => void;
 }) {
-  const vs = d.versions ?? [];
+  const vs = versionsOf(d);
   const v = vs[at]!;
   const before = vs[at + 1];
   const live = vs.find((x) => x.live) ?? vs[0]!;
@@ -995,7 +1051,7 @@ function VersionModal({
       }
       sub={
         <>
-          <code>{short(v.episode_id)}</code> · {when(v.at)}
+          {v.episode_id === APPROVED ? "Revision approved" : <code>{short(v.episode_id)}</code>} · {when(v.at)}
           {before && (
             <>
               {" "}
@@ -1048,41 +1104,112 @@ function VersionModal({
   );
 }
 
+/** Whose conversation a session is, and its day: "Ada's conversation on 30 December". */
+const conversation = (u: Use) =>
+  `${u.mine || !u.person ? "Your" : `${personLabel(u.person)}'s`} conversation on ${new Date(u.at / 1000).toLocaleDateString(undefined, { day: "numeric", month: "long" })}`;
+
+/** The sessions a change came from that the reader may read, opened from a small "Source": each opens its trace. */
+function Source({
+  d,
+  ids,
+  onTrace,
+}: {
+  d: Detail;
+  ids?: string[];
+  onTrace: (id: string) => void;
+}) {
+  const from = yoursToRead(d).filter((u) => ids?.includes(u.id));
+  if (!from.length) return null;
+  const said = from.map(conversation);
+  return (
+    <details className="rs-source rs-small">
+      <summary>Source</summary>
+      <ul>
+        {from.map((u, i) => (
+          <li key={u.id}>
+            <button type="button" className="link" onClick={() => onTrace(u.id)}>
+              {said[i]}
+              {/* Two of one person's on one day are told apart by their time. */}
+              {said.filter((s) => s === said[i]).length > 1 &&
+                `, ${new Date(u.at / 1000).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}`}
+            </button>
+          </li>
+        ))}
+      </ul>
+    </details>
+  );
+}
+
 /** The revision its newest review proposes: why, each change, the diff, and the way to a pull request. */
 function ReviewModal({
   d,
   onClose,
   approve,
+  edit,
+  reject,
   opening,
+  error,
+  onTrace,
 }: {
   d: Detail;
-  onClose: () => void;
+  /** `unsaved`: an edit of it would be lost. */
+  onClose: (unsaved: boolean) => void;
   approve: () => void;
+  /** Saves the SKILL.md it proposes as edited; true once it is saved. */
+  edit: (text: string) => Promise<boolean>;
+  reject: () => void;
   opening: boolean;
+  /** Why what was asked of it last didn't happen. */
+  error: string | null;
+  onTrace: (id: string) => void;
 }) {
   const p = d.proposal!;
+  const live = isLive(p) && !p.stale;
+  // Someone may still decide on it: approve it, edit it, or reject it.
+  const open = d.may_approve === true && d.origin !== "compiled" && !p.stale && !live && p.pr?.state !== "merged";
+  // What it is compared with: what agents are served while it waits, and once it is live, what was imported.
+  const current = live ? d.body : (p.accepted?.skill_md ?? d.body);
+  const [editing, setEditing] = useState<string | null>(null);
   const revised = p.skill_md ?? "";
-  const [tab, setTab] = useState<"diff" | "proposed" | "current">("diff");
+  // Once it is approved, the skill as it is now comes first.
+  const [picked, setTab] = useState<"diff" | "proposed" | "current" | null>(null);
+  const tab = picked ?? (live ? "proposed" : "diff");
   const [copied, setCopied] = useState(false);
-  const { added, removed } = counted(d.body, revised);
+  const { added, removed } = counted(current, revised);
   const prs = transport().capabilities.skillPrs === true;
   const holds =
     p.pr?.state === "open" && p.pr.holds?.proposed_at === p.proposed_at;
   const waiting = awaitingPr(p);
+  // Approved, and not written to the open pull request: someone else's commits are in the way.
+  const leftOut = p.approved && !holds && !waiting && p.pr?.state === "open" ? p.pr.reason : undefined;
+  const canPr = d.may_review && d.origin === "repo" && !p.stale && !holds && !leftOut && prs;
+  const canOpen = canPr && !waiting && p.pr?.state !== "open";
   return (
     <Modal
-      title="Review changes"
-      sub={`${d.name} · ${d.origin !== "compiled" ? "SKILL.md" : "skill"}`}
-      onClose={onClose}
+      title={
+        <>
+          <span className="rs-kicker">Skill revision</span>
+          {d.name}
+          {live && <> <span className="rs-badge is-keep">Approved</span></>}
+        </>
+      }
+      sub={p.proposed_at ? `Proposed ${when(p.proposed_at)}` : undefined}
+      onClose={() => onClose(editing !== null && editing !== revised)}
+      actions={
+        <a className="btn" href={`#/repo-skills/${encodeURIComponent(d.key)}`} target="_blank" rel="noreferrer">
+          View skill <Icon name="external" size={13} />
+        </a>
+      }
       footer={
         <>
-          <span className="muted rs-small rs-grow">
-            {d.origin === "repo" ? (
+          <span className={`${leftOut ? "rs-error" : "muted"} rs-small rs-grow`} role={leftOut ? "alert" : undefined}>
+            {leftOut ? (
+              leftOut
+            ) : d.origin === "repo" ? (
               prs ? (
                 <>
-                  A {forgeOf(d.repo) === "GitLab" ? "merge" : "pull"} request changes <code>{d.path}</code> in{" "}
-                  {repoName(d.repo)} and nothing else; a person merges it on {forgeOf(d.repo)}. Closing it
-                  unmerged tells the next review not to propose it again.
+                  {canOpen ? "Opens" : "Nothing changes without"} a{" "}
+                  {forgeOf(d.repo) === "GitLab" ? "merge" : "pull"} request in {repoName(d.repo)}.
                 </>
               ) : (
                 <>
@@ -1091,10 +1218,11 @@ function ReviewModal({
                 </>
               )
             ) : d.origin === "imported" ? (
-              <>
-                Nothing changes by itself: to take it, copy it and import it as{" "}
-                {d.name}'s SKILL.md, or leave it.
-              </>
+              live
+                ? "Live: agents use this version."
+                : p.stale
+                  ? "The skill changed since. The next review starts from the new version."
+                  : "Not live until it's approved."
             ) : (
               <>
                 The compiled skill stays as its compile wrote it: what it
@@ -1102,21 +1230,18 @@ function ReviewModal({
               </>
             )}
           </span>
-          <button
-            type="button"
-            className="btn"
-            onClick={() =>
-              navigator.clipboard.writeText(revised).then(() => {
-                setCopied(true);
-                setTimeout(() => setCopied(false), 1500);
-              })
-            }
-          >
-            <Icon name={copied ? "check" : "copy"} size={13} />{" "}
-            {copied ? "Copied" : "Copy SKILL.md"}
-          </button>
-          {/* Its pull request already holds this revision: nothing to update, only to see. */}
-          {holds && p.pr?.url && (
+          {open && p.pr?.state !== "open" && !waiting && (
+            <button type="button" className="btn" disabled={opening || editing !== null} onClick={reject}>
+              Reject
+            </button>
+          )}
+          {open && d.origin === "imported" && (
+            <button type="button" className="btn btn-primary" disabled={opening || editing !== null} onClick={() => (setTab(null), approve())}>
+              <Icon name="check" size={13} /> {opening ? "Saving…" : "Approve"}
+            </button>
+          )}
+          {/* Its pull request already holds this revision, or can't take it: nothing to update, only to see. */}
+          {(holds || leftOut) && p.pr?.url && (
             <a
               className="btn btn-primary"
               href={p.pr.url}
@@ -1126,11 +1251,11 @@ function ReviewModal({
               <Icon name="branch" size={13} /> View pull request
             </a>
           )}
-          {d.may_review && d.origin === "repo" && !p.stale && !holds && prs && (
+          {canPr && (
             <button
               type="button"
               className="btn btn-primary"
-              disabled={opening || waiting}
+              disabled={opening || waiting || editing !== null}
               onClick={approve}
               title={
                 p.pr?.state === "closed"
@@ -1160,21 +1285,34 @@ function ReviewModal({
         <ol className="rs-numbered">
           {p.changes.map((c, i) => (
             <li key={i}>
-              <span className="rs-num">{i + 1}</span>
-              <div>
-                <strong>{c.what}</strong>
-                {c.why && <div className="muted rs-small">{c.why}</div>}
-              </div>
+              <details>
+                <summary>
+                  <span className="rs-num">{i + 1}</span>
+                  <strong className="rs-change">{c.title ?? c.what}</strong>
+                  <Icon name="chevron" size={14} />
+                </summary>
+                <div className="rs-change-body">
+                  {c.title && c.what && <div>{c.what}</div>}
+                  {c.why && (
+                    <div className="muted">
+                      <strong>Why:</strong> {c.why}
+                    </div>
+                  )}
+                  <Source d={d} ids={c.sessions} onTrace={onTrace} />
+                </div>
+              </details>
             </li>
           ))}
         </ol>
       )}
+      {error && <p className="rs-error">{error}</p>}
       <div className="rs-tabs">
         {(["diff", "proposed", "current"] as const).map((t) => (
           <button
             key={t}
             type="button"
             className={`rs-tab ${tab === t ? "is-on" : ""}`}
+            disabled={editing !== null}
             onClick={() => setTab(t)}
           >
             {t === "diff" ? (
@@ -1183,23 +1321,154 @@ function ReviewModal({
                 <span className="rs-minus">−{removed}</span>
               </>
             ) : t === "proposed" ? (
-              "Proposed"
+              live ? "Live now" : "Proposed"
             ) : (
-              "Current"
+              live ? "As imported" : "Current"
             )}
           </button>
         ))}
         <span className="rs-grow" />
         <PrChip pr={p.pr} approved={p.approved} />
+        {editing === null ? (
+          <>
+            <button
+              type="button"
+              className="btn rs-tab-btn"
+              onClick={() =>
+                navigator.clipboard.writeText(tab === "current" ? current : revised).then(() => {
+                  setCopied(true);
+                  setTimeout(() => setCopied(false), 1500);
+                })
+              }
+            >
+              <Icon name={copied ? "check" : "copy"} size={13} /> {copied ? "Copied" : "Copy"}
+            </button>
+            {open && !waiting && (
+              <button type="button" className="btn rs-tab-btn" disabled={opening} onClick={() => setEditing(revised)}>
+                <Icon name="edit" size={13} /> Edit
+              </button>
+            )}
+          </>
+        ) : (
+          <>
+            <button type="button" className="btn rs-tab-btn" disabled={opening} onClick={() => setEditing(null)}>
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary rs-tab-btn"
+              disabled={opening || !editing.trim() || editing === revised}
+              onClick={() => void edit(editing).then((ok) => ok && setEditing(null))}
+            >
+              {opening ? "Saving…" : "Save"}
+            </button>
+          </>
+        )}
       </div>
-      {tab === "diff" ? (
-        <Diff before={d.body} after={revised} />
+      {editing !== null ? (
+        <textarea
+          className="rs-edit"
+          aria-label="The proposed SKILL.md"
+          rows={18}
+          spellCheck={false}
+          autoFocus
+          value={editing}
+          onChange={(e) => setEditing(e.target.value)}
+        />
+      ) : tab === "diff" ? (
+        <Diff before={current} after={revised} />
       ) : (
-        <div className="rs-md rs-file">
-          <SkillFile body={tab === "proposed" ? revised : d.body} />
+        <div className="rs-md">
+          <SkillFile body={tab === "proposed" ? revised : current} />
         </div>
       )}
     </Modal>
+  );
+}
+
+/**
+ * A skill's revision as Review opens it, over Review itself: read, then the review modal the skill's page opens, decided
+ * the same way. `onClose` says whether anything was decided, so the list behind it is read again.
+ */
+export function SkillRevisionModal({
+  sel,
+  skill,
+  onClose,
+  onTrace,
+}: {
+  sel: Selection;
+  skill: string;
+  onClose: (decided: boolean) => void;
+  onTrace: (id: string) => void;
+}) {
+  const [d, setD] = useState<Detail | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [ask, askDialog] = useConfirm();
+  // The revision as first read: a decision answers with it changed.
+  const first = useRef<Detail["proposal"] | undefined>(undefined);
+  useEffect(() => {
+    let live = true;
+    call<Detail>(sel, "skills", { op: "get", skill }).then(
+      (v) => {
+        if (!live) return;
+        first.current = v.proposal;
+        setD(v);
+      },
+      (e: Error) => live && setError(e.message),
+    );
+    return () => {
+      live = false;
+    };
+  }, [sel.org, sel.team, sel.branch, skill]);
+  const decided = () => !!d && first.current !== undefined && d.proposal !== first.current;
+  const { approve, decide, reject, opening } = useRevisionDecisions({
+    sel,
+    skill,
+    d,
+    setD,
+    setError,
+    ask,
+    onRejected: () => onClose(true),
+  });
+  const close = async (unsaved: boolean) => {
+    if (askDialog) return;
+    if (
+      !unsaved ||
+      (await ask({
+        title: "Discard your edit?",
+        body: "What you changed isn't saved.",
+        action: "Discard",
+        danger: true,
+      }))
+    )
+      onClose(decided());
+  };
+  return (
+    <>
+      {d?.proposal?.skill_md ? (
+        <ReviewModal
+          d={d}
+          onClose={(unsaved) => void close(unsaved)}
+          approve={approve}
+          edit={(text) => decide({ op: "edit", text })}
+          reject={() => void reject()}
+          opening={opening}
+          error={error}
+          onTrace={onTrace}
+        />
+      ) : (
+        <Modal title={<><span className="rs-kicker">Skill revision</span>{d?.name ?? "Reading…"}</>} onClose={() => onClose(false)}>
+          {error ? (
+            <p className="rs-error">{error}</p>
+          ) : d ? (
+            <p className="muted">This skill has no revision waiting any more.</p>
+          ) : (
+            <p className="muted">Reading the revision…</p>
+          )}
+        </Modal>
+      )}
+      {askDialog}
+    </>
   );
 }
 
@@ -1235,11 +1504,11 @@ function Files({
                   : `skill:${d.name}`}
             </code>
             <span className="muted rs-small">
-              {(new Blob([d.body]).size / 1024).toFixed(1)} KB
+              {(new Blob([served(d)]).size / 1024).toFixed(1)} KB
             </span>
           </div>
           <div className="rs-md rs-file">
-            <SkillFile body={d.body} />
+            <SkillFile body={served(d)} />
           </div>
         </div>
       </div>
@@ -1311,6 +1580,90 @@ function Sessions({ d, onTrace }: { d: Detail; onTrace: (id: string) => void }) 
 }
 
 
+/**
+ * Deciding on a skill's revision: approve it (a pull request for a repository's, live for an imported one), save an
+ * edit of its text, or reject all of it, each answered into `setD`. The skill's page and Review's modal both decide
+ * through it. `ask` confirms a rejection; `onRejected` follows one.
+ */
+function useRevisionDecisions({
+  sel,
+  skill,
+  d,
+  setD,
+  setError,
+  ask,
+  onRejected,
+}: {
+  sel: Selection;
+  skill: string;
+  d: Detail | null;
+  setD: React.Dispatch<React.SetStateAction<Detail | null>>;
+  setError: (e: string | null) => void;
+  ask: ReturnType<typeof useConfirm>[0];
+  onRejected: () => void;
+}) {
+  const [opening, setOpening] = useState(false);
+  // Approving asks the host's connector to open (or update) the pull request; it says on the proposal once it has.
+  const approve = () => {
+    setOpening(true);
+    setError(null);
+    call<{ proposal: Proposal }>(sel, "skills", { op: "approve", at: d?.proposal?.proposed_at, skill })
+      .then((r) => {
+        setD((was) => (was ? { ...was, proposal: r.proposal } : was));
+        // An imported skill's is live: there is no pull request to wait for.
+        if (isLive(r.proposal)) return;
+        // The connector opens it in a few seconds, and memstore's reads show it a minute or two later: read again
+        // every 3 s until the proposal says it has (3 minutes at most), so the button's "Opening a pull request…" or
+        // "Updating the pull request…" turns into what came of it without a reload.
+        const approvedAt = r.proposal.approved?.at ?? 0;
+        // Answered with it already: reading again now would show it opening until memstore's reads have it.
+        if ((r.proposal.pr?.at ?? -1) >= approvedAt) return;
+        let tries = 0;
+        const poll = () =>
+          call<Detail>(sel, "skills", { op: "get", skill })
+            .then((v) => {
+              setD(v);
+              const pr = v.proposal?.pr;
+              if (!(pr && (pr.at ?? 0) >= approvedAt) && ++tries < 60)
+                setTimeout(poll, 3000);
+            })
+            .catch(() => {
+              if (++tries < 60) setTimeout(poll, 3000);
+            });
+        setTimeout(poll, 3000);
+      })
+      .catch((e: Error) => setError(e.message))
+      .finally(() => setOpening(false));
+  };
+  // The revision's text edited, or all of it rejected.
+  const decide = (args: { op: "edit"; text: string } | { op: "reject" }) => {
+    setOpening(true);
+    setError(null);
+    return call<{ proposal: Proposal }>(sel, "skills", { ...args, at: d?.proposal?.proposed_at, skill })
+      .then((r) => {
+        setD((was) => (was ? { ...was, proposal: r.proposal } : was));
+        return true;
+      })
+      .catch((e: Error) => {
+        setError(e.message);
+        return false;
+      })
+      .finally(() => setOpening(false));
+  };
+  const reject = async () => {
+    if (
+      await ask({
+        title: "Reject this revision?",
+        body: "All its suggested changes are thrown away, and the skill stays as it is. A later review may suggest them again.",
+        action: "Reject",
+        danger: true,
+      })
+    )
+      void decide({ op: "reject" }).then((ok) => ok && onRejected());
+  };
+  return { approve, decide, reject, opening };
+}
+
 function SkillPage({
   sel,
   skill,
@@ -1351,34 +1704,29 @@ function SkillPage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sel.org, sel.team, sel.branch, skill]);
 
-  const [opening, setOpening] = useState(false);
-  // Approving asks the host's connector to open (or update) the pull request; it says on the proposal once it has.
-  const approve = () => {
-    setOpening(true);
-    setError(null);
-    call<{ proposal: Proposal }>(sel, "skills", { op: "approve", skill })
-      .then((r) => {
-        setD((was) => (was ? { ...was, proposal: r.proposal } : was));
-        // The connector opens it in a few seconds, and memstore's reads show it a minute or two later: read again
-        // every 3 s until the proposal says it has (3 minutes at most), so the button's "Opening a pull request…" or
-        // "Updating the pull request…" turns into what came of it without a reload.
-        const approvedAt = r.proposal.approved?.at ?? 0;
-        let tries = 0;
-        const poll = () =>
-          call<Detail>(sel, "skills", { op: "get", skill })
-            .then((v) => {
-              setD(v);
-              const pr = v.proposal?.pr;
-              if (!(pr && (pr.at ?? 0) >= approvedAt) && ++tries < 60)
-                setTimeout(poll, 3000);
-            })
-            .catch(() => {
-              if (++tries < 60) setTimeout(poll, 3000);
-            });
-        setTimeout(poll, 3000);
-      })
-      .catch((e: Error) => setError(e.message))
-      .finally(() => setOpening(false));
+  const [ask, askDialog] = useConfirm();
+  const { approve, decide, reject, opening } = useRevisionDecisions({
+    sel,
+    skill,
+    d,
+    setD,
+    setError,
+    ask,
+    onRejected: () => setShowReview(false),
+  });
+  const closeReview = async (unsaved: boolean) => {
+    // Escape answers the question over it first.
+    if (askDialog) return;
+    if (
+      !unsaved ||
+      (await ask({
+        title: "Discard your edit?",
+        body: "What you changed isn't saved.",
+        action: "Discard",
+        danger: true,
+      }))
+    )
+      setShowReview(false);
   };
   // An imported copy of this repository skill, taken care of: retired (this one stays, with its votes), or its text
   // proposed into the repository as a revision, shown at once to open as a pull request.
@@ -1403,7 +1751,6 @@ function SkillPage({
   };
   // Who reads it changed (imported again for other readers, with the same text): every version of it, from then on.
   const [sharing, setSharing] = useState(false);
-  const [ask, askDialog] = useConfirm();
   const reshare = async (share: string) => {
     if (!d || share === d.share) return;
     const others = Math.max(d.graded.people - 1, 0);
@@ -1468,7 +1815,19 @@ function SkillPage({
       .catch((e: Error) => setError(e.message))
       .finally(() => setDeleting(false));
   };
+  // A review the server gave up answering (504) goes on there: the skill is read again until its result is kept.
+  const [late, setLate] = useState<{ before?: number; until: number } | null>(null);
+  usePoll(!!late, 5000, async () => {
+    if (!late) return;
+    const v = Date.now() < late.until ? await call<Detail>(sel, "skills", { op: "get", skill }) : null;
+    if (v && (v.proposal?.passed_at ?? undefined) === late.before) return;
+    if (v) setD(v);
+    else setError("The review hasn't finished yet. Open this skill again in a few minutes to see it.");
+    setLate(null);
+    setReviewing(false);
+  });
   const review = () => {
+    const before = d?.proposal?.passed_at ?? undefined;
     setReviewing(true);
     setError(null);
     // The review answers with what it proposed: shown at once (a read right after it may be served the memory a
@@ -1479,8 +1838,15 @@ function SkillPage({
           was ? { ...was, proposal: { ...r.proposal, stale: false } } : was,
         ),
       )
-      .catch((e: Error) => setError(e.message))
-      .finally(() => setReviewing(false));
+      .then(() => setReviewing(false))
+      .catch((e: Error) => {
+        if (e instanceof ApiError && e.status === 504) {
+          setLate({ before, until: Date.now() + REVIEW_WAIT_MS });
+          return;
+        }
+        setError(e.message);
+        setReviewing(false);
+      });
   };
 
   if (!d)
@@ -1498,7 +1864,6 @@ function SkillPage({
   const sessions = d.uses ? yoursToRead(d).length : d.graded.uses;
   return (
     <div className="rs-page">
-      {askDialog}
       <BackLink what="skills" onBack={onBack} />
       <SidePanelHead className="rs-head" onClose={onClose}>
         <div className="rs-head-main">
@@ -1535,7 +1900,7 @@ function SkillPage({
             </div>
           )}
         </div>
-        {d.may_review && (d.graded.uses > 0 || p) && (
+        {d.may_review && (d.graded.uses > 0 || p) && !isDecided(d) && (
           <button
             type="button"
             className="btn btn-primary"
@@ -1611,7 +1976,7 @@ function SkillPage({
       {reviewing && (
         <p className="muted rs-note">
           The learning model is reading the skill against how its sessions went.
-          This takes about a minute.
+          This can take a few minutes.
         </p>
       )}
       {error && <p className="rs-error">{error}</p>}
@@ -1668,11 +2033,17 @@ function SkillPage({
       {showReview && p?.skill_md && (
         <ReviewModal
           d={d}
-          onClose={() => setShowReview(false)}
+          onClose={(unsaved) => void closeReview(unsaved)}
           approve={approve}
+          edit={(text) => decide({ op: "edit", text })}
+          reject={() => void reject()}
           opening={opening}
+          error={error}
+          onTrace={onTrace}
         />
       )}
+      {/* After the review, which it may ask about: the later of two dialogs is on top. */}
+      {askDialog}
     </div>
   );
 }

@@ -158,17 +158,9 @@ pub async fn subjects_named(
     use crate::extract::goals::{PERSON_TYPES, name_words, words_said_by};
     use crate::query::schema::Card;
     use crate::search::{Col, Filter};
-    let mut readers = crate::extract::audience(acl);
+    let readers = crate::extract::audience_in(scope, acl);
     if readers.is_empty() || acl.iter().all(|a| a == crate::FORGOTTEN) {
         return Ok(vec![]);
-    }
-    if crate::extract::readers_hold_org_wide()
-        && let Some(org) = scope.org_name()
-    {
-        let all = crate::auth::acl::org_wide(org);
-        for r in &mut readers {
-            r.add_groups([all.clone()]);
-        }
     }
     let stems = crate::search::stems(text);
     // The ids to read: those holding one of the text's words, as written or as stemmed (`happy`, `happi`).
@@ -490,7 +482,8 @@ pub async fn renote(
     }
     let dir = store.directory().await?;
     let mut by_person: BTreeMap<String, Vec<ToRead>> = BTreeMap::new();
-    for l in crate::sessions::list(store, scope).await? {
+    let log = crate::sessions::list(store, scope).await?;
+    for l in crate::sessions::own_of(store, scope, log).await? {
         if which.person.as_ref().is_some_and(|p| *p != l.asker) {
             continue;
         }

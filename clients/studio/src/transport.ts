@@ -392,6 +392,8 @@ export type Resolved = {
   context: boolean;
   /** Traces shows every member's: given, or `/me` says the caller reads them. */
   openTraces: boolean;
+  /** The org lets its people decide between themselves (`member_decisions`): only `/me` says it. */
+  peopleDecide: boolean;
 };
 
 /**
@@ -412,6 +414,7 @@ interface MeCapabilities {
       about?: boolean;
       context?: boolean;
       open_traces?: boolean;
+      member_decisions?: boolean;
     }
   >;
 }
@@ -435,6 +438,7 @@ async function told(
       about: boolean;
       context: boolean;
       openTraces: boolean;
+      peopleDecide: boolean;
     }
   | undefined
 > {
@@ -451,12 +455,13 @@ async function told(
   const write = inOrg(me?.memberships)?.role !== "viewer";
   const c = inOrg(me?.capabilities);
   if (!me?.capabilities || typeof me.capabilities !== "object")
-    return { write, everyone: false, about: false, context: false, openTraces: false };
+    return { write, everyone: false, about: false, context: false, openTraces: false, peopleDecide: false };
   return {
     everyone: c?.advice_everyone === true,
     about: c?.about === true,
     context: c?.context === true,
     openTraces: c?.open_traces === true,
+    peopleDecide: c?.member_decisions === true,
     can: {
       admin: c?.admin === true && c.activity !== false,
       review: c?.review === true,
@@ -521,6 +526,7 @@ export async function probe(t: Transport, sel: Selection): Promise<Resolved> {
     context:
       caps.context === "probe" ? (said?.context ?? false) : caps.context !== false,
     openTraces: caps.openTraces === "probe" ? (said?.openTraces ?? false) : caps.openTraces === true,
+    peopleDecide: said?.peopleDecide ?? false,
   };
 }
 
@@ -541,6 +547,7 @@ export function given(t: Transport): Resolved {
     about: c.about === true,
     context: c.context === undefined || c.context === true,
     openTraces: c.openTraces === true,
+    peopleDecide: false,
   };
 }
 

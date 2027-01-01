@@ -5770,6 +5770,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "cc",
  "clap",
  "hostname",
  "libc",
@@ -5826,6 +5827,7 @@ dependencies = [
  "lance-tokenizer",
  "libc",
  "memstore-client",
+ "object_store 0.14.2",
  "opendal 0.57.0",
  "opendal 0.59.4",
  "ort",
@@ -5905,6 +5907,7 @@ dependencies = [
  "lance-linalg",
  "lance-tokenizer",
  "libc",
+ "object_store 0.14.2",
  "opendal 0.57.0",
  "opendal 0.59.4",
  "opentelemetry-proto",

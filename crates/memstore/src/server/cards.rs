@@ -27,6 +27,8 @@ pub(super) const MAX_RESULTS: usize = 50;
 pub(super) const DEFAULT_CHARS: usize = 8000;
 pub(super) const MIN_CHARS: usize = 1000;
 pub(super) const MAX_CHARS: usize = 60000;
+/// How many times an answer longer than asked is written again to fit.
+const FITS: usize = 5;
 /// Fact lines one result shows at most, so each of the `k` results has room; the rest are counted.
 const LINES: usize = 4;
 /// A line that facts with no quote share takes no more values once this long.
@@ -179,7 +181,7 @@ async fn read_more(
         return Ok(HashMap::new());
     }
     Ok(reads
-        .episodes(store, who, &todo)
+        .episodes_to_answer(store, who, &todo)
         .await?
         .into_iter()
         .map(|(id, (i, ep))| {
@@ -187,7 +189,7 @@ async fn read_more(
             // What its sayer forgot is shown from none of their words: a unit, title or subject holding it is left
             // out, as a passage holding it is (`Vis::holds_forgotten`).
             let vis = reads.session_at(i).vis();
-            let forgot = |t: &str| vis.holds_forgotten(&ep.source, t);
+            let forgot = |t: &str| vis.holds_forgotten(&id, &ep.source, t);
             source.units.retain(|u| !forgot(&u.text));
             for h in [&mut source.header.title, &mut source.header.subject] {
                 if h.as_deref().is_some_and(forgot) {
@@ -370,9 +372,9 @@ pub(super) async fn search(
     // text finds) and the graph list (the facts of, and one link from, what the query names, else what the hybrid list's
     // first rows are about). Every page finds both, so each page's results are cut from the same facts; the items
     // are the first page's. A search of source text that fails finds no items.
-    let by_name = universal::by_name(&reads, store, who, ask.query).await;
+    let mut by_name = universal::by_name(&reads, store, who, ask.query).await;
     crate::phases::mark("by name");
-    let about = universal::About::of(&by_name);
+    let about = universal::About::of(&by_name, ask.query);
     let hybrid = async {
         let when = (ask.since, ask.until);
         let about = about.as_ref();
@@ -383,7 +385,7 @@ pub(super) async fn search(
                 .await,
         )
     };
-    let lists = universal::lists(&reads, store, who, &plan, rank, &by_name, hybrid, true);
+    let lists = universal::lists(&reads, store, who, &plan, rank, &mut by_name, hybrid, true);
     // What arrived in the window, for a dated search's first page: from the episodes' rows, whatever the words.
     let arrived = async {
         match (offset, ask.dated) {
@@ -419,7 +421,6 @@ pub(super) async fn search(
         from: hit_scope,
     } = found.hits;
     // In a session of the holdout arm, nothing that rests on the team's shared notes alone.
-    let mut by_name = by_name;
     if let Some(t) = ask.team {
         t.hits(&mut pool);
         t.items(&mut items);
@@ -871,169 +872,222 @@ pub(super) async fn search(
     let arrived = arrived
         .map(|(a, from)| out.arrived(&a, &from, &reads, ask.since, ask.until))
         .unwrap_or_default();
-    // Room kept for the lines around the rows: the head, what arrived, the sources, the cursor.
-    let reserve = 400 + arrived.len();
-    // The source text that matches, ahead of the results: as many of the passages as the answer has room for.
-    let mut also = String::new();
-    let mut texts = named_rows.len();
-    for p in &passages {
-        let (refs, named) = (out.refs.clone(), out.named.clone());
-        let text = out.passage(p);
-        if also.len() + text.len() + 80 * out.refs.len() + reserve > ask.max_chars {
-            (out.refs, out.named) = (refs, named);
-            break;
-        }
-        also.push_str(&text);
-        texts += 1;
-    }
-    let mut body = String::new();
-    let mut shown = 0;
-    for (i, c) in window.iter().enumerate() {
-        // Each result an equal share of what is left, less the sources it names, so one can't fill the answer.
-        let left = ask
-            .max_chars
-            .saturating_sub(also.len() + body.len() + 80 * out.refs.len() + reserve);
-        let room = (left / (window.len() - i)).saturating_sub(160);
-        let (refs, named) = (out.refs.clone(), out.named.clone());
-        let text = out.card(offset + i + 1, c, &rest[c.entity.as_str()], room);
-        let sources_len = 80 * out.refs.len();
-        if shown > 0 && also.len() + body.len() + text.len() + sources_len + reserve > ask.max_chars
-        {
-            (out.refs, out.named) = (refs, named);
-            break;
-        }
-        body.push_str(&text);
-        shown += 1;
-    }
-    // What the query names, ahead of every other row.
-    let mut first = String::new();
-    for p in &named_rows {
-        first.push_str(&out.passage(p));
-    }
-
-    let mut lines = vec![];
-    let passages_match = |n: usize| {
-        format!(
-            "{n} passage{} of source text match{} \"{}\" (below)",
-            if n == 1 { "" } else { "s" },
-            if n == 1 { "es" } else { "" },
-            ask.query,
-        )
-    };
-    let mut summary = match (cards.len(), texts) {
-        (0, 0) => format!("No fact you can see matches \"{}\".", ask.query),
-        // Source text alone: said first, and that it is the answer where the server extracts no facts.
-        (0, n) => format!(
-            "{}.{}",
-            passages_match(n),
-            match crate::extract::Extractor::from_env() {
-                Ok(Some(_)) => "",
-                _ => {
-                    " Facts are taken from what is remembered only with an extraction model, and this server \
-                     has none: the passages are the answer."
-                }
+    // Room kept for the lines around the rows: the head, what arrived, the sources, the cursor. An answer that comes
+    // out longer than asked is written again with as much more kept, so with fewer rows.
+    let mut reserve = 400 + arrived.len();
+    let (refs, named) = (out.refs.clone(), out.named.clone());
+    let asked = clip(ask.query, QUOTE_CHARS);
+    let mut next: Option<String> = None;
+    let mut text = String::new();
+    for _ in 0..FITS {
+        (out.refs, out.named) = (refs.clone(), named.clone());
+        // The source text that matches, ahead of the results: as many of the passages as the answer has room for.
+        let mut also = String::new();
+        let mut lines_of: Vec<String> = vec![];
+        let mut texts = 0;
+        for p in &passages {
+            let (refs, named) = (out.refs.clone(), out.named.clone());
+            let text = out.passage(p, false);
+            if also.len() + text.len() + 80 * out.refs.len() + reserve > ask.max_chars {
+                (out.refs, out.named) = (refs, named);
+                break;
             }
-        ),
-        (n, 0) => format!(
-            "{n} result{} for \"{}\"",
-            if n == 1 { "" } else { "s" },
-            ask.query
-        ),
-        // Both: the passages first, then the results, which hold the facts linked to them.
-        (n, t) => format!(
-            "{}; {n} result{} from linked facts",
-            passages_match(t),
-            if n == 1 { "" } else { "s" },
-        ),
-    };
+            also.push_str(&text);
+            lines_of.push(text);
+            texts += 1;
+        }
+        let mut body = String::new();
+        let mut shown = 0;
+        for (i, c) in window.iter().enumerate() {
+            // Each result an equal share of what is left, less the sources it names, so one can't fill the answer.
+            let left = ask
+                .max_chars
+                .saturating_sub(also.len() + body.len() + 80 * out.refs.len() + reserve);
+            let room = (left / (window.len() - i)).saturating_sub(160);
+            let (refs, named) = (out.refs.clone(), out.named.clone());
+            let text = out.card(offset + i + 1, c, &rest[c.entity.as_str()], room);
+            let sources_len = 80 * out.refs.len();
+            if shown > 0
+                && also.len() + body.len() + text.len() + sources_len + reserve > ask.max_chars
+            {
+                (out.refs, out.named) = (refs, named);
+                break;
+            }
+            body.push_str(&text);
+            shown += 1;
+        }
+        // What the query names, ahead of every other row.
+        let mut firsts: Vec<String> = vec![];
+        for p in &named_rows {
+            let (refs, named) = (out.refs.clone(), out.named.clone());
+            let text = out.passage(p, false);
+            let so_far: usize = firsts.iter().map(String::len).sum();
+            if !firsts.is_empty()
+                && so_far + text.len() + 80 * out.refs.len() + reserve > ask.max_chars
+            {
+                (out.refs, out.named) = (refs, named);
+                break;
+            }
+            firsts.push(text);
+        }
+        texts += firsts.len();
 
-    if !cards.is_empty() {
-        let mut how = vec![];
-        if !words.types.is_empty() {
-            let mut t: Vec<&str> = words.types.iter().map(String::as_str).collect();
-            t.sort();
-            how.push(format!("{} first", t.join(", ")));
+        let mut lines = vec![];
+        let passages_match = |n: usize| {
+            format!(
+                "{n} passage{} of source text match{} \"{}\" (below)",
+                if n == 1 { "" } else { "s" },
+                if n == 1 { "es" } else { "" },
+                asked,
+            )
+        };
+        let mut summary = match (cards.len(), texts) {
+            (0, 0) => format!("No fact you can see matches \"{}\".", asked),
+            // Source text alone: said first, and that it is the answer where the server extracts no facts.
+            (0, n) => format!(
+                "{}.{}",
+                passages_match(n),
+                match crate::extract::Extractor::from_env() {
+                    Ok(Some(_)) => "",
+                    _ => {
+                        " Facts are taken from what is remembered only with an extraction model, and this server \
+                     has none: the passages are the answer."
+                    }
+                }
+            ),
+            (n, 0) => format!(
+                "{n} result{} for \"{}\"",
+                if n == 1 { "" } else { "s" },
+                ask.query
+            ),
+            // Both: the passages first, then the results, which hold the facts linked to them.
+            (n, t) => format!(
+                "{}; {n} result{} from linked facts",
+                passages_match(t),
+                if n == 1 { "" } else { "s" },
+            ),
+        };
+
+        if !cards.is_empty() {
+            let mut how = vec![];
+            if !words.types.is_empty() {
+                let mut t: Vec<&str> = words.types.iter().map(String::as_str).collect();
+                t.sort();
+                how.push(format!("{} first", t.join(", ")));
+            }
+            if ask.order == Order::Newest {
+                how.push("newest first".into());
+            }
+            if !how.is_empty() {
+                summary.push_str(&format!(" ({})", how.join(", ")));
+            }
+            summary.push_str(&format!(
+                "; showing {}-{}.",
+                offset + 1,
+                offset + shown.max(1)
+            ));
         }
-        if ask.order == Order::Newest {
-            how.push("newest first".into());
+        lines.push(summary);
+        lines.extend(ranked_by_words(&reads, ask.query).map(String::from));
+        lines.extend(left_out(&reads, ask.query));
+        // Read across scopes, the answer says which.
+        if reads.fans_out() {
+            lines.push(format!(
+                "Searched {}; a result or source from other than {} names its scope.",
+                reads.scope_names().join(", "),
+                reads.scope()
+            ));
         }
-        if !how.is_empty() {
-            summary.push_str(&format!(" ({})", how.join(", ")));
-        }
-        summary.push_str(&format!(
-            "; showing {}-{}.",
-            offset + 1,
-            offset + shown.max(1)
-        ));
-    }
-    lines.push(summary);
-    lines.extend(ranked_by_words(&reads, ask.query).map(String::from));
-    lines.extend(left_out(&reads, ask.query));
-    // Read across scopes, the answer says which.
-    if reads.fans_out() {
-        lines.push(format!(
-            "Searched {}; a result or source from other than {} names its scope.",
-            reads.scope_names().join(", "),
-            reads.scope()
-        ));
-    }
-    if contradicted > 0 {
-        lines.push(format!(
+        if contradicted > 0 {
+            lines.push(format!(
             "Left out {contradicted} claim{} that something didn't happen (nothing arrived, a feed stopped): what \
              the store received since contradicts {}. A search as_of a date shows {}, marked.",
             if contradicted == 1 { "" } else { "s" },
             if contradicted == 1 { "it" } else { "them" },
             if contradicted == 1 { "it" } else { "them" },
         ));
-    }
-    lines.extend(head);
-    let mut text = lines.join("\n");
-    if !arrived.is_empty() {
+        }
+        lines.extend(head.iter().cloned());
+        text = lines.join("\n");
+        if !arrived.is_empty() {
+            text.push_str("\n\n");
+            text.push_str(arrived.trim_end());
+        }
         text.push_str("\n\n");
-        text.push_str(arrived.trim_end());
-    }
-    text.push_str("\n\n");
-    if !first.is_empty() {
-        text.push_str("What you named:\n");
-        text.push_str(&first);
-        text.push('\n');
-    }
-    if !also.is_empty() {
-        text.push_str("Source text that matches:\n");
-        text.push_str(&also);
-        if !body.is_empty() {
-            text.push_str(
+        // What comes after the rows of source text: built first, so that they are given the room it really leaves.
+        let mut after = String::new();
+        if !lines_of.is_empty() && !body.is_empty() {
+            after.push_str(
                 "\nFacts about, and one link from, what you named, else the best matches above:\n",
             );
         }
-    }
-    text.push_str(&body);
-    if !out.refs.is_empty() {
-        text.push_str("\nSources (get_episode reads one by its id):\n");
-        for (i, id) in out.refs.iter().enumerate() {
-            let kind = sources.get(id).map_or("episode", |s| s.kind);
-            // From another scope than the caller's own: which.
-            match reads.holder(id, who).filter(|&h| h > 0) {
-                Some(h) => text.push_str(&format!(
-                    "e{} {id} {kind} in {}\n",
-                    i + 1,
-                    reads.scope_at(h)
-                )),
-                None => text.push_str(&format!("e{} {id} {kind}\n", i + 1)),
+        after.push_str(&body);
+        if !out.refs.is_empty() {
+            after.push_str("\nSources (get_episode reads one by its id):\n");
+            for (i, id) in out.refs.iter().enumerate() {
+                let kind = sources.get(id).map_or("episode", |s| s.kind);
+                // From another scope than the caller's own: which.
+                match reads.holder(id, who).filter(|&h| h > 0) {
+                    Some(h) => after.push_str(&format!(
+                        "e{} {id} {kind} in {}\n",
+                        i + 1,
+                        reads.scope_at(h)
+                    )),
+                    None => after.push_str(&format!("e{} {id} {kind}\n", i + 1)),
+                }
             }
         }
+        if offset + shown < cards.len() {
+            if next.is_none() {
+                next = Some(match &pin {
+                    Some(p) => reads::encode_pins(p),
+                    None => reads::encode_pins(&reads.pins(store, now).await?),
+                });
+            }
+            let next = next.as_deref().unwrap_or_default();
+            after.push_str(&format!(
+                "\n{} more: pass cursor \"{}.{fingerprint}.{next}\" for the next page.\n",
+                cards.len() - offset - shown,
+                offset + shown
+            ));
+        }
+        let (named_head, also_head) = ("What you named:\n", "Source text that matches:\n");
+        // Every row has its place: the room left shows the best of them whole, or of a long one its matching part,
+        // rather than one line. So no text shown whole takes another row's place.
+        let rows_len: usize = firsts.iter().chain(&lines_of).map(String::len).sum();
+        let mut spare = ask.max_chars.saturating_sub(
+            text.len() + named_head.len() + 1 + also_head.len() + rows_len + after.len(),
+        );
+        let rows = named_rows.iter().zip(&mut firsts);
+        for (p, line) in rows.chain(passages.iter().zip(&mut lines_of)) {
+            let whole = out.passage(p, true);
+            if whole.len() <= line.len() + spare {
+                spare = spare + line.len() - whole.len();
+                *line = whole;
+            }
+        }
+        if !firsts.is_empty() {
+            text.push_str(named_head);
+            text.push_str(&firsts.concat());
+            text.push('\n');
+        }
+        if !lines_of.is_empty() {
+            text.push_str(also_head);
+            text.push_str(&lines_of.concat());
+        }
+        text.push_str(&after);
+        if text.len() <= ask.max_chars {
+            return Ok(text);
+        }
+        reserve += text.len() - ask.max_chars;
     }
-    if offset + shown < cards.len() {
-        let next = match &pin {
-            Some(p) => reads::encode_pins(p),
-            None => reads::encode_pins(&reads.pins(store, now).await?),
-        };
-        text.push_str(&format!(
-            "\n{} more: pass cursor \"{}.{fingerprint}.{next}\" for the next page.\n",
-            cards.len() - offset - shown,
-            offset + shown
-        ));
+    // One row and the lines around it are longer than asked (few characters asked, many scopes, long names).
+    let mut end = ask.max_chars.saturating_sub("…".len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
     }
+    text.truncate(end);
+    text.push('…');
     Ok(text)
 }
 
@@ -1452,8 +1506,9 @@ impl<'a> Text<'a> {
         text
     }
 
-    /// An item's episode (`universal::Item`), its kind and title, with its best-matching line.
-    fn passage(&mut self, p: &universal::Item) -> String {
+    /// An item's episode (`universal::Item`), its kind and title, with its best-matching line, or (`whole`) with its
+    /// text: all of it, or the part the search shows of a long one, said to be a part.
+    fn passage(&mut self, p: &universal::Item, whole: bool) -> String {
         let e = &p.episode_id;
         let r = self.eref(e);
         let s = self.sources.get(e);
@@ -1473,16 +1528,31 @@ impl<'a> Text<'a> {
             first.push_str(&format!(" · {subject}"));
         }
         first.push_str(&format!(" [{r}]\n"));
-        let line = match self.best_unit(e) {
-            Some(u) => self.said(e, u),
-            None => {
-                let text = one_line(&p.text);
-                let title = s.and_then(|s| s.header.title.as_deref()).map(one_line);
-                let text = title
-                    .and_then(|t| text.strip_prefix(t.as_str()).map(str::trim_start))
-                    .filter(|rest| !rest.is_empty())
-                    .unwrap_or(&text);
-                format!("said: \"{}\"", excerpt(text, self.query, SNIPPET_CHARS))
+        // Its text without the title the row already shows.
+        let untitled = |text: &str| {
+            let text = one_line(text);
+            let title = s.and_then(|s| s.header.title.as_deref()).map(one_line);
+            title
+                .and_then(|t| text.strip_prefix(t.as_str()).map(str::trim_start))
+                .filter(|rest| !rest.is_empty())
+                .map_or(text.clone(), String::from)
+        };
+        let line = if whole {
+            let fuller = super::Fuller::of(&p.whole, self.query);
+            let text = untitled(&fuller.text);
+            match fuller.cut_from {
+                None => format!("text: \"{text}\""),
+                Some(n) => {
+                    format!("part of its {n} characters (get_episode reads all): \"…{text}…\"")
+                }
+            }
+        } else {
+            match self.best_unit(e) {
+                Some(u) => self.said(e, u),
+                None => format!(
+                    "said: \"{}\"",
+                    excerpt(&untitled(&p.text), self.query, SNIPPET_CHARS)
+                ),
             }
         };
         format!("{first}   {line}\n")

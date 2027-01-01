@@ -136,12 +136,28 @@ export function seriesOf(ps: Person[], by: By, f: Filter, unit: Unit, b: Book): 
   return [...all.slice(0, COLOURS).filter(used), other];
 }
 
+/** Counts by day: a part for each of the six names with the most, and the rest as one. */
+export function countsOf(cells: { day: number; name: string; v: number }[], days: number): Series[] {
+  const by = new Map<string, number[]>();
+  for (const c of cells) {
+    if (!c.v) continue;
+    if (!by.has(c.name)) by.set(c.name, new Array<number>(days).fill(0));
+    by.get(c.name)![c.day]! += c.v;
+  }
+  const all = [...by].map(([name, d]) => ({ name, days: d, v: sum(d, (x) => x) })).sort((x, y) => y.v - x.v);
+  const rest = all.slice(6);
+  return [
+    ...all.slice(0, 6).map((s, i) => ({ name: s.name, colour: colour(i), days: s.days })),
+    ...(rest.length ? [{ name: "Others", colour: OTHER, days: Array.from({ length: days }, (_, k) => sum(rest, (s) => s.days[k]!)) }] : []),
+  ];
+}
+
 /**
  * Days, each a stack. A day is read by hovering it, tapping it, or moving to it with the arrow keys (the days are one
  * tab stop); its detail lists every part, the smallest folded into "Other". `cap` is the least the scale reaches, so
- * two charts can share one.
+ * two charts can share one. Counts say themselves (`told`) and have no scale beside them.
  */
-export function DayChart({ b, series, unit, cap = 0 }: { b: Book; series: Series[]; unit: Unit; cap?: number }) {
+export function DayChart({ b, series, unit = "tokens", cap = 0, told }: { b: Book; series: Series[]; unit?: Unit; cap?: number; told?: (v: number) => string }) {
   const n = b.days;
   const [hot, setHot] = useState<number | null>(null);
   const [cur, setCur] = useState(0);
@@ -161,8 +177,8 @@ export function DayChart({ b, series, unit, cap = 0 }: { b: Book; series: Series
   const max = Math.max(...sums, cap);
   if (!max) return <p className="tu-none">Nothing in this view.</p>;
   const mag = 10 ** Math.floor(Math.log10(max));
-  const top = [1, 1.5, 2, 3, 4, 5, 8, 10].map((k) => k * mag).find((k) => k >= max) ?? max;
-  const say = show(unit);
+  const top = told ? max : ([1, 1.5, 2, 3, 4, 5, 8, 10].map((k) => k * mag).find((k) => k >= max) ?? max);
+  const say = told ?? show(unit);
   const parts =
     at == null || series.length < 2
       ? []
@@ -179,7 +195,7 @@ export function DayChart({ b, series, unit, cap = 0 }: { b: Book; series: Series
   return (
     <div className="tu-days">
       <div className="tu-plot" ref={plot} onPointerLeave={(e) => e.pointerType === "mouse" && setHot(null)}>
-        {[1, 0.5].map((g) => (
+        {!told && [1, 0.5].map((g) => (
           <span key={g} className="tu-grid-line" style={{ bottom: `${g * 100}%` }}>
             <i>{say(top * g)}</i>
           </span>
@@ -266,6 +282,7 @@ export function DayChart({ b, series, unit, cap = 0 }: { b: Book; series: Series
 export type Bar = { name: string; v: number | null; w?: number | null; colour?: string; title?: string };
 /** Ranked bars, two people's side by side when there is one to compare with. */
 export function Ranked({ rows, say, two, most = 6 }: { rows: Bar[]; say: (v: number) => string; two?: boolean; most?: number }) {
+  const [all, setAll] = useState(false);
   const of = (r: Bar) => (r.v ?? 0) + (r.w ?? 0);
   const xs = rows.filter((r) => of(r) > 0).sort((p, q) => of(q) - of(p));
   if (!xs.length) return <p className="tu-none">Nothing in this view.</p>;
@@ -276,7 +293,7 @@ export function Ranked({ rows, say, two, most = 6 }: { rows: Bar[]; say: (v: num
   const told = (v: number | null | undefined) => (v == null ? "—" : say(v));
   return (
     <ul className="tu-ranked">
-      {xs.slice(0, most).map((r) => (
+      {(all ? xs : xs.slice(0, most)).map((r) => (
         <li key={r.name} title={r.title}>
           <span className="tu-ranked-n">{r.name}</span>
           <span className="tu-ranked-v">
@@ -289,7 +306,13 @@ export function Ranked({ rows, say, two, most = 6 }: { rows: Bar[]; say: (v: num
           </span>
         </li>
       ))}
-      {xs.length > most && <li className="tu-more">and {xs.length - most} more</li>}
+      {xs.length > most && (
+        <li className="tu-more">
+          <button type="button" className="tu-link" aria-expanded={all} onClick={() => setAll(!all)}>
+            {all ? "Show fewer" : `${xs.length - most} more`}
+          </button>
+        </li>
+      )}
     </ul>
   );
 }
@@ -313,7 +336,6 @@ const counted = (m: Metric, facts: Record<Fact, number>) =>
 export const metric = (id: string): Metric => METRICS.find((m) => m.id === id)!;
 /** A figure's info button: what it means, how it is worked out, and the counts behind each side's. */
 export function HowTip({ m, name = m.name, sides = [], median }: { m: Metric; name?: string; sides?: Side[]; median?: boolean }) {
-  const { axes } = useContext(CornersOf);
   const told = sides.filter((s) => s.figures[m.id] != null && s.facts);
   return (
     <InfoTip label={`About ${name}`}>
@@ -326,7 +348,6 @@ export function HowTip({ m, name = m.name, sides = [], median }: { m: Metric; na
           </span>
         ))}
         {median && <span>The team median is the middle one of everyone&apos;s own figures.</span>}
-        {axes.includes(m) && <span>On the chart: {m.corner!.name}</span>}
       </span>
     </InfoTip>
   );
@@ -414,10 +435,10 @@ export function Spider({
     return () => ro.disconnect();
   }, []);
   // Narrow, the chart is drawn smaller in a smaller box, so its labels stay a readable size and inside it.
-  const [W, H, R, cx, cy] = slim ? [400, 322, 78, 200, 158] : [520, 372, 132, 260, 186];
+  const [W, H, R, cx, cy] = slim ? [460, 322, 80, 230, 158] : [520, 372, 132, 260, 186];
   const sides = [a, b ?? ghost].filter((s) => !!s);
   const told = (x: Metric, s: Side) => (s.figures[x.id] == null ? missing(x, s) : sayUnit(x, s.figures[x.id]!));
-  const label = axes.map((x) => `${x.corner!.name}: ${sides.map((s) => `${s.name} ${told(x, s)}`).join(", ")}`).join(". ");
+  const label = axes.map((x) => `${x.name}: ${sides.map((s) => `${s.name} ${told(x, s)}`).join(", ")}`).join(". ");
   return (
     <svg ref={ref} className={`tu-spider${slim ? " tu-slim" : ""}`} viewBox={`0 0 ${W} ${H}`} role="img" aria-label={label}>
       {[0.25, 0.5, 0.75, 1].map((r) => (
@@ -451,7 +472,7 @@ export function Spider({
           <g key={x.id} className={`tu-axis${on === x.id ? " tu-on" : ""}`} onMouseEnter={() => setOn(x.id)} onMouseLeave={() => setOn(null)}>
             <title>{x.what}</title>
             <text x={px} y={py + up} textAnchor={anchor} className="tu-axis-n">
-              {x.corner!.name}
+              {x.name}
             </text>
             <text x={px} y={py + up + 17} textAnchor={anchor} className="tu-axis-v">
               {v == null ? missing(x, a) : w == null ? sayUnit(x, v) : `${slim ? short(v) : sayUnit(x, v)} vs ${short(w)}`}

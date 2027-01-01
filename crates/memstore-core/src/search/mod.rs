@@ -25,6 +25,7 @@ pub mod rerank;
 pub mod rows;
 pub mod turns;
 pub mod when;
+mod whole;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -908,6 +909,7 @@ pub async fn record_coverage(
             let params = WriteParams {
                 mode: WriteMode::Create,
                 session: Some(session()),
+                store_params: Some(whole::params()),
                 ..Default::default()
             };
             Dataset::write(reader, uri.as_str(), Some(params)).await?;
@@ -955,23 +957,47 @@ async fn tidy_manifest(uri: &str) {
     }
 }
 
+/// Joins the files of an index's marks (`files.lance`, at `uri`) once there are more than [`MAX_FRAGMENTS`], every mark
+/// kept. Each update adds a file of them, and they are read whole at every update and by each server that opens the
+/// index, a request or more a file. Called before an update adds its own, by the holder of the scope's index turn. Not
+/// joined is only logged: the next update tries again.
+pub(crate) async fn join_marks(store: &Store, scope: &Scope, uri: &str) -> Result<()> {
+    let ds = match open_ds(uri).await {
+        Ok(d) if d.fragments().len() > MAX_FRAGMENTS => d,
+        Ok(_) | Err(lance::Error::DatasetNotFound { .. }) => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("open {uri}")),
+    };
+    dropping::may_write(store, scope).await?;
+    let (files, started) = (ds.fragments().len(), std::time::Instant::now());
+    let joined = async {
+        // The joined file is in no version before it, which is one way a server tells that the index it holds wasn't
+        // deleted ([`deleted_since`]): the id first, which tells it from then on.
+        let mut ds = identified(ds).await?;
+        let options = lance::dataset::optimize::CompactionOptions {
+            num_threads: Some(1),
+            ..Default::default()
+        };
+        lance::dataset::optimize::compact_files(&mut ds, options, None).await?;
+        anyhow::Ok(ds.fragments().len())
+    };
+    match joined.await {
+        Ok(now) => eprintln!(
+            "memstore: joined the {files} files of {uri} into {now} in {} ms",
+            started.elapsed().as_millis()
+        ),
+        Err(e) => eprintln!("memstore: the files of {uri} not joined: {e:#}"),
+    }
+    Ok(())
+}
+
 /// Deletes the versions of an index's manifest or progress record (`staged.lance`) made more than
 /// [`keep_versions_secs`] ago, and the files only they used, at most once in that time per dataset. Every update leaves
 /// one or two behind, which nothing reads again. Called before the write that replaces the newest version, which is
 /// always kept: a reader part way through it still finds its files.
 async fn drop_log_versions(ds: &Dataset) {
-    static LAST: std::sync::LazyLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> =
-        std::sync::LazyLock::new(Default::default);
     let keep = keep_versions_secs();
-    {
-        let mut last = LAST.lock().unwrap();
-        if last
-            .get(ds.uri())
-            .is_some_and(|t| t.elapsed().as_secs() < keep)
-        {
-            return;
-        }
-        last.insert(ds.uri().to_string(), std::time::Instant::now());
+    if !look_at_versions(ds.uri(), keep) {
+        return;
     }
     let policy = lance::dataset::cleanup::CleanupPolicy {
         before_timestamp: Some(chrono::Utc::now() - chrono::Duration::seconds(keep as i64)),
@@ -2108,7 +2134,7 @@ async fn count_reads(ds: &Dataset) {
 }
 
 /// The read requests of the search indexes' files since last asked, and their bytes, as Lance counts them (a listing
-/// is one).
+/// is one), less those answered from a copy of the file ([`whole`]).
 pub(crate) fn index_reads() -> (u64, u64) {
     let mut stores = STORES.lock().unwrap();
     // Asked before its counter is read: a store that closes in between is read once more next time.
@@ -2117,7 +2143,35 @@ pub(crate) fn index_reads() -> (u64, u64) {
     let read = read.fold((0, 0), |(n, bytes), r| (n + r.0, bytes + r.1));
     let mut open = open.into_iter();
     stores.retain(|_| open.next().unwrap_or(true));
-    read
+    let saved = whole::saved();
+    (
+        read.0.saturating_add_signed(-saved.0),
+        read.1.saturating_add_signed(-saved.1),
+    )
+}
+
+/// What the object stores of the search indexes' files have counted since [`index_reads`] was last asked: it changes
+/// with every request they are sent or answer.
+pub(crate) fn index_requests() -> u64 {
+    let stores = STORES.lock().unwrap();
+    let open = stores.iter().filter_map(|(s, _)| s.upgrade());
+    open.map(|s| s.io_tracker().stats())
+        .map(|s| s.read_iops + s.write_iops)
+        .sum()
+}
+
+/// Everything this process shares between index updates, made again: the Lance session and its caches, and the
+/// object stores (their HTTP clients, and Lance's limiter of requests a bucket) the index files are read through.
+/// After an update that stopped getting on ([`crate::silence`]): something else may still hold what it waited for.
+pub fn start_anew() {
+    whole::new_stores();
+    forget_cached();
+}
+
+/// [`index_reads`] by index part and kind of file, the most first ([`whole::by_file`]); none of an index on a local
+/// path, whose files Lance opens itself.
+pub(crate) fn index_reads_by_file() -> Vec<(String, u64)> {
+    whole::by_file()
 }
 
 static SESSION: std::sync::LazyLock<std::sync::RwLock<Arc<lance::session::Session>>> =
@@ -2420,6 +2474,7 @@ fn new_caches() {
 /// from 0.4 to 1.2 GB in six hours with nothing evicted). It only ever drops what is held: no read is answered from
 /// it. The bytes the two caches held before, as they count them.
 pub async fn clear_lance_caches() -> usize {
+    whole::forget();
     let session = session();
     let index = INDEX_CACHE.read().unwrap().clone();
     let metadata = session.file_metadata_cache();
@@ -2521,7 +2576,9 @@ pub(crate) async fn open_ds(uri: &str) -> lance::Result<Dataset> {
 /// [`open_ds`] at `version`, read straight from that version's manifest: not the newest one's, then this one's.
 async fn open_ds_at(uri: &str, version: Option<u64>) -> lance::Result<Dataset> {
     crate::cell::check_uri(uri).map_err(|e| lance::Error::invalid_input_source(Box::new(e)))?;
-    let b = lance::dataset::builder::DatasetBuilder::from_uri(uri).with_session(session());
+    let b = lance::dataset::builder::DatasetBuilder::from_uri(uri)
+        .with_session(session())
+        .with_store_params(whole::params());
     let ds = match version {
         Some(v) => b.with_version(v),
         None => b,
@@ -2575,7 +2632,8 @@ where
     let mut wait = std::time::Duration::from_secs(2);
     let mut attempt = 0;
     loop {
-        match write().await {
+        crate::silence::step(what);
+        match crate::loops::index_work(write()).await {
             Ok(v) => return Ok(v),
             Err(e) if attempt < retries && transient(&e) => {
                 attempt += 1;
@@ -2637,6 +2695,7 @@ pub(crate) async fn append_rows(
                     let params = WriteParams {
                         mode: WriteMode::Create,
                         session: Some(session()),
+                        store_params: Some(whole::params()),
                         ..Default::default()
                     };
                     let reader = RecordBatchIterator::new(reader, given_id(&schema));
@@ -3413,7 +3472,31 @@ pub(crate) async fn drop_duplicates(ds: &mut Dataset, key: &[&str]) -> Result<us
 /// record of the last hour names, or the one before them did, is kept, with every version made since the oldest of
 /// them. A snapshot's versions are tagged (`tag_versions`) and kept whatever their age. A reader that still meets a
 /// dropped file opens the index again ([`reload_if_missing`]).
+///
+/// At most once in a third of that time per part ([`look_at_versions`]): to know which files go, Lance reads every
+/// version there is, those it keeps too, so an index updated every few minutes read an hour's versions each time to
+/// drop a few.
 pub(crate) async fn drop_old_versions(ds: &Dataset, dir: &str, part: &str) {
+    if look_at_versions(ds.uri(), keep_versions_secs() / 3) {
+        drop_versions(ds, dir, part).await;
+    }
+}
+
+/// Whether to look at the old versions of the dataset at `uri`: this process last did `every` seconds ago or longer,
+/// or never. If so, this look counts from now.
+fn look_at_versions(uri: &str, every: u64) -> bool {
+    static LAST: std::sync::LazyLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> =
+        std::sync::LazyLock::new(Default::default);
+    let mut last = LAST.lock().unwrap();
+    if last.get(uri).is_some_and(|t| t.elapsed().as_secs() < every) {
+        return false;
+    }
+    last.insert(uri.to_string(), std::time::Instant::now());
+    true
+}
+
+/// [`drop_old_versions`], now.
+async fn drop_versions(ds: &Dataset, dir: &str, part: &str) {
     let keep = chrono::Duration::seconds(keep_versions_secs() as i64);
     let cutoff = (chrono::Utc::now() - keep).timestamp_micros();
     let records = match coverage(dir).await {
@@ -3461,17 +3544,9 @@ pub(crate) async fn drop_old_versions(ds: &Dataset, dir: &str, part: &str) {
 /// production facts index: 942 versions, 94 GB), and listing a part's files every round costs as much as an idle
 /// update.
 pub(crate) async fn drop_old_versions_idle(ds: &Dataset, dir: &str, part: &str) {
-    static LAST: std::sync::LazyLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> =
-        std::sync::LazyLock::new(Default::default);
-    let every = std::time::Duration::from_secs(keep_versions_secs());
-    {
-        let mut last = LAST.lock().unwrap();
-        if last.get(ds.uri()).is_some_and(|t| t.elapsed() < every) {
-            return;
-        }
-        last.insert(ds.uri().to_string(), std::time::Instant::now());
+    if look_at_versions(ds.uri(), keep_versions_secs()) {
+        drop_versions(ds, dir, part).await;
     }
-    drop_old_versions(ds, dir, part).await;
 }
 
 async fn append_part(
@@ -4451,6 +4526,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
         ))],
     )?;
     running.step(format!("fact index of {scope}: marks and old versions"));
+    join_marks(store, scope, &Part::Files.uri(base, scope)).await?;
     // The mark is the commit: not once a delete of this index began, however long the steps before it took.
     dropping::may_write(store, scope).await?;
     append_part(base, scope, Part::Files, vec![marks], files_schema()).await?;
@@ -7969,6 +8045,7 @@ fn forget_cached() {
     rows::clear_flat();
     passages::forget_open("");
     turns::let_go(|_| true);
+    whole::forget();
     new_caches();
 }
 

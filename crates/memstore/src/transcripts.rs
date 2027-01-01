@@ -5,7 +5,7 @@
 //! returned, which is what a later pass checks a note against. Where the scope keeps transcripts
 //! (`Settings::transcripts`, else the server's `AMPUP_MEMORY_TRANSCRIPTS`; on by default), the plugin's hooks
 //! (`memstore_client::hook`) send each session's transcript as it grows, in parts: `POST /transcripts {harness,
-//! repo, session_id, from, text}`, `text` the entries the transcript gained from entry `from` on (prompts, answers,
+//! repo, session_id, from, text}` (and, of the session itself, `resumes`, `checkout` and `stopped`: [`about`]), `text` the entries the transcript gained from entry `from` on (prompts, answers,
 //! each tool call with its input and its result; never thinking), secret-looking words redacted on the machine and
 //! again here. `{check: true}` asks whether the scope keeps them and how far the caller's parts of a session go.
 //! Where the scope keeps none, the route says so to any caller ([`kept_in`]); only where it keeps them is a caller
@@ -120,11 +120,7 @@ async fn theirs(
 
 /// Every version of document `key` there is, whoever may read it, newest first.
 fn versions<'a>(vis: &'a crate::Vis, key: &str) -> Vec<&'a str> {
-    vis.document_versions(key)
-        .into_iter()
-        .filter(|(k, _)| *k == key)
-        .flat_map(|(_, v)| v)
-        .collect()
+    vis.versions_of(key).collect()
 }
 
 /// When `author` forgets episode `id` (`forget_memory`): where it is a version of a part of one of their sessions'
@@ -208,6 +204,97 @@ fn holds(kept: &str, sent: &str) -> bool {
     turns(kept)
         .strip_prefix(&turns(sent))
         .is_some_and(|rest| rest.is_empty() || rest.starts_with("\n\n"))
+}
+
+/// What opens the line of a part's first paragraph that says where its session stands beside its turns ([`about`]).
+pub(crate) const ABOUT: &str = "About this session: ";
+/// Why a session's agent stopped it, where its hook could tell: at its usage limit.
+pub(crate) const STOPPED: [&str; 1] = ["usage_limit"];
+
+/// A short word of a checkout (a branch, a remote): no control characters, at most `max` characters.
+fn word(v: &Value, max: usize) -> Option<String> {
+    let t = v.as_str()?.trim();
+    (!t.is_empty() && t.chars().count() <= max && !t.chars().any(char::is_control))
+        .then(|| t.to_string())
+}
+
+/// What a part's sender says of its session beside its turns, as the part keeps it ([`ABOUT`]): the session it
+/// carries on (`resumes`: its `app` and `session_id`, `at` when in µs, and `chain`, the session the whole chain began
+/// with, whose id names it in every agent), where its checkout stood (`checkout`: `remote`, `branch`, `head`, and how
+/// many files were `dirty` and commits `ahead` of the remote) and why its agent stopped it (`stopped`). Ids and
+/// names only, never text of a session, and each left out where it isn't well formed: it is kept in the part's body,
+/// so it goes when the part does.
+fn about(args: &Value, harness: &str, session: &str, pii: bool) -> Option<Value> {
+    let mut out = serde_json::Map::new();
+    let named = |v: &Value| {
+        let (app, id) = (v["app"].as_str()?, v["session_id"].as_str()?);
+        (HARNESSES.contains(&app) && id_ok(id)).then(|| json!({"app": app, "session_id": id}))
+    };
+    let r = &args["resumes"];
+    if let Some(mut link) =
+        named(r).filter(|l| !(l["app"] == harness && l["session_id"] == session))
+    {
+        let now = crate::now_micros();
+        link["at"] = json!(
+            r["at"]
+                .as_i64()
+                .filter(|t| *t > 0 && *t <= now)
+                .unwrap_or(now)
+        );
+        link["chain"] = named(&r["chain"])
+            .unwrap_or_else(|| json!({"app": link["app"], "session_id": link["session_id"]}));
+        out.insert("resumes".into(), link);
+    }
+    let c = &args["checkout"];
+    if c.is_object() {
+        let mut co = serde_json::Map::new();
+        // As any text a sender wrote: nothing that signs in, no secret-looking word, and no personal identifier
+        // where the org has those replaced.
+        let clean = |t: String| match pii {
+            true => crate::pii::redact(&t).0,
+            false => t,
+        };
+        if let Some(r) = word(&c["remote"], 300) {
+            co.insert("remote".into(), json!(clean(crate::hook::remote_name(&r))));
+        }
+        if let Some(b) = word(&c["branch"], 200) {
+            co.insert("branch".into(), json!(clean(crate::hook::redact(&b))));
+        }
+        if let Some(h) = word(&c["head"], 64).filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit())) {
+            co.insert("head".into(), json!(h));
+        }
+        for k in ["dirty", "ahead"] {
+            if let Some(n) = c[k].as_u64() {
+                co.insert(k.into(), json!(n));
+            }
+        }
+        if !co.is_empty() {
+            out.insert("checkout".into(), Value::Object(co));
+        }
+    }
+    if let Some(why) = args["stopped"].as_str().filter(|w| STOPPED.contains(w)) {
+        out.insert("stopped".into(), json!(why));
+    }
+    (!out.is_empty()).then_some(Value::Object(out))
+}
+
+/// `body` with `about` as the last line of its first paragraph, which says what the part is and is no turn.
+fn with_about(body: &str, about: Option<&Value>) -> String {
+    let Some(about) = about else {
+        return body.to_string();
+    };
+    let (head, turns) = body.split_once("\n\n").unwrap_or((body, ""));
+    match turns.is_empty() {
+        true => format!("{head}\n{ABOUT}{about}"),
+        false => format!("{head}\n{ABOUT}{about}\n\n{turns}"),
+    }
+}
+
+/// What a kept part says of its session beside its turns ([`about`]), if anything.
+pub(crate) fn about_of(body: &str) -> Option<Value> {
+    let head = body.split_once("\n\n").map_or(body, |(h, _)| h);
+    let line = head.lines().rev().find_map(|l| l.strip_prefix(ABOUT))?;
+    serde_json::from_str(line).ok()
 }
 
 /// `{check: true}` where the scope keeps them: given `harness` and `session_id`, also where the caller's parts of
@@ -339,6 +426,12 @@ pub async fn keep(
         true => crate::pii::redact(&body).0,
         false => body,
     };
+    // Nothing a sender wrote opens a line as what says where the session stands: only [`about`] does.
+    let body = body.replace(&format!("\n{ABOUT}"), "\nAbout the session: ");
+    let body = with_about(
+        &body,
+        about(args, harness, session, dir.redacts_pii(scope)).as_ref(),
+    );
     let ends = to.map(|to| ending(from, to)).unwrap_or_default();
     let source = format!("{signed}{SOURCE}{harness}:{repo}:{session}");
     let doc = document(harness, session, from);
@@ -730,6 +823,129 @@ async fn page(store: &Store, scope: &Scope, k: &Kept, from: u64) -> Result<Read>
     })
 }
 
+/// Most of a person's transcripts in one repository looked at to find a chain's sessions ([`chain`]).
+const CHAIN: usize = 200;
+
+/// The chain `author`'s session `session` in `harness` is of, where their work was carried from agent to agent
+/// (`resume_session`): `app` and `session_id` name it (the session it began in), and `members` are its sessions in
+/// the order each took the work up, the last the one that holds it (`holds`). Each with when it took it up
+/// (`resumed_at`) and from which session (`from`), why it stopped (`stopped`), its checkout as its last part said it,
+/// when its last part was sent, its parts (the entry each starts at and when it was sent: no text) and
+/// the logged sessions that ran in it (`conversations`, by the id `conversation` takes). None where it is of no
+/// chain. Only that author's own transcripts are looked at (one that another person's session claims is never in
+/// theirs), ones forgotten or aged out are not there, and no part's text is answered: its reader is checked by the
+/// caller, as for [`read`], and the parts it was read from are the read's `episodes`, for its audit.
+pub async fn chain(
+    store: &Store,
+    scope: &Scope,
+    log: &[std::sync::Arc<crate::qa_log::Logged>],
+    author: &str,
+    harness: &str,
+    session: &str,
+) -> Result<Option<Read>> {
+    use crate::people::directory::user_id;
+    let author = user_id(author);
+    let mut theirs: Vec<Kept> = kept(store, scope)
+        .await?
+        .into_iter()
+        .filter(|k| user_id(&k.author) == author)
+        .collect();
+    let Some(me) = theirs
+        .iter()
+        .position(|k| k.harness == harness && k.session == session)
+    else {
+        return Ok(None);
+    };
+    let repo = theirs[me].repo.clone();
+    let last = |k: &Kept| k.parts.iter().map(|p| p.2).max().unwrap_or(0);
+    theirs.retain(|k| k.repo == repo);
+    theirs.sort_by_key(|k| std::cmp::Reverse(last(k)));
+    // The newest [`CHAIN`] of them, and the one asked of whatever its age.
+    let named = |k: &Kept| k.harness == harness && k.session == session;
+    let mut seen = 0;
+    theirs.retain(|k| {
+        seen += 1;
+        seen <= CHAIN || named(k)
+    });
+    // What each one's newest part a hook sent says of it.
+    let newest = |k: &Kept| {
+        k.parts
+            .iter()
+            .filter(|p| p.0 < APPENDED)
+            .max_by_key(|p| p.0)
+            .map(|p| p.1.clone())
+    };
+    let ids: Vec<String> = theirs.iter().filter_map(newest).collect();
+    let says = crate::turns::abouts(store, scope, ids).await?;
+    let about = |k: &Kept| newest(k).and_then(|id| says.get(&id).cloned());
+    let name = |v: &Value| {
+        Some((
+            v["app"].as_str()?.to_string(),
+            v["session_id"].as_str()?.to_string(),
+        ))
+    };
+    let chain_of = |k: &Kept| about(k).and_then(|a| name(&a["resumes"]["chain"]));
+    let root = theirs
+        .iter()
+        .find(|k| named(k))
+        .and_then(chain_of)
+        .unwrap_or((harness.to_string(), session.to_string()));
+    let is_root = |k: &Kept| k.harness == root.0 && k.session == root.1;
+    let taken = |k: &Kept| {
+        about(k)
+            .and_then(|a| a["resumes"]["at"].as_i64())
+            .unwrap_or(0)
+    };
+    let mut members: Vec<&Kept> = theirs
+        .iter()
+        .filter(|k| is_root(k) || chain_of(k).is_some_and(|c| c == root))
+        .collect();
+    if members.len() < 2 {
+        return Ok(None);
+    }
+    members.sort_by_key(|k| (taken(k), last(k)));
+    let holder = members.len() - 1;
+    let listed: Vec<Value> = members
+        .iter()
+        .enumerate()
+        .map(|(i, k)| {
+            let a = about(k).unwrap_or(Value::Null);
+            let mut parts: Vec<&(u64, String, i64)> = k.parts.iter().collect();
+            parts.sort_by_key(|p| p.0);
+            let conversations: Vec<&str> = log
+                .iter()
+                .filter(|l| user_id(&l.asker) == author)
+                .filter(|l| of_session(l) == Some((k.harness.as_str(), k.session.as_str())))
+                .map(|l| l.answer_id.as_str())
+                .collect();
+            let mut v = json!({
+                "app": k.harness,
+                "session_id": k.session,
+                "holds": i == holder,
+                "last_at": at(last(k)),
+                "parts": parts.iter().map(|p| json!({"from": p.0, "sent_at": at(p.2)})).collect::<Vec<_>>(),
+                "conversations": conversations,
+            });
+            if taken(k) > 0 {
+                v["resumed_at"] = json!(at(taken(k)));
+                v["from"] = json!({"app": a["resumes"]["app"], "session_id": a["resumes"]["session_id"]});
+            }
+            for key in ["stopped", "checkout"] {
+                if !a[key].is_null() {
+                    v[key] = a[key].clone();
+                }
+            }
+            v
+        })
+        .collect();
+    // What was read to say so: each member's newest part, for its first lines.
+    Ok(Some(Read {
+        value: json!({"app": root.0, "session_id": root.1, "repo": repo, "members": listed}),
+        episodes: members.iter().filter_map(|k| newest(k)).collect(),
+        author: members.first().map(|k| k.author.clone()),
+    }))
+}
+
 /// Rows of [`open_list`] on a page, unless the request asks for fewer or more, and the most it holds.
 const OPEN_PAGE: usize = 50;
 const OPEN_PAGE_MAX: usize = 200;
@@ -953,19 +1169,20 @@ async fn titles(store: &Store, scope: &Scope, traces: &[&Open]) -> Result<Vec<Op
 }
 
 /// The first line of the first thing the person asked in a part's text (its `User:` turns, each line of one indented),
-/// past what the harness said for them.
+/// past what the harness said for them, their own words before what they pasted.
 fn asked_first(text: &str) -> Option<String> {
     let mut lines = text.lines();
     while let Some(l) = lines.next() {
         if l != "User:" {
             continue;
         }
-        let said = lines
+        let turn: Vec<&str> = lines
             .by_ref()
             .take_while(|l| l.starts_with("  "))
             .map(str::trim)
-            .find(|l| !l.is_empty());
-        if let Some(t) = said.filter(|t| crate::sessions::an_ask(t)) {
+            .collect();
+        let said = crate::hook::words_first(&turn.join("\n"));
+        if let Some(t) = said.lines().next().filter(|t| crate::sessions::an_ask(t)) {
             // Masked before it is cut: half an address is no address to the mask.
             return Some(unnamed(t).chars().take(OPEN_TITLE).collect());
         }

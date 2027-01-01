@@ -590,7 +590,9 @@ export OTEL_SERVICE_NAME=support-agent
 ```
 
 Spans join the app's own tracer provider when it has set one up (or the `tracer_provider` you pass). Set
-`OPENINFERENCE_HIDE_INPUTS=true` and `OPENINFERENCE_HIDE_OUTPUTS=true` to keep message text out of them.
+`OPENINFERENCE_HIDE_INPUTS=true` and `OPENINFERENCE_HIDE_OUTPUTS=true` to keep message text out of them. What another
+backend was sent stays there: no forget, purge or org delete in AmpUp Memory reaches it. Delete it in that backend, or
+have it expire there.
 
 ## Voice agents
 

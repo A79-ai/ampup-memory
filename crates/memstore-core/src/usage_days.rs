@@ -58,10 +58,10 @@ impl UsageDay {
     }
 }
 
-/// Each machine's days as their newest row says, in order.
-fn fold(rows: &[RecordBatch]) -> Vec<UsageDay> {
+/// Each machine's days as their newest row since `since` says, in order.
+fn fold(rows: &[RecordBatch], since: i64) -> Vec<UsageDay> {
     let mut newest: HashMap<Key, UsageDay> = HashMap::new();
-    for r in rows.iter().flat_map(rows_of) {
+    for r in rows.iter().flat_map(rows_of).filter(|r| r.at >= since) {
         match newest.get(&r.key()) {
             Some(seen) if seen.at > r.at => {}
             _ => {
@@ -75,9 +75,13 @@ fn fold(rows: &[RecordBatch]) -> Vec<UsageDay> {
 }
 
 impl Store {
-    /// Every day of every machine in `scope`, each as it was last sent.
-    pub async fn usage_days(&self, scope: &Scope) -> Result<Vec<UsageDay>> {
-        Ok(fold(&self.side_rows(&scope.namespace(), USAGE_DAYS).await?))
+    /// Every day of every machine in `scope`, each as it was last sent; none sent before `since` (µs), when the org was
+    /// made or last cleared ([`crate::people::directory::Org::since`]).
+    pub async fn usage_days(&self, scope: &Scope, since: i64) -> Result<Vec<UsageDay>> {
+        Ok(fold(
+            &self.side_rows(&scope.namespace(), USAGE_DAYS).await?,
+            since,
+        ))
     }
 
     /// Keeps `days` (day, totals as JSON) of `person`'s `machine`, each in place of what it last sent for that day.
@@ -92,21 +96,23 @@ impl Store {
             return Ok(());
         }
         let ns = scope.namespace();
-        let schema = crate::schema(&[
-            ("person", true, PrimitiveType::String),
-            ("machine", true, PrimitiveType::String),
-            ("day", true, PrimitiveType::String),
-            ("body", true, PrimitiveType::String),
-            ("recorded_at", true, PrimitiveType::Timestamptz),
-        ])?;
-        self.ensure_table(&ns, USAGE_DAYS, schema).await?;
-        let table = self.write_target(&ns, USAGE_DAYS).await?;
+        let schema = || {
+            crate::schema(&[
+                ("person", true, PrimitiveType::String),
+                ("machine", true, PrimitiveType::String),
+                ("day", true, PrimitiveType::String),
+                ("body", true, PrimitiveType::String),
+                ("recorded_at", true, PrimitiveType::Timestamptz),
+            ])
+        };
+        let (table, since) = self.own_target(scope, USAGE_DAYS, schema).await?;
         let person = crate::auth::acl::norm_id(person.trim());
         let same = |v: &str| -> ArrayRef { Arc::new(StringArray::from(vec![v; days.len()])) };
         let each = |f: &dyn Fn(&(String, String)) -> String| -> ArrayRef {
             Arc::new(StringArray::from_iter_values(days.iter().map(f)))
         };
-        let now = now_micros();
+        // Never before the org was made, by whichever server's clock: it would be left out ([`Store::usage_days`]).
+        let now = now_micros().max(since);
         let kept = crate::append(
             &*self.catalog(),
             &table,
@@ -149,7 +155,10 @@ impl Store {
         least: usize,
     ) -> Result<usize> {
         let rows = self.side_rows_now(ns, USAGE_DAYS).await?;
-        let kept: HashMap<Key, i64> = fold(&rows).into_iter().map(|r| (r.key(), r.at)).collect();
+        let kept: HashMap<Key, i64> = fold(&rows, since)
+            .into_iter()
+            .map(|r| (r.key(), r.at))
+            .collect();
         // A name that is no date (it starts with no digit) sorts after every date, so it is never too old.
         let stays = |r: &UsageDay| {
             r.day.as_str() >= oldest

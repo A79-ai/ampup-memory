@@ -1452,9 +1452,22 @@ impl Extractor {
         max_tokens: u32,
     ) -> Result<String> {
         Ok(self
-            .complete_whole_in(Some(system), prompt, max_tokens, |_| true)
+            .complete_cached_whole_if(system, prompt, max_tokens, |_| true)
             .await?
             .0)
+    }
+
+    /// [`Extractor::complete_cached_with`] for a reply `usable` takes, and whether it is whole
+    /// ([`Extractor::complete_whole_if`]).
+    pub(crate) async fn complete_cached_whole_if(
+        &self,
+        system: &str,
+        prompt: &str,
+        max_tokens: u32,
+        usable: fn(&str) -> bool,
+    ) -> Result<(String, bool)> {
+        self.complete_whole_in(Some(system), prompt, max_tokens, usable)
+            .await
     }
 
     /// [`Extractor::complete_if`], and whether the reply is whole ([`Extractor::complete_whole`]).
@@ -2044,6 +2057,7 @@ impl Extractor {
     ) -> Result<(reqwest::StatusCode, String)> {
         let req = self.signed(self.post(url, body, key)).await?;
         let down = |e: reqwest::Error| anyhow::Error::new(e).context(format!("POST {url}"));
+        crate::loops::moved();
         let res = match HTTP
             .execute(req.try_clone().expect("a string body clones"))
             .await
@@ -2056,6 +2070,7 @@ impl Extractor {
             // stopping as if the API were down (one compile batch was reset every time it was sent).
             Err(_) => {
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                crate::loops::moved();
                 match HTTP.execute(req).await {
                     Ok(r) => r,
                     Err(e) if e.is_connect() || e.is_timeout() => return Err(down(e)),
@@ -2074,6 +2089,7 @@ impl Extractor {
             (429, Some(wait)) => {
                 MODEL_CALLS.with_label_values(&["rate_limited"]).inc();
                 tokio::time::sleep(wait).await;
+                crate::loops::moved();
                 let again = self.signed(self.post(url, body, key)).await?;
                 HTTP.execute(again).await.map_err(down)?
             }
@@ -2084,6 +2100,7 @@ impl Extractor {
             MODEL_CALLS.with_label_values(&["ok"]).inc();
         }
         let text = res.text().await?;
+        crate::loops::moved();
         Ok((status, text))
     }
 
@@ -2498,6 +2515,21 @@ pub(crate) fn audience(acl: &[String]) -> Vec<Principal> {
             _ => None,
         })
         .collect()
+}
+
+/// [`audience`] in `scope`: each reader taken to hold what its org shares with all of it too, where the directory admits
+/// every reader ([`readers_hold_org_wide`]). By [`audience`] alone, someone an ACL names can't read what everyone may.
+pub(crate) fn audience_in(scope: &Scope, acl: &[String]) -> Vec<Principal> {
+    let mut readers = audience(acl);
+    if readers_hold_org_wide()
+        && let Some(org) = scope.org_name()
+    {
+        let all = crate::auth::acl::org_wide(org);
+        for r in &mut readers {
+            r.add_groups([all.clone()]);
+        }
+    }
+    readers
 }
 
 impl Extractor {
@@ -3536,6 +3568,11 @@ pub async fn model_reads_in(store: &Store, scope: &Scope) -> bool {
         || crate::people::directory::Directory::load(store)
             .await
             .is_ok_and(|d| d.extracts(scope))
+}
+
+/// [`model_reads_in`], as a directory already read says.
+pub(crate) fn model_reads_by(dir: &crate::people::directory::Directory, scope: &Scope) -> bool {
+    goal_blind() == Some(true) || dir.extracts(scope)
 }
 
 /// Which of `eps` (episodes on `scope`'s main) a model reads for facts, as [`run`] picks them: none where no model

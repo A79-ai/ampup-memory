@@ -867,14 +867,14 @@ async fn write(
     seen: Vec<RecentReader>,
 ) -> Result<Option<Vec<RecentReader>>> {
     let store = state.store.read().unwrap().clone();
+    // Asked before anything else of the scope is read: with its tables gone, reading its schema is an error, not that
+    // the scope is gone, and the readers would be held and the reads tried again at every flush.
+    let Some(readers) = store.recent_readers_of(scope).await? else {
+        return Ok(None);
+    };
     // As this server writes them (one written by another version is read as this one would have written it), so
     // the same reader is never written twice.
-    let mut readers: Vec<RecentReader> = store
-        .recent_readers(scope)
-        .await?
-        .into_iter()
-        .filter_map(canonical)
-        .collect();
+    let mut readers: Vec<RecentReader> = readers.into_iter().filter_map(canonical).collect();
     // Each reader once, as last seen by any server, with this server's reads before those written already.
     let mut merged: Vec<RecentReader> = vec![];
     for r in readers.drain(..).chain(seen) {

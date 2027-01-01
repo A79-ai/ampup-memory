@@ -56,7 +56,7 @@ import {
   type Resolved,
   type Transport,
 } from "../transport";
-import { CanWrite } from "./writes";
+import { CanWrite, PeopleDecide } from "./writes";
 import "../base.css";
 import "./memory.css";
 import "../theme.css";
@@ -311,7 +311,7 @@ function fromHash(hash: string): Focus | null {
 function tracesWhoseOf(hash: string, admin: boolean, agent: boolean): Whose {
   if (!admin) return "mine";
   const show = optionsOf(hash).get("show");
-  if (show === "mine" || show === "all" || show === "team" || show === "overview") return show;
+  if (show === "mine" || show === "all" || show === "team") return show;
   return agent ? "mine" : "all";
 }
 
@@ -364,16 +364,13 @@ const ADMIN: Section[] = ["gaps", "branches", "owners"];
 /**
  * The sections that show the org's schema (its types, on an entity or a proposal), so open only there: anywhere else it
  * is read only for the Studio's own sidebar's count beside Schema, which a host drawing the sections doesn't show.
+ * Traces, Episodes, Search and a skill's page show none of it.
  */
 const SHOWS_SCHEMA: ReadonlySet<Section> = new Set([
   "explorer",
   "facts",
-  "episodes",
-  "search",
   "review",
   "schema",
-  "skills",
-  "sessions",
 ]);
 
 /** The sections that need more of the transport than reading the memory: each hidden where it lacks it. */
@@ -494,14 +491,14 @@ const SECTIONS: { group: string; items: Item[] }[] = [
         to: { kind: "about" },
         reads: true,
       },
-      // What the reader's own agents used, and how it went: Home's Usage tab, lit as Home.
+      // Who uses which agent, what that costs, how it goes and what the memory did: the whole org's for its admins, and
+      // the reader's own for anyone else.
       {
         id: "usage",
-        label: "Your usage",
+        label: "Usage",
         icon: "pulse",
         to: { kind: "usage" },
         reads: true,
-        hide: true,
       },
       // What paired apps asked to remember, waiting for the person's approval: a local memory's.
       {
@@ -617,7 +614,7 @@ const SECTIONS: { group: string; items: Item[] }[] = [
     group: "Impact",
     items: [
       // What everyone's agents use and how it goes, person by person, and one person's page: an org or team admin's
-      // Usage tab on Home, lit as Home.
+      // Usage.
       {
         id: "team-usage",
         label: "Team usage",
@@ -803,24 +800,27 @@ export interface StudioNavigation {
   open?: string;
 }
 
-/** The pages' outer box, telling every page below whether the reader may change the memory (`CanWrite`). */
+/** The pages' outer box, telling every page below whether the reader may change the memory (`CanWrite`) and whether the
+ * org's people decide between themselves (`PeopleDecide`). */
 function Frame({
   root,
-  write,
+  can,
   label,
   children,
 }: {
   root: React.HTMLAttributes<HTMLDivElement> & Record<string, unknown>;
-  write: boolean;
+  can: Resolved;
   /** What the pages call the org to people (see `OrgLabel`). */
   label?: string;
   children: React.ReactNode;
 }) {
   return (
-    <CanWrite.Provider value={write}>
-      <OrgLabel.Provider value={label}>
-        <div {...root}>{children}</div>
-      </OrgLabel.Provider>
+    <CanWrite.Provider value={can.write}>
+      <PeopleDecide.Provider value={can.peopleDecide}>
+        <OrgLabel.Provider value={label}>
+          <div {...root}>{children}</div>
+        </OrgLabel.Provider>
+      </PeopleDecide.Provider>
     </CanWrite.Provider>
   );
 }
@@ -904,7 +904,9 @@ export function MemoryStudio({
       .map((i) =>
         i.id === "skills" && can.repoSkills
           ? { ...i, to: { kind: "repo-skills" } as Focus }
-          : i,
+          : i.id === "usage" && admin
+            ? { ...i, to: { kind: "team-usage" } as Focus }
+            : i,
       )
       .filter(
         (i) =>
@@ -929,7 +931,7 @@ export function MemoryStudio({
       : section === "learned"
           ? "advice"
           : USAGE.includes(section)
-            ? "home"
+            ? "usage"
           : section === "repo-skills" || section === "skill-proposals"
             ? "skills"
             : section;
@@ -1020,12 +1022,13 @@ export function MemoryStudio({
   // team's person by person.
   const tracesWhose = (w: Whose) => toTraces({ show: w });
   // Traces with its options: whose (an admin's; theirs opens on everyone's), a person picked, the window.
-  const toTraces = (o: { show?: Whose; user?: string; days?: string | null }) => {
+  const toTraces = (o: { show?: Whose; user?: string; days?: string | null; sort?: string | null }) => {
     if (!wide) setDrawer(false);
     const p = new URLSearchParams();
     if (o.show) p.set("show", o.show);
     if (o.user) p.set("user", o.user);
     if (o.days) p.set("days", o.days);
+    if (o.sort) p.set("sort", o.sort);
     p.sort();
     navigate(`${location.pathname}${location.search}#/sessions${p.size ? `?${p}` : ""}`);
   };
@@ -1141,25 +1144,15 @@ export function MemoryStudio({
     // `visible` is rebuilt every render: its key says when it changed.
   }, [navigationKey, onNavigation]);
 
-  // Home's two tabs. Usage opens on the reader's own; an org admin's on everyone's, or on the team picked. It is the
-  // whole org's to answer, whichever team is picked (`usageSel`).
+  // The whole org's to answer, whichever team is picked.
   const usageSel = useMemo<Selection>(() => ({ org: sel.org }), [sel.org]);
-  const usageAt: Focus = { kind: admin ? "team-usage" : "usage" };
-  const has = (id: Section) => visible.some((g) => g.items.some((i) => i.id === id));
-  const homeTabs = has("home") && has("usage") && (
-    <nav className="hm-tabs" aria-label="Overview">
-      {(
-        [
-          ["Overview", { kind: "home" }, section === "home"],
-          ["Usage", usageAt, USAGE.includes(section)],
-        ] as [string, Focus, boolean][]
-      ).map(([label, to, on]) => (
-        <a key={label} href={`${toHash(to)}${to.kind === "team-usage" && sel.team ? `?of=${encodeURIComponent(sel.team)}` : ""}`} aria-current={on ? "page" : undefined}>
-          {label}
-        </a>
-      ))}
-    </nav>
-  );
+  // The team's figures were Traces' overview: a link to them opens Usage.
+  const oldOverview = admin && focus?.kind === "folder" && focus.path[0] === "sessions" && optionsOf(hash).get("show") === "overview";
+  useEffect(() => {
+    if (!oldOverview) return;
+    history.replaceState(history.state, "", toHash({ kind: "team-usage" }));
+    dispatchEvent(new Event(NAVIGATE));
+  }, [oldOverview]);
 
   const nav = hostNav ? (
     pickersIn ? (
@@ -1219,7 +1212,7 @@ export function MemoryStudio({
 
   if (section === "telemetry") {
     return (
-      <Frame root={root} write={can.write} label={orgLabel}>
+      <Frame root={root} can={can} label={orgLabel}>
         {nav}
         <section className="studio-goals">
           <Telemetry
@@ -1236,7 +1229,7 @@ export function MemoryStudio({
 
   if (section === "handover") {
     return (
-      <Frame root={root} write={can.write} label={orgLabel}>
+      <Frame root={root} can={can} label={orgLabel}>
         {nav}
         <section className="studio-goals">{handover}</section>
       </Frame>
@@ -1246,7 +1239,7 @@ export function MemoryStudio({
   // Facts: every entity the reader may read, with how many facts it holds, one picked and read beside the list.
   if (section === "facts") {
     return (
-      <Frame root={root} write={can.write} label={orgLabel}>
+      <Frame root={root} can={can} label={orgLabel}>
         {nav}
         <section className="studio-goals">
           <FactsPage
@@ -1268,7 +1261,7 @@ export function MemoryStudio({
   // Episodes: every source record the reader may read, one picked and read beside the list.
   if (section === "episodes") {
     return (
-      <Frame root={root} write={can.write} label={orgLabel}>
+      <Frame root={root} can={can} label={orgLabel}>
         {nav}
         <section className="studio-goals">
           <EpisodesPage
@@ -1276,7 +1269,6 @@ export function MemoryStudio({
             sel={sel}
             admin={admin}
             me={me?.user}
-            schema={schema?.types}
             episode={focus?.kind === "episode" ? focus.id : undefined}
             canImport={learns}
             // The list beside it keeps its tab and filters, in the link (`#/episodes?tab=…`).
@@ -1292,7 +1284,7 @@ export function MemoryStudio({
   // Owner review and the graph: any member's, read as them (memstore decides who may decide).
   if (section === "review" || section === "graph") {
     return (
-      <Frame root={root} write={can.write} label={orgLabel}>
+      <Frame root={root} can={can} label={orgLabel}>
         {nav}
         <section className="memory studio-goals rv-shell">
           {section === "review" ? (
@@ -1344,7 +1336,7 @@ export function MemoryStudio({
       setOptions({ ...scope, ...keep });
     };
     return (
-      <Frame root={root} write={can.write} label={orgLabel}>
+      <Frame root={root} can={can} label={orgLabel}>
         {nav}
         <section className="studio-goals">
           {focus?.kind === "conversation" && isOtelCompare(focus.id) ? (
@@ -1429,7 +1421,7 @@ export function MemoryStudio({
     [null, "mine"].includes(optionsOf(hash).get("show"));
   if (section === "sessions" && can.openTraces && !sel.team && (focus?.kind === "open-traces" || openList)) {
     return (
-      <Frame root={root} write={can.write} label={orgLabel}>
+      <Frame root={root} can={can} label={orgLabel}>
         {nav}
         <section className="studio-goals">
           <OpenTraces
@@ -1446,7 +1438,7 @@ export function MemoryStudio({
 
   if (section === "held") {
     return (
-      <Frame root={root} write={can.write} label={orgLabel}>
+      <Frame root={root} can={can} label={orgLabel}>
         {nav}
         <section className="studio-goals">
           <Held
@@ -1466,7 +1458,7 @@ export function MemoryStudio({
 
   if (section === "goals") {
     return (
-      <Frame root={root} write={can.write} label={orgLabel}>
+      <Frame root={root} can={can} label={orgLabel}>
         {nav}
         <section className="panel studio-goals">{goals}</section>
       </Frame>
@@ -1659,20 +1651,14 @@ export function MemoryStudio({
             ) : section === "about" ? (
               <AboutYouPage key={selKey} sel={sel} />
             ) : section === "team-usage" ? (
-              <>
-                {homeTabs}
-                <TeamUsage key={selKey} sel={usageSel} />
-              </>
+              <TeamUsage key={selKey} sel={usageSel} />
             ) : section === "usage" || section === "person-usage" ? (
-              <>
-                {homeTabs}
-                <PersonUsage
-                  key={selKey}
-                  sel={usageSel}
-                  person={focus?.kind === "usage" ? focus.person : undefined}
-                  me={me?.user}
-                />
-              </>
+              <PersonUsage
+                key={selKey}
+                sel={usageSel}
+                person={focus?.kind === "usage" ? focus.person : undefined}
+                me={me?.user}
+              />
             ) : section === "import" ? (
               <div className="import-page">
                 <h2>Import</h2>
@@ -1695,7 +1681,6 @@ export function MemoryStudio({
             ) : section === "home" ? (
               <Home
                 key={selKey}
-                tabs={homeTabs}
                 sel={sel}
                 scope={sel.team ? `Team ${sel.team}` : ""}
                 me={me?.user}
@@ -1858,10 +1843,10 @@ export function MemoryStudio({
                       onUser={(user) => {
                         const now = optionsOf(location.hash);
                         const show = now.get("show") === "team" ? "team" : "all";
-                        toTraces({ show, user, days: now.get("days") });
+                        toTraces({ show, user, days: now.get("days"), sort: now.get("sort") });
                       }}
                       onAgent={(a) =>
-                        go({ kind: "folder", path: ["sessions", a] })
+                        go({ kind: "folder", path: a ? ["sessions", a] : ["sessions"] })
                       }
                       onWhose={admin ? tracesWhose : undefined}
                       onAdvice={(lesson) => go({ kind: "learned", lesson })}
@@ -1879,7 +1864,7 @@ export function MemoryStudio({
   }
 
   return (
-    <Frame root={root} write={can.write} label={orgLabel}>
+    <Frame root={root} can={can} label={orgLabel}>
       {nav}
       <div className="memory">{body}</div>
     </Frame>
@@ -1952,7 +1937,7 @@ export function MemoryPlayground({
     "data-studio-theme": theme,
   };
   return (
-    <Frame root={root} write={can.write} label={orgLabel}>
+    <Frame root={root} can={can} label={orgLabel}>
       <div className="memory">
         <div className="pane">
           <div className="pane-inner pane-fill">

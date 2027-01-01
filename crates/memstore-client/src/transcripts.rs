@@ -4,7 +4,7 @@
 //! never with `AMPUP_MEMORY_CAPTURE=off`, for Claude Code, Codex and Gemini CLI, whose transcripts carry the tool calls.
 //!
 //! Before a compaction, at a Stop (at most every [`SEND_EVERY`]; what the last Stop left goes as long after it,
-//! [`send_trailing`]) and at the session's end, the hook sends what the transcript gained since the last part the
+//! [`send_trailing`]), when the person asks for a checkpoint ([`checkpoint`]) and at the session's end, the hook sends what the transcript gained since the last part the
 //! memory took (a marker keeps how far that was; without one, the memory says where its last part starts), in parts of
 //! at most [`PART_MAX`]: a part the memory didn't take is sent again, from the same entry, by the next hook, and
 //! replaces any earlier send of it. Each part is running text, one turn to a paragraph: each prompt, each answer, each
@@ -33,9 +33,9 @@ use anyhow::Result;
 use serde_json::{Value, json};
 
 use super::{
-    Client, Gone, Harness, Unreached, cwd_of, ended, injected, marker, message_of, normalized,
-    outbox_file, read_item, redact, repo_name, session_of, signed_out, transcript_entries,
-    transcript_of, tried_soon, warn, worth_retrying,
+    Client, Gone, Harness, Unreached, cwd_of, ended, marker, message_of, normalized, outbox_file,
+    queued, read_item, redact, repo_name, session_of, signed_out, transcript_entries,
+    transcript_of, tried_soon, typed_text, warn, worth_retrying,
 };
 
 /// A tool call's input or result kept whole up to this many bytes; past it, its first and last [`BLOCK_END`].
@@ -56,16 +56,21 @@ const OFF_FOR: Duration = Duration::from_secs(6 * 3600);
 /// A send larger than this asks first whether the scope keeps them.
 const CHECK_OVER: usize = 256 << 10;
 /// How often at most Stops send a session's transcript: each send is a commit of its own on the server. Zero sends at
-/// every Stop.
-const SEND_EVERY: Duration = Duration::from_secs(300);
+/// every Stop. Short, so what the memory holds of a session is a checkpoint of it after each turn, which another agent
+/// resumes from (`resume`): a turn that ends sooner than this after the last send goes this long after it
+/// ([`send_trailing`]).
+const SEND_EVERY: Duration = Duration::from_secs(30);
+/// A session sent from again after this long asks the memory whether another agent took its work up meanwhile.
+const CAME_BACK: Duration = Duration::from_secs(600);
 /// Most episodes, or facts, a reference to what memstore said names.
 const NAMED_MAX: usize = 40;
 
 /// memstore's own tools, by their own names: an MCP host calls them `mcp__<server>__<tool>` (Claude Code, Codex), or
 /// by the name alone (Gemini CLI).
-const MEMORY_TOOLS: [&str; 21] = [
+const MEMORY_TOOLS: [&str; 22] = [
     "search_memory",
     "search_sessions",
+    "resume_session",
     "get_episode",
     "get_brief",
     "list_briefs",
@@ -88,13 +93,19 @@ const MEMORY_TOOLS: [&str; 21] = [
 ];
 
 /// How each part of what memstore's hooks add to a session begins (recalled facts, advice, the notes a session
-/// starts with, under this name or the one before it), on a line of its own.
-const INJECTED: [&str; 4] = [
+/// starts with, under this name or the one before it), on a line of its own; and how a session handed on from another
+/// agent begins ([`RESUMED`], which `resume` prints into the prompt that asked for it).
+const INJECTED: [&str; 5] = [
+    RESUMED,
     "From the team memory (",
     "Advice from the team memory (",
     "What this user told you before (",
     "What the team shares (",
 ];
+
+/// How the handoff of a session resumed from another agent begins, as the memory writes it (`resume_session`,
+/// `POST /turns/resume`): the session it came from stays the one copy of its turns.
+pub(super) const RESUMED: &str = "Session resumed from AmpUp Memory (";
 
 /// The heading of the paragraph that stands for what memstore's hooks added: a tool's result, as a later pass reads
 /// a transcript, never the person's words.
@@ -297,6 +308,26 @@ fn left_out(paragraphs: Vec<String>) -> Vec<String> {
             Some("User") => injected_at(body),
             _ => None,
         };
+        // A handoff some other tool printed (a shell that ran `ampup-memory-client resume`): the session it resumes
+        // is kept by the memory already, so from its first line on it is a reference here too.
+        let resumed_at = turn
+            .filter(|t| t.starts_with("Result of ") || t.starts_with("Error from "))
+            .filter(|t| !memory_result(t))
+            .and_then(|_| body.find(RESUMED))
+            .map(|at| body[..at].rfind('\n').map_or(0, |n| n + 1));
+        if let (Some(t), Some(at)) = (turn, resumed_at) {
+            let (before, handoff) = body.split_at(at);
+            let head = if before.trim().is_empty() {
+                t.to_string()
+            } else {
+                out.push(format!("{line}\n{}", before.trim_end()));
+                format!("{t} (continued)")
+            };
+            let mut named = Named::default();
+            named.add(handoff);
+            open = Some((head, t.to_string(), ANSWER, named));
+            continue;
+        }
         // A call that writes or forgets a note, or a typed remember or forget: what its words stand as.
         let words = turn.and_then(|t| match t {
             "User" => typed_note_words(body).map(|(_, what)| what),
@@ -589,6 +620,26 @@ fn input_text(v: &Value) -> String {
     }
 }
 
+/// The name a Codex call goes by where its tool runs a script that calls one of memstore's tools (Codex's `exec`,
+/// whose script names its tools `tools.mcp__<server>__<tool>`): `<its tool>:<the memory tool as the script names it>`,
+/// which [`memory_tool`] takes for memstore's own. So its result, which holds what memstore answered, is left out as
+/// any of its tools' is ([`left_out`]), here and on the server, though with it goes what else the script printed.
+/// None for a call of any other kind.
+fn scripted_memory_tool(call: &Value) -> Option<String> {
+    let name = call["name"].as_str().unwrap_or_default();
+    if memory_tool(name) {
+        return None;
+    }
+    let script = match call["input"].as_str() {
+        Some(s) => s,
+        None => call["arguments"].as_str()?,
+    };
+    script
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .find(|w| w.contains("__") && memory_tool(w))
+        .map(|w| format!("{name}:{w}"))
+}
+
 /// Each tool call of the transcript by its id: its number in the session (from 1) and its tool's name.
 fn calls_of(entries: &[Value]) -> HashMap<String, (usize, String)> {
     let mut out: HashMap<String, (usize, String)> = HashMap::new();
@@ -612,7 +663,10 @@ fn calls_of(entries: &[Value]) -> HashMap<String, (usize, String)> {
             p["type"].as_str(),
             Some("function_call" | "custom_tool_call" | "local_shell_call")
         ) {
-            add(&p["call_id"], &p["name"]);
+            match scripted_memory_tool(p) {
+                Some(named) => add(&p["call_id"], &json!(named)),
+                None => add(&p["call_id"], &p["name"]),
+            }
         }
         // Gemini CLI's.
         for c in v["toolCalls"].as_array().into_iter().flatten() {
@@ -653,9 +707,13 @@ fn turns(
         );
     };
     if harness.claude_lines() {
-        // What a hook added to the session: memstore's hooks', a reference to what it named ([`left_out`]); any other
-        // hook's isn't part of the conversation.
+        // What the person sent while the agent worked, and what a hook added to the session: memstore's hooks', a
+        // reference to what it named ([`left_out`]); any other hook's isn't part of the conversation.
         if v["type"] == "attachment" {
+            if let Some(said) = queued(v) {
+                paragraphs("User:", &said, &mut out);
+                return out;
+            }
             let a = &v["attachment"];
             let text = match &a["content"] {
                 Value::Array(xs) => xs
@@ -686,8 +744,10 @@ fn turns(
         }
         let content = &v["message"]["content"];
         match (v["type"].as_str(), content) {
-            (Some("user"), Value::String(s)) if !injected(s.trim()) => {
-                paragraphs("User:", s.trim(), &mut out)
+            (Some("user"), Value::String(s)) => {
+                if let Some(t) = typed_text(s) {
+                    paragraphs("User:", t, &mut out);
+                }
             }
             (Some("user"), Value::Array(blocks)) => {
                 let typed: Vec<&str> = blocks
@@ -699,8 +759,8 @@ fn turns(
                     })
                     .collect();
                 let text = typed.join("\n");
-                if !injected(text.trim()) {
-                    paragraphs("User:", text.trim(), &mut out);
+                if let Some(t) = typed_text(&text) {
+                    paragraphs("User:", t, &mut out);
                 }
                 for b in blocks.iter().filter(|b| b["type"] == "tool_result") {
                     result(
@@ -776,7 +836,11 @@ fn turns(
     if let Some((role, text)) = message_of(&normalized(v.clone())) {
         let text = text.trim();
         match role {
-            "user" if !injected(text) => paragraphs("User:", text, &mut out),
+            "user" => {
+                if let Some(t) = typed_text(text) {
+                    paragraphs("User:", t, &mut out);
+                }
+            }
             "assistant" | "model" if !text.is_empty() => {
                 paragraphs(&format!("{who}:"), text, &mut out)
             }
@@ -1017,10 +1081,37 @@ pub(super) async fn send(client: &Client, input: &Value, harness: Harness, due: 
     }
     let who = harness.speaker();
     let calls = calls_of(&entries);
+    // A handoff among them: this session took another up, which its parts say from here on.
+    let mut took_up: Option<(Value, usize)> = None;
     let rendered: Vec<Vec<String>> = entries[from..]
         .iter()
-        .map(|v| fitted(left_out(turns(v, harness, who, &calls)), ENTRY_MAX))
+        .enumerate()
+        .map(|(i, v)| {
+            let turns = turns(v, harness, who, &calls);
+            // Only what the memory's own tool answered says so: no text a person or another tool put here.
+            let handed = turns
+                .iter()
+                .filter(|t| super::resume_result(t))
+                .find_map(|t| super::handed_over(t));
+            if let Some(handed) = handed {
+                took_up = Some((handed, from + i));
+            }
+            // Codex's rollout says which of its usage limits a turn reached.
+            let limits = &v["payload"]["rate_limits"];
+            if harness == Harness::Codex
+                && ["rate_limit_reached_type", "limit_reached_type"]
+                    .iter()
+                    .any(|k| limits[*k].as_str().is_some_and(|t| !t.is_empty()))
+            {
+                super::limit_reached(input, harness);
+            }
+            fitted(left_out(turns), ENTRY_MAX)
+        })
         .collect();
+    if let Some((from, entry)) = &took_up {
+        super::note_resumed(session, harness, from, Some(*entry));
+    }
+    let about = super::about_session(input, session);
     if rendered.iter().all(Vec::is_empty) {
         // Nothing to send (lines that aren't turns): past them.
         if !unasked {
@@ -1101,8 +1192,14 @@ pub(super) async fn send(client: &Client, input: &Value, harness: Harness, due: 
         }
     }
     let body = |p: &Part| {
-        json!({"harness": harness.name(), "repo": repo, "session_id": session, "from": from + p.start,
-               "to": from + p.end, "text": p.text})
+        let mut v = json!({"harness": harness.name(), "repo": repo, "session_id": session, "from": from + p.start,
+               "to": from + p.end, "text": p.text});
+        for k in ["resumes", "checkout", "stopped"] {
+            if !about[k].is_null() {
+                v[k] = about[k].clone();
+            }
+        }
+        v
     };
     let queued_as = |p: &Part| format!("{key}-{:08}", from + p.start);
     // Unreached: every part not yet kept waits in the outbox, each under its own name, unless one as long does.
@@ -1134,6 +1231,8 @@ pub(super) async fn send(client: &Client, input: &Value, harness: Harness, due: 
             Err(e) => return Err(e),
         }
     }
+    // A session gone back to after a while may have been carried on in another agent meanwhile.
+    let came_back = from > 0 && !fresh(&sent_marker, CAME_BACK);
     for (i, p) in parts.iter().enumerate() {
         lock.renew();
         match client.post("/transcripts", &body(p)).await {
@@ -1185,5 +1284,64 @@ pub(super) async fn send(client: &Client, input: &Value, harness: Harness, due: 
             }
         }
     }
+    // Asked here, where nobody waits: the session's next prompt says so from this machine ([`super::carried_on`]).
+    if came_back {
+        let ask = json!({"status": true, "session_id": session, "app": harness.name()});
+        if let Ok(v) = client.post("/turns/resume", &ask).await
+            && v["holds"] == false
+        {
+            super::note_carried_on(session, &v["holder"]);
+        }
+    }
     Ok(())
+}
+
+/// `/ampup-memory:checkpoint`: sends what the session's transcript gained now, whatever the last send's age, and says
+/// in a line how far the memory has it, or why it has none. `input` is the session as its last hook saw it.
+pub(super) async fn checkpoint(client: &Client, input: &Value, harness: Harness) -> String {
+    let session = session_of(input);
+    if !crate::settings::CAPTURE.get() {
+        return "AmpUp Memory keeps nothing of this session: capture is off (AMPUP_MEMORY_CAPTURE).".into();
+    }
+    if !harness.keeps_transcript() {
+        return format!(
+            "AmpUp Memory keeps no transcript of {} sessions, so there is no checkpoint to resume from.",
+            harness.label()
+        );
+    }
+    if client.unsigned_remote() {
+        return "AmpUp Memory: not signed in, so nothing was checkpointed. Sign in with /ampup-memory:login.".into();
+    }
+    if transcript_of(input).is_none_or(|p| !Path::new(p).exists()) {
+        return format!(
+            "AmpUp Memory: session {session} has no transcript on this machine to checkpoint."
+        );
+    }
+    let sent = send(client, input, harness, Due::Now).await;
+    let place = place(&client.url, client.org.as_deref().unwrap_or_default());
+    let entries = transcript_entries(input, harness).len() as u64;
+    let taken = marker("transcript", &format!("{session}-{place}"))
+        .map(|m| sent_of(&m))
+        .and_then(|s| s["entries"].as_u64());
+    let off = marker("transcriptoff", &place).is_some_and(|m| fresh(&m, OFF_FOR));
+    match (sent, taken) {
+        (Err(e), _) if worth_retrying(&e) => format!(
+            "AmpUp Memory couldn't be reached, so the checkpoint of session {session} waits on this machine and goes \
+             once it can: {e:#}"
+        ),
+        (Err(e), _) => format!("AmpUp Memory: session {session} wasn't checkpointed: {e:#}"),
+        (Ok(()), _) if off => {
+            "AmpUp Memory keeps no transcripts for you here (your org's setting, or this sign-in \
+                               may not keep them), so there is no checkpoint to resume from."
+                .into()
+        }
+        // Past what a session keeps, or a part its author forgot: what it holds is as far as it goes.
+        (Ok(()), Some(n)) => format!(
+            "AmpUp Memory checkpointed session {session}: {n} of its {entries} transcript entries are kept. Resume it \
+             in another agent with its resume command or skill (in Claude Code, /ampup-memory:resume; in Codex, ask \
+             it to resume your {} session).",
+            harness.label()
+        ),
+        (Ok(()), None) => format!("AmpUp Memory: nothing of session {session} was checkpointed."),
+    }
 }

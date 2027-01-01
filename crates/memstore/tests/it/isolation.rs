@@ -553,6 +553,8 @@ async fn a_forgotten_session_hides_its_authors_episodes_of_it_and_nothing_else()
             let session = s.pin(scope, "main").await.unwrap();
             let body = session.episode_body(s, &who, &e.episode_id).await.unwrap();
             seen.push(body.is_some());
+            let held = session.held_bodies(s, &who, [&e.episode_id]).await.unwrap();
+            seen.push(held.contains_key(&e.episode_id));
             let doc = e.document.as_deref().unwrap();
             let found = session.document(s, &who, doc, None).await.unwrap();
             seen.push(found.is_some_and(|(id, _, _)| id == e.episode_id));
@@ -1455,20 +1457,21 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     .await;
     assert!(!tool_text(&raw).1, "{raw}");
     flush_sessions(dir.path()).await;
-    let listed = |bearer: String| {
+    // One agent's, or every agent's (null).
+    let listed = |bearer: String, harness: Value| {
         let s = s.to_string();
         async move {
             post(
                 &format!("{s}/browse?org=acme"),
                 &bearer,
-                &json!({"op": "agent_sessions", "harness": "isocode", "days": 7}),
+                &json!({"op": "agent_sessions", "harness": harness, "days": 7}),
             )
             .await
         }
     };
     let start = Instant::now();
     loop {
-        let (status, raw) = listed(carol.clone()).await;
+        let (status, raw) = listed(carol.clone(), json!("isocode")).await;
         assert_eq!(status, 200, "carol's own agent sessions: {raw}");
         if raw.contains(name_mark) {
             break;
@@ -1479,19 +1482,23 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    for who in ["bob@acme.com", "alice@acme.com"] {
-        let (status, raw) = listed(person(who)).await;
-        assert_eq!(status, 200, "{who}: {raw}");
+    let (_, raw) = listed(carol.clone(), Value::Null).await;
+    assert!(raw.contains(name_mark), "carol's own of every agent: {raw}");
+    for harness in [json!("isocode"), Value::Null] {
+        for who in ["bob@acme.com", "alice@acme.com"] {
+            let (status, raw) = listed(person(who), harness.clone()).await;
+            assert_eq!(status, 200, "{who}: {raw}");
+            assert!(
+                !raw.contains(agent_mark) && !raw.contains(name_mark),
+                "{who} read carol's agent session: {raw}"
+            );
+        }
+        let (status, raw) = listed(person("erin@globex.com"), harness).await;
         assert!(
-            !raw.contains(agent_mark) && !raw.contains(name_mark),
-            "{who} read carol's agent session: {raw}"
+            (400..500).contains(&status) && !raw.contains(agent_mark) && !raw.contains(name_mark),
+            "another org's member read acme's agent sessions: {status} {raw}"
         );
     }
-    let (status, raw) = listed(person("erin@globex.com")).await;
-    assert!(
-        (400..500).contains(&status) && !raw.contains(agent_mark) && !raw.contains(name_mark),
-        "another org's member read acme's agent sessions: {status} {raw}"
-    );
     // Everyone's sessions (`whose: "all"`, of every agent, or one person's): acme's admin reads carol's there, each
     // row saying whose, while the org shows its people's activity; not once it keeps it to themselves. A member and
     // another org's member never do.
@@ -1518,6 +1525,24 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
             .await
         }
     };
+    // One of bob's begun before the window and used in it, which counts there by the days of its calls.
+    let earlier = "xusedlater";
+    let date = |ago: i64| {
+        (chrono::Utc::now() - chrono::Duration::days(ago))
+            .format("%Y-%m-%d")
+            .to_string()
+    };
+    let count = json!({"input": 40, "output": 4, "calls": 1});
+    let (status, raw) = post(
+        &format!("{s}/sessions/end?org=acme"),
+        &person("bob@acme.com"),
+        &json!({"session_id": uuid::Uuid::new_v4().to_string(), "harness": "isocode", "task": "a long one",
+                "transcript": "User: a long one\nAssistant: done", "outcome": "done",
+                "occurred_at": memstore::now_micros() - 20 * 86_400_000_000,
+                "usage": {"models": {earlier: count}, "days": {date(1): {earlier: count}}, "tool_calls": 0}}),
+    )
+    .await;
+    assert_eq!(status, 200, "bob's earlier session: {raw}");
     // Usage by person (`team_usage`), summed from the same sessions: everyone's for acme's admin while the org shows
     // its people's activity, and the reader's own alone for anyone else, whatever the request says.
     let usage = |bearer: String, more: Value| {
@@ -1548,11 +1573,15 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
             true => assert!(
                 status == 200
                     && raw.contains("\"of\":\"everyone\"")
+                    && raw.contains(earlier)
                     && usage_of(&raw, "carol@acme.com"),
                 "acme's admin reads everyone's usage: {status} {raw}"
             ),
             false => assert!(
-                status == 200 && raw.contains("\"of\":\"you\"") && !raw.contains("carol@acme.com"),
+                status == 200
+                    && raw.contains("\"of\":\"you\"")
+                    && !raw.contains(earlier)
+                    && !raw.contains("carol@acme.com"),
                 "acme's admin read carol's usage with activity off: {status} {raw}"
             ),
         }
@@ -1607,7 +1636,10 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     // names her. Another org's member reads none of acme's.
     let (status, raw) = usage(person("carol@acme.com"), Value::Null).await;
     assert!(
-        status == 200 && raw.contains("\"of\":\"you\"") && usage_of(&raw, "carol@acme.com"),
+        status == 200
+            && raw.contains("\"of\":\"you\"")
+            && !raw.contains(earlier)
+            && usage_of(&raw, "carol@acme.com"),
         "carol reads her own usage: {status} {raw}"
     );
     for more in [
@@ -1618,13 +1650,16 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     ] {
         let (status, raw) = usage(person("bob@acme.com"), more.clone()).await;
         assert!(
-            status == 200 && raw.contains("\"of\":\"you\"") && !raw.contains("carol@acme.com"),
-            "bob read carol's usage asking {more}: {status} {raw}"
+            status == 200
+                && raw.contains("\"of\":\"you\"")
+                && raw.contains(earlier)
+                && !raw.contains("carol@acme.com"),
+            "bob reads his own usage alone asking {more}: {status} {raw}"
         );
     }
     let (status, raw) = usage(person("erin@globex.com"), Value::Null).await;
     assert!(
-        (400..500).contains(&status) && !raw.contains("carol@acme.com"),
+        (400..500).contains(&status) && !raw.contains(earlier) && !raw.contains("carol@acme.com"),
         "erin read acme's usage: {status} {raw}"
     );
     // What their Claude Code's telemetry says they used, sent with a key of their own, is read as the rest of their
@@ -1911,6 +1946,19 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         "a team's member read its people's usage: {status} {raw}"
     );
     admin(s, leads(true)).await;
+    // Who is on which team goes with everyone's alone.
+    let teams = |raw: &str| serde_json::from_str::<Value>(raw).unwrap()["teams"].clone();
+    let (_, raw) = usage(person("alice@acme.com"), Value::Null).await;
+    assert!(
+        teams(&raw)["a1"]
+            .as_array()
+            .is_some_and(|t| t.contains(&json!("carol@acme.com"))),
+        "acme's admin reads its teams' people: {raw}"
+    );
+    for more in [Value::Null, of("a1")] {
+        let (_, raw) = usage(person("bob@acme.com"), more).await;
+        assert!(teams(&raw).is_null(), "a team's admin: {raw}");
+    }
     let (status, raw) = usage(person("bob@acme.com"), of("a1")).await;
     assert!(
         status == 200
@@ -2017,6 +2065,109 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         (400..500).contains(&status) && !raw.contains(agent_mark),
         "a member picked another person's sessions: {status} {raw}"
     );
+    // What one person's sessions taught (`taught`): a note learned from carol's session. She reads that she taught it;
+    // acme's admin reads hers by name while the org shows its people's activity; bob reads none of it, asking for hers
+    // or for his own; another org's member nothing.
+    {
+        let scope = Scope::org("acme").unwrap();
+        let map = json!({"categories": {"taught": {"description": "d", "situations": {
+                "fix-it": {"when": "fix it", "skills": []}}}},
+            "assign": {format!("{agent_sid}#0"): ["taught", "fix-it"]}, "notes": {"taught/fix-it": "h"},
+            "acl": ["*"], "linked": "",
+            "written": {"taught/fix-it": {"runs": 1, "wrong": 0, "context": "", "format": "kinds-4-general"}}});
+        let doc = crate::advice_versions::doc("advice/map", &map.to_string());
+        store.commit(&scope, "test", &[doc], &[]).await.unwrap();
+        let hers = |status: u16, raw: &str| {
+            let v: Value = serde_json::from_str(raw).unwrap_or_default();
+            status == 200 && v["user"] == "carol@acme.com" && v["taught"] == 1
+        };
+        // Everyone's sessions by how many later ones they helped: acme's admin's to ask alone, as everyone's are.
+        for (who, whose, reads) in [
+            ("alice@acme.com", "all", true),
+            ("bob@acme.com", "all", false),
+            ("bob@acme.com", "mine", false),
+            ("erin@globex.com", "all", false),
+        ] {
+            let ask = json!({"op": "agent_sessions", "whose": whose, "harness": "isocode", "sort": "helped", "days": 7});
+            let (status, raw) = post(&format!("{s}/browse?org=acme"), &person(who), &ask).await;
+            assert_eq!(status == 200, reads, "{who} asking {ask}: {status} {raw}");
+            assert!(reads || !raw.contains("carol@acme.com"), "{who}: {raw}");
+        }
+        let taught = |bearer: String, user: Value| {
+            let s = s.to_string();
+            async move {
+                let mut req = json!({"op": "taught", "days": 7});
+                if !user.is_null() {
+                    req["user"] = user;
+                }
+                post(&format!("{s}/browse?org=acme"), &bearer, &req).await
+            }
+        };
+        let start = Instant::now();
+        loop {
+            let (status, raw) = taught(person("carol@acme.com"), Value::Null).await;
+            assert_eq!(status, 200, "what carol's sessions taught: {raw}");
+            // How her teammates' sessions went is theirs, not hers to work out from counts.
+            assert!(
+                !raw.contains(r#""good""#) && !raw.contains(r#""bad""#),
+                "carol is told how others' sessions went: {raw}"
+            );
+            if hers(status, &raw) {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "carol doesn't read what her session taught: {raw}"
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        for (who, user, reads) in [
+            ("alice@acme.com", json!("carol@acme.com"), true),
+            ("bob@acme.com", Value::Null, false),
+            ("bob@acme.com", json!("bob@acme.com"), false),
+            ("bob@acme.com", json!("carol@acme.com"), false),
+            ("bob@acme.com", json!("CAROL@acme.com"), false),
+            ("erin@globex.com", Value::Null, false),
+            ("erin@globex.com", json!("carol@acme.com"), false),
+        ] {
+            // An admin is given the last answer while the next is worked out: asked until it has the note.
+            let asked = Instant::now();
+            let (status, raw) = loop {
+                let (status, raw) = taught(person(who), user.clone()).await;
+                if !reads || hers(status, &raw) || asked.elapsed() > Duration::from_secs(30) {
+                    break (status, raw);
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            };
+            assert_eq!(
+                hers(status, &raw),
+                reads,
+                "{who} asking for {user}: {status} {raw}"
+            );
+            assert!(
+                reads || !raw.contains("carol@acme.com"),
+                "{who} asking for {user}: {status} {raw}"
+            );
+        }
+        for on in [false, true] {
+            admin(
+                s,
+                json!({"op": "set_settings", "org": "acme", "settings": {"activity": on}}),
+            )
+            .await;
+            for (who, user) in [
+                ("alice@acme.com", json!("carol@acme.com")),
+                ("carol@acme.com", Value::Null),
+            ] {
+                let (status, raw) = taught(person(who), user).await;
+                assert_eq!(
+                    hers(status, &raw),
+                    on,
+                    "{who} with activity {on}: {status} {raw}"
+                );
+            }
+        }
+    }
     // The tagged member's named session is hers alone in the log, with what she ended it with: carol naming
     // its name ended a session of her own.
     let tagged_rows: Vec<_> = logged
@@ -3644,7 +3795,8 @@ async fn appended_messages_are_their_authors(
     checked
 }
 
-/// The turns of a person's sessions (`/turns/search`, `/turns/read`, `search_sessions`) are theirs alone. Every other
+/// The turns of a person's sessions (`/turns/search`, `/turns/read`, `search_sessions`, and `/turns/resume` and
+/// `resume_session`, which hand one on to another agent) are theirs alone. Every other
 /// caller, their org's admin and every key among them, is answered about Carol's session word for word as about one
 /// nobody ever had, whatever the request says of whose it is; and Bob, whose session has the id one of hers has, finds
 /// his own turns there and none of hers. Before her parts are indexed and after, and also while the org opens its
@@ -3761,7 +3913,9 @@ async fn turns_reach_only_their_author(
                 ("/turns/search", json!({"session_id": session})),
                 ("/turns/search", whose.clone()),
                 ("/turns/read", json!({"session_id": session})),
-                ("/turns/read", whose),
+                ("/turns/read", whose.clone()),
+                ("/turns/resume", json!({"session_id": session})),
+                ("/turns/resume", whose),
             ]
         };
         // She finds and reads her own, hers and not Bob's, and so does he.
@@ -3803,6 +3957,24 @@ async fn turns_reach_only_their_author(
                 assert!(
                     !body.contains("xturncarol"),
                     "LEAK {who} {path}, traces opened: {opened}: {body}"
+                );
+                checked += 2;
+            }
+            // Nor is hers the session handed on to them, whatever they say of where or whose it was.
+            for any in [
+                json!({}),
+                json!({"repo": "launch"}),
+                json!({"repo": "launch", "not_app": "codex", "user": "carol@acme.com"}),
+            ] {
+                let (_, body) = ask(bearer, "/turns/resume", &any).await;
+                assert!(
+                    !body.contains("xturncarol") && !body.contains(hers),
+                    "LEAK {who} is handed her session: {any}: {body}"
+                );
+                let (_, raw) = mcp_call(s, "?org=acme", bearer, "resume_session", any).await;
+                assert!(
+                    !raw.contains("xturncarol") && !raw.contains(hers),
+                    "LEAK {who} is handed her session over MCP: {raw}"
                 );
                 checked += 2;
             }
@@ -3858,6 +4030,15 @@ async fn turns_reach_only_their_author(
                 checked += 2;
             }
         }
+        for args in [json!({"session_id": hers}), json!({"repo": "launch"})] {
+            let (status, body) = acting("/mcp", &tool("resume_session", &args)).await;
+            assert!(
+                !body.contains("xturncarol")
+                    && body.contains("is not a tool a recorder key may call for a member"),
+                "LEAK acting for her, handed her session: {args}: {status} {body}"
+            );
+            checked += 1;
+        }
         // The memory's own search holds no turn, for her either.
         for who in [carol, &bob, &alice] {
             for query in ["gyroscope", "calibrate the gyroscope"] {
@@ -3883,7 +4064,214 @@ async fn turns_reach_only_their_author(
             }
         }
     }
-    checked
+    // Work carried from agent to agent is one chain, named by its first session's id (a part's sender says which
+    // session its own took up: `resumes`). Hers is read through it by her alone: Bob, who says a session of his took
+    // hers up, reads his own and nothing of hers, and whichever of her ids anyone else names, they are handed none.
+    let (next, his) = ("s-xturnnext", "s-xturnhisnext");
+    for (who, session, tag) in [
+        (carol, next, "xturncarolnext"),
+        (bob.as_str(), his, "xturnbobnext"),
+    ] {
+        let part = json!({"harness": "codex", "repo": "launch", "session_id": session, "from": 0,
+            "resumes": {"app": "claude-code", "session_id": hers},
+            "checkout": {"remote": "https://carol:xturnsecret@example.com/acme/launch.git", "branch": "main"},
+            "text": format!("Codex session {session} in launch: its transcript from entry 0.\n\n\
+                             User:\n  {tag} mount the gyroscope\n\n\
+                             Codex:\n  {tag} gyroscope mounted")});
+        let (status, body) = post(&format!("{s}/transcripts?org=acme"), who, &part).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains(r#""kept":true"#), "{body}");
+    }
+    let (_, body) = ask(carol, "/turns/resume", &json!({"session_id": hers})).await;
+    assert!(
+        body.contains("xturncarolnext") && body.contains(next) && !body.contains("xturnbob"),
+        "her chain's id reads the session of hers that took it up: {body}"
+    );
+    assert!(
+        !body.contains("xturnsecret"),
+        "what signs in to a remote is kept: {body}"
+    );
+    let exact = json!({"session_id": hers, "exact": true});
+    let (_, body) = ask(carol, "/turns/resume", &exact).await;
+    assert!(
+        body.contains("xturncarola") && !body.contains("xturncarolnext"),
+        "the session named itself: {body}"
+    );
+    checked += 3;
+    for (who, bearer) in [("bob", bob.as_str()), ("alice", &alice), ("gary", &gary)] {
+        for req in [
+            json!({"session_id": hers}),
+            json!({"session_id": hers, "status": true}),
+            json!({"session_id": next}),
+            json!({"session_id": his}),
+            json!({"session_id": his, "status": true}),
+            json!({"repo": "launch", "not_app": "gemini"}),
+        ] {
+            let (_, body) = ask(bearer, "/turns/resume", &req).await;
+            assert!(
+                !body.contains("xturncarol") && !body.contains(next),
+                "LEAK {who} reads her chain: {req}: {body}"
+            );
+            checked += 1;
+        }
+    }
+    // Her session's page says where its work went (`/admin {op: "conversation", chain: true}`): her own two sessions
+    // and never Bob's, which only says it took hers up. A session of the chain is read through it (`member`), and no
+    // other; Bob, a member of her org, and Gary, of another, are refused her page whole, and Bob's own page names
+    // none of her sessions.
+    let started = |who: &str, harness: &str, thread: &str| {
+        let args =
+            json!({"context": "mount the gyroscope again", "harness": harness, "thread": thread});
+        let (who, s) = (who.to_string(), s.to_string());
+        async move {
+            let (_, raw) = mcp_call(&s, "?org=acme", &who, "start_session", args).await;
+            serde_json::from_str::<Value>(&tool_text(&raw).0).unwrap_or_default()["session_id"]
+                .as_str()
+                .unwrap_or_else(|| panic!("a session started: {raw}"))
+                .to_string()
+        }
+    };
+    let page = started(carol, "claude-code", hers).await;
+    let bobs = started(&bob, "codex", his).await;
+    let read = |id: &str, more: Value| {
+        let mut req = json!({"op": "conversation", "org": "acme", "id": id});
+        req.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        req
+    };
+    let (status, raw) = post(
+        &format!("{s}/admin"),
+        carol,
+        &read(&page, json!({"chain": true})),
+    )
+    .await;
+    let v: Value = serde_json::from_str(&raw).unwrap_or_default();
+    let ids: Vec<&str> = v["chain"]["members"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m["session_id"].as_str())
+        .collect();
+    assert!(
+        status == 200
+            && ids == [hers, next]
+            && v["full_transcript"].is_null()
+            && !raw.contains("gyroscope mounted")
+            && !raw.contains("gyroscope calibrated")
+            && !raw.contains(his),
+        "her chain is her sessions, with no text: {status} {raw}"
+    );
+    let member = json!({"full": true, "member": {"app": "codex", "session_id": next}});
+    let (_, raw) = post(&format!("{s}/admin"), carol, &read(&page, member)).await;
+    assert!(
+        raw.contains("xturncarolnext") && !raw.contains("xturnbob"),
+        "a session of her chain: {raw}"
+    );
+    for (app, other) in [("codex", his), ("claude-code", both), ("codex", nobodys)] {
+        let member = json!({"full": true, "member": {"app": app, "session_id": other}});
+        let (_, raw) = post(&format!("{s}/admin"), carol, &read(&page, member)).await;
+        assert!(
+            !raw.contains("xturnbob") && !raw.contains("xturncarolb"),
+            "LEAK a session not of her chain ({other}): {raw}"
+        );
+    }
+    for (who, bearer) in [("bob", bob.as_str()), ("gary", &gary)] {
+        for more in [
+            json!({"chain": true}),
+            json!({"full": true, "member": {"app": "codex", "session_id": next}}),
+        ] {
+            let (status, raw) = post(&format!("{s}/admin"), bearer, &read(&page, more)).await;
+            assert!(
+                status != 200 && !raw.contains(next) && !raw.contains("xturncarol"),
+                "LEAK {who} reads her chain's page: {status} {raw}"
+            );
+        }
+    }
+    let (_, raw) = post(
+        &format!("{s}/admin"),
+        &bob,
+        &read(&bobs, json!({"chain": true})),
+    )
+    .await;
+    assert!(
+        !raw.contains(hers) && !raw.contains(next) && !raw.contains("xturncarol"),
+        "LEAK Bob's page names her sessions: {raw}"
+    );
+    // Her org's admin reads the same chain while the org lets its admins read transcripts, and none of it once
+    // the org doesn't: no chain, and no session of it.
+    let members = |raw: &str| -> Vec<String> {
+        serde_json::from_str::<Value>(raw).unwrap_or_default()["chain"]["members"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m["session_id"].as_str().map(String::from))
+            .collect()
+    };
+    let lets = |on: bool| json!({"op": "set_settings", "org": "acme", "settings": {"transcripts_admins": on}});
+    let member = json!({"full": true, "member": {"app": "codex", "session_id": next}});
+    let (status, body) = post(&format!("{s}/admin"), &alice, &lets(true)).await;
+    assert_eq!(status, 200, "{body}");
+    let (_, raw) = post(
+        &format!("{s}/admin"),
+        &alice,
+        &read(&page, json!({"chain": true})),
+    )
+    .await;
+    assert!(
+        members(&raw) == [hers, next] && !raw.contains(his),
+        "her admin reads her chain: {raw}"
+    );
+    let (status, body) = post(&format!("{s}/admin"), &alice, &lets(false)).await;
+    assert_eq!(status, 200, "{body}");
+    for more in [json!({"chain": true}), member.clone()] {
+        let (_, raw) = post(&format!("{s}/admin"), &alice, &read(&page, more)).await;
+        assert!(
+            members(&raw).is_empty() && !raw.contains(next) && !raw.contains("xturncarol"),
+            "LEAK transcripts_admins off, her admin reads her chain: {raw}"
+        );
+    }
+    let (status, body) = post(&format!("{s}/admin"), &alice, &lets(true)).await;
+    assert_eq!(status, 200, "{body}");
+    checked += 13;
+    // The session that took hers up, forgotten: its link went with its part, so her chain's id reads hers again
+    // and nothing of the forgotten one, by either id.
+    let (_, body) = ask(
+        carol,
+        "/turns/resume",
+        &json!({"session_id": next, "exact": true}),
+    )
+    .await;
+    let part = serde_json::from_str::<Value>(&body).unwrap()["episodes"][0]
+        .as_str()
+        .expect("the part read")
+        .to_string();
+    let forget = json!({"episode_id": part});
+    let (_, raw) = mcp_call(s, "?org=acme", carol, "forget_memory", forget).await;
+    assert!(raw.contains("forgot"), "{raw}");
+    for req in [json!({"session_id": hers}), json!({"session_id": next})] {
+        let (_, body) = ask(carol, "/turns/resume", &req).await;
+        assert!(
+            !body.contains("xturncarolnext"),
+            "a forgotten session is still handed on: {req}: {body}"
+        );
+        checked += 1;
+    }
+    let (_, body) = ask(carol, "/turns/resume", &json!({"session_id": hers})).await;
+    assert!(
+        body.contains("xturncarola"),
+        "her chain goes on from the session it began with: {body}"
+    );
+    // And her page names the forgotten session no more, nor reads it.
+    for more in [json!({"chain": true}), member] {
+        let (_, raw) = post(&format!("{s}/admin"), carol, &read(&page, more)).await;
+        assert!(
+            members(&raw).is_empty() && !raw.contains(next) && !raw.contains("xturncarolnext"),
+            "a forgotten session is still on her page: {raw}"
+        );
+        checked += 1;
+    }
+    checked + 1
 }
 
 /// An org that opens its traces (`Settings::open_traces`, which only the operator turns on): its members read each
@@ -9553,17 +9941,91 @@ async fn stand_in(
     url
 }
 
+/// A decisions model (OpenRouter's API) for the duplicate-work notice: every same-work question it is asked recorded
+/// as (the asker's request, what each question shows of another session), and answered likely the same only for a
+/// request saying `xpara2` about one saying `xpara1`. Routing is refused, so the chat router routes; nothing else is
+/// answered.
+async fn same_work_decisions(seen: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>) -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![];
+                let mut chunk = [0u8; 8192];
+                let body = loop {
+                    let n = sock.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).into_owned();
+                    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                        continue;
+                    };
+                    let len = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    if body.len() >= len {
+                        break body.to_string();
+                    }
+                };
+                let req: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                let questions = req["questions"].as_object().cloned().unwrap_or_default();
+                let state = req["state"].to_string();
+                let mut answers = serde_json::Map::new();
+                for (name, q) in &questions {
+                    if !name.starts_with("same_work") {
+                        continue;
+                    }
+                    let shows = q["instructions"].as_str().unwrap_or_default().to_string();
+                    let same = state.contains("xpara2") && shows.contains("xpara1");
+                    let p = if same { 0.95 } else { 0.05 };
+                    answers.insert(name.clone(), json!({"type": "predicate", "probability": p}));
+                    seen.lock().unwrap().push((state.clone(), shows));
+                }
+                let status = match questions.keys().any(|q| q.starts_with("line")) {
+                    true => "400 Bad Request",
+                    false => "200 OK",
+                };
+                let reply = json!({"answers": answers, "usage": {"cost": 0}}).to_string();
+                let out = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                let _ = sock.write_all(out.as_bytes()).await;
+            });
+        }
+    });
+    port
+}
+
 /// The duplicate-work notice (`memstore::same_work`): as a task starts (a session's start, and each message its hooks
 /// ask with), its agent is told of the other sessions running now in the memory the session runs in and in its
 /// repository that look like the same work, on every org with no setting. Only that memory's: never another team's, nor
 /// another org's, nor one that ended; each told once; and never another's request or its id, only whose it is, its
-/// harness, when, and why it looks like the same work.
+/// harness, when, and why it looks like the same work. The decisions model that reads two requests worded apart is
+/// shown only the sessions the asker could be told of.
 #[tokio::test(flavor = "multi_thread")]
 async fn same_work_reaches_only_the_sessions_readers() {
     if !crate::own_process("isolation::same_work_reaches_only_the_sessions_readers") {
         return;
     }
     let url = profile_model(String::new(), Default::default()).await;
+    let judged = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    let decisions = same_work_decisions(judged.clone()).await;
     // SAFETY: this test runs in a process of its own (`own_process`), before its server starts.
     unsafe {
         // The routing model is extraction's backend here: the stand-in, so a start's advice is routed at once.
@@ -9571,7 +10033,13 @@ async fn same_work_reaches_only_the_sessions_readers() {
         std::env::set_var("AMPUP_MEMORY_LLM_URL", &url);
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
         std::env::set_var("AMPUP_MEMORY_KEEP", "off");
-        std::env::set_var("AMPUP_MEMORY_DECIDE", "off");
+        // The decisions model, which reads requests that share no issue id: its stand-in.
+        std::env::set_var("AMPUP_MEMORY_DECIDE", "openrouter");
+        std::env::set_var(
+            "AMPUP_MEMORY_DECIDE_URL",
+            format!("http://127.0.0.1:{decisions}/v1/decisions"),
+        );
+        std::env::set_var("AMPUP_MEMORY_DECIDE_KEY", "stand-in");
     }
     let issuer = start_idp().await;
     let dir = tempfile::tempdir().unwrap();
@@ -9872,6 +10340,90 @@ async fn same_work_reaches_only_the_sessions_readers() {
             && !first.contains("xtaskreq"),
         "the agent's first ask: {first}"
     );
+
+    // Worded apart, with no issue id or work word in common: the decisions model reads them as the same task, and Bob is
+    // told so. It is shown the sessions Bob could be told of, never one of another org, another team, another
+    // repository, or one that ended.
+    let promo = "promo codes get counted twice at payment";
+    for (sel, bearer, repo, context) in [
+        (
+            "?org=globex",
+            gary.as_str(),
+            "launch",
+            format!("xparaglobex {promo}"),
+        ),
+        (
+            "?org=acme&team=a2",
+            dan.as_str(),
+            "launch",
+            format!("xparadan {promo}"),
+        ),
+        (
+            "?org=acme&team=a1",
+            carol.as_str(),
+            "launch",
+            format!("xparateam {promo}"),
+        ),
+        (
+            "?org=acme",
+            carol.as_str(),
+            "elsewhere",
+            format!("xparaelse {promo}"),
+        ),
+    ] {
+        open_as(sel, bearer, repo, &context).await;
+    }
+    let (ended, ..) = open_as(
+        "?org=acme",
+        &carol,
+        "launch",
+        &format!("xparaended {promo}"),
+    )
+    .await;
+    let end = json!({"session_id": ended, "outcome": "done", "keep": false});
+    let (status, body) = post(&format!("{s}/sessions/end?org=acme"), &carol, &end).await;
+    assert_eq!(status, 200, "{body}");
+    let (para, ..) = open_as(
+        "?org=acme",
+        &carol,
+        "launch",
+        "xpara1 the checkout total doubles when a coupon is applied",
+    )
+    .await;
+    let (same, raw) = told(
+        "?org=acme",
+        &bob,
+        &format!("xpara2 {promo}"),
+        "carol@acme.com",
+    )
+    .await;
+    assert!(
+        same.contains("likely the same task") && !raw.contains("xpara1") && !raw.contains(&para),
+        "bob's notice of carol's session in other words: {raw}"
+    );
+    let shown: Vec<String> = judged
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(state, _)| state.contains("xpara2"))
+        .map(|(_, shows)| shows.clone())
+        .collect();
+    assert!(
+        shown.iter().any(|q| q.contains("xpara1")),
+        "the model never read carol's session: {shown:?}"
+    );
+    for kept in [
+        "xparaglobex",
+        "xparadan",
+        "xparateam",
+        "xparaelse",
+        "xparaended",
+    ] {
+        assert!(
+            !shown.iter().any(|q| q.contains(kept)),
+            "the model was shown {kept}'s session for bob: {shown:?}"
+        );
+    }
 }
 
 /// A value an owner approved outranks a newer statement no one approved on read, but only for readers of the approved
@@ -11506,7 +12058,8 @@ async fn an_org_fact_holds_only_what_enough_peoples_memories_show() {
 }
 
 /// A standing rule (`memstore::keep::from_rules`: what a person's graded requests asked always to be done, kept as a
-/// note of theirs alone) reaches everyone in the org once three members have each set it (`share_people` 3), as one
+/// note of theirs alone) reaches everyone in the org once three members have each set it (`share_people` 3, as acme
+/// sets it), as one
 /// sentence in words all three use (in some form: Ana writes "pushing", Ben "push", Cy "pushed"), and with none of
 /// anyone's own detail: Ana's rule also names a customer's tables (`xsecretcustomer`), and the stand-in model puts
 /// that in the sentence it groups the three notes under. Two members' rules, and an outsider's set in another org, are
@@ -11591,6 +12144,8 @@ async fn a_standing_rule_enough_members_set_is_shared_in_their_words_alone() {
         json!({"op": "invite", "org": "acme", "members": [
             {"user": "ana@acme.com"}, {"user": "ben@acme.com"}, {"user": "cy@acme.com"},
             {"user": "dee@acme.com"}, {"user": "sam@acme.com"}]}),
+        // Three, as the org sets it: the default is 2 (`memstore::keep::SHARED_AT`).
+        json!({"op": "set_settings", "org": "acme", "settings": {"share_people": 3}}),
         json!({"op": "create_org", "org": "globex", "admin": "gus@globex.com"}),
     ] {
         admin(s, change).await;
@@ -12075,6 +12630,8 @@ async fn a_team_admin_changes_only_its_own_teams_context() {
 /// the facts alone) Dave gets #275's facts first; through `search_memory` (an agent's: what the query names, then
 /// the source text that matches, then the facts linked to it) he gets #275's own row first. Carol gets nothing of
 /// it by either, not a fact, a row or a line of its text, and is told memory mentions it nowhere she may read.
+/// So with a name written as code (`carry_rows_over`), which only #275 says and the others say the words of: it is
+/// Dave's first row, and Carol gets the others alone.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pull_requests_url_finds_it_only_for_its_readers() {
     let dir = tempfile::tempdir().unwrap();
@@ -12127,8 +12684,11 @@ async fn a_pull_requests_url_finds_it_only_for_its_readers() {
         let byline = format!("By rahulgoel · https://github.com/{repo}/pull/{n}");
         let e = Episode::sourced(
             &format!("github:{repo}#{n}"),
-            format!("# perf: change {n} {heading}\n{byline}\n\nrahulgoel merged pull request {repo}#{n}.")
-                .as_bytes(),
+            format!(
+                "# perf: change {n} {heading}\n{byline}\n\nrahulgoel merged pull request {repo}#{n}. {}",
+                if quotes_url { "Carry rows over: rows carry over." } else { "It adds `carry_rows_over`." }
+            )
+            .as_bytes(),
             &[acl],
         );
         let mut f = Fact::new(
@@ -12266,6 +12826,23 @@ async fn a_pull_requests_url_finds_it_only_for_its_readers() {
         note.contains("Nothing in memory mentions"),
         "carol is told memory mentions {asked} nowhere she may read: {note:?}"
     );
+    for (user, first) in [("dave@acme.com", true), ("carol@acme.com", false)] {
+        let (status, raw) = mcp_call(
+            &url,
+            "?org=acme",
+            &id_token(&issuer, user),
+            "search_memory",
+            json!({"query": "carry_rows_over", "format": "json"}),
+        )
+        .await;
+        assert_eq!(status, 200, "{raw}");
+        let (text, err) = tool_text(&raw);
+        assert!(!err, "{text}");
+        let rows = sources(&serde_json::from_str(&text).unwrap());
+        assert!(!rows.is_empty(), "{user} may read the others: {text}");
+        assert_eq!(rows.first() == Some(&source275), first, "{user}: {text}");
+        assert_eq!(text.contains("#275"), first, "{user}: {text}");
+    }
 }
 
 /// The reply [`replay_model`] gives every call.
@@ -12727,6 +13304,92 @@ async fn a_note_remembered_over_http_for_me_reaches_no_one_else() {
     )
     .await;
     assert_eq!(status, 400, "a key's note for itself alone: {v}");
+
+    // A rule for the whole team goes into everyone's sessions, so an org admin alone sets one: not a member, not a
+    // key, not anyone who names the source the server files it under, and never for some people only.
+    let rule = "xhttprule every openrouter call names its app";
+    let set = |body: Value| json!({"source": "llm", "body": body, "for": "team_rule"});
+    let alice = id_token(&issuer, "alice@acme.com");
+    let mut narrowed = set(json!(rule));
+    narrowed["acl"] = json!(["user:alice@acme.com"]);
+    for (what, bearer, body) in [
+        ("a member's rule", &carol, set(json!(rule))),
+        ("a key's rule", &bot, set(json!(rule))),
+        ("a rule for some people", &alice, narrowed),
+        (
+            "a rule too long to hand",
+            &alice,
+            set(json!("x".repeat(601))),
+        ),
+        (
+            "a note under a rule's source",
+            &carol,
+            json!({"source": "memstore:rule:llm", "body": rule, "for": "team"}),
+        ),
+    ] {
+        let (status, v) = remember(bearer, body).await;
+        assert_eq!(status, 400, "{what}: {v}");
+    }
+    let (status, set) = remember(&alice, set(json!(rule))).await;
+    assert_eq!(status, 200, "{set}");
+    // What Dave's session's start hands him on `task`.
+    let handed = async |task: &str| -> String {
+        let (status, raw) = mcp_call(
+            &url,
+            "?org=acme",
+            &dave,
+            "start_session",
+            json!({"context": task, "harness": "claude-code"}),
+        )
+        .await;
+        assert_eq!(status, 200, "{raw}");
+        let (text, err) = tool_text(&raw);
+        assert!(!err, "{text}");
+        let v: Value = serde_json::from_str(&text).unwrap();
+        format!("{}{}", v["remembered_for_you"], v["team_shared"])
+    };
+    // It names what each note is about, so one left out is left out for whose it is, not for its topic.
+    let task = "add an openrouter call to the deploy window checklist";
+    let start = Instant::now();
+    let notes = loop {
+        let notes = handed(task).await;
+        if notes.contains(rule) {
+            break notes;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "dave was never handed alice's rule: {notes}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert!(notes.contains("Team rule: xhttprule"), "{notes}");
+    assert!(
+        !notes.contains("xhttpteam") && !notes.contains("xhttpmine"),
+        "carol's document or own note was handed to dave: {notes}"
+    );
+    let other = handed("rename the billing invoice column").await;
+    assert!(
+        !other.contains("xhttprule"),
+        "on an unrelated task: {other}"
+    );
+    // Forgotten, it is handed to no one.
+    let (_, raw) = mcp_call(
+        &url,
+        "?org=acme",
+        &alice,
+        "forget_memory",
+        json!({"episode_id": set["episode_id"]}),
+    )
+    .await;
+    assert!(!tool_text(&raw).1, "{raw}");
+    let start = Instant::now();
+    while handed(task).await.contains("xhttprule") {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "a forgotten rule is still handed to dave"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
 
 /// An app on this machine gives each of its users their own memory on `serve --local`'s port, naming the person in
@@ -14217,6 +14880,48 @@ async fn a_conversation_forgotten_whole_is_read_nowhere() {
     flush().await;
     nowhere("held, then flushed", "xallopen", &[&open]).await;
 
+    // Only the record of a session forgotten, then the same session sent by an index of the machine's past ones, which
+    // names it by the conversation's id, in other words: it stays forgotten, and nobody else learns it was here.
+    let past = start(one, &carol, "t-past-1", "xpastone launch plan").await;
+    let end = json!({"session_id": past, "harness": "claude-code", "thread": "t-past-1",
+                     "transcript": "User: xpastone is said\nAssistant: done"});
+    ask(one, &carol, "/sessions/end", end).await;
+    flush().await;
+    let had = async |who: &str| -> Value {
+        let of = json!({"op": "sessions_had", "ids": ["t-past-1", past, "t-never-1"]});
+        ask(two, who, "/browse", of).await
+    };
+    assert_eq!(had(&carol).await["kept"], json!([past, "t-past-1"]));
+    let fresh = store();
+    let all = fresh.current_episodes(&scope).await.unwrap();
+    let bodies = fresh
+        .episode_bodies(&scope, all.keys().cloned().collect())
+        .await
+        .unwrap();
+    for (id, body) in bodies {
+        if String::from_utf8_lossy(&body).contains("xpastone") {
+            ask(one, &carol, "/forget", json!({"episode_id": id})).await;
+        }
+    }
+    nowhere("its record forgotten", "xpastone", &[]).await;
+    assert_eq!(had(&carol).await["not_kept"], json!([past, "t-past-1"]));
+    let theirs = had(&amy).await;
+    assert_eq!(
+        (&theirs["kept"], &theirs["not_kept"]),
+        (&json!([]), &json!([]))
+    );
+    for s in [one, two] {
+        let again = json!({"session_id": "t-past-1", "thread": "t-past-1", "harness": "claude-code",
+                           "occurred_at": memstore::now_micros() - 86_400_000_000,
+                           "transcript": "User: xpastone in other words\nAssistant: done"});
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": "end_session", "arguments": again}});
+        let (_, said) = post(&format!("{s}/mcp/hook?org=acme"), &carol, &call).await;
+        assert!(said.contains("has ended, and isn't kept"), "{said}");
+    }
+    flush().await;
+    nowhere("sent again", "xpastone", &[]).await;
+
     // The server that held it gone, so no server knows its id: its client's next calls name the conversation it is of.
     // Somebody else's calls that name it are of their own conversation.
     forget(two, "t-gone").await;
@@ -14372,14 +15077,20 @@ async fn a_conversation_forgotten_whole_is_read_nowhere() {
     let ahead = start(two, &carol, "t-ahead", "xallahead launch plan").await;
     stop(two, &carol, &ahead, Some((0, 2)), "xallahead is said").await;
     let v = ask(one, &carol, "/turns/forget", of("t-ahead")).await;
-    assert!(v["forgotten"] == true && v["found"] == false, "{v}");
+    // A slow machine may have stored its row before it was forgotten, and then it is found.
+    let before = logged("xallahead").await;
+    assert!(
+        v["forgotten"] == true && (v["found"] == false || before > 0),
+        "{v}"
+    );
     flush().await;
     nowhere("held by another alone", "xallahead", &[&ahead]).await;
     let v = stop(two, &carol, &ahead, Some((2, 4)), "xallahead goes on").await;
     assert_eq!(v["forgotten"], true, "{v}");
     flush().await;
     nowhere("held by another, gone on", "xallahead", &[&ahead]).await;
-    assert_eq!(logged("xallahead").await, 0, "written once forgotten");
+    let after = logged("xallahead").await;
+    assert_eq!(after, before, "written once forgotten");
 
     // An id that is somebody else's conversation is answered as one nobody has, and theirs stays as it is; one of
     // the caller's own under it is forgotten.
@@ -14892,4 +15603,129 @@ async fn a_conversation_forgotten_whole_is_read_nowhere() {
     }
     let (status, said) = forgets(&carol, "t-full").await;
     assert_eq!(status, 200, "{said}");
+}
+
+/// A branch's state follows main's in whichever order a server reads the ledger and the other tables: a record given
+/// other readers on main, or forgotten there, reads the same on a branch made before, whether its rows were read
+/// ahead of the ledger or after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_branch_follows_main_in_whichever_order_its_tables_are_read() {
+    if !crate::own_process(
+        "isolation::a_branch_follows_main_in_whichever_order_its_tables_are_read",
+    ) {
+        return;
+    }
+    // Each table is read when this test says so. SAFETY: this test runs in a process of its own (`own_process`),
+    // before any store.
+    unsafe { std::env::set_var("AMPUP_MEMORY_MAX_STALENESS_MS", "600000") };
+    let (amy, ben) = ("amy@acme.com", "ben@acme.com");
+    let me = |user: &str| memstore::Principal::from_parts(user.into(), vec![]);
+    let acme = Scope::org("acme").unwrap();
+    let ns = acme.namespace();
+    let mut found = vec![];
+    for change in ["other readers", "a forget"] {
+        for ledger_first in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let writer = crate::local_store(dir.path()).await;
+            for s in [&Scope::Org, &acme] {
+                writer.ensure_scope(s).await.unwrap();
+            }
+            let note = |acl: &[&str]| {
+                let source = format!("mcp:remember_memory:{amy}:n1");
+                let mut e = Episode::new(&source, b"the rollout moves to friday", acl);
+                e.occurred_at = 1_790_000_000_000_000;
+                e
+            };
+            let commit = async |e: Episode| {
+                let e = std::slice::from_ref(&e);
+                writer.commit(&acme, "test", e, &[]).await.unwrap();
+            };
+            commit(note(&["*"])).await;
+            writer.create_branch(&acme, "draft", amy).await.unwrap();
+            let id = note(&["*"]).episode_id;
+            // Another server, which has read the branch.
+            let reader = Store::new(writer.catalog());
+            let reads = async |user: &str| {
+                let vis = reader.visibility(&acme, "draft").await;
+                vis.map(|v| v.can_see_episode(&id, &me(user))).ok()
+            };
+            assert_eq!([reads(ben).await, reads(amy).await], [Some(true); 2]);
+
+            match change {
+                "a forget" => {
+                    let by = |source: &str| source.contains(amy);
+                    assert!(writer.forget(&acme, amy, &id, by).await.unwrap());
+                }
+                _ => commit(note(&[&format!("user:{amy}")])).await,
+            }
+            let ledger = (memstore::SYSTEM_NS, memstore::LEDGER);
+            let rows = (ns.as_str(), memstore::EPISODES);
+            let tables = match ledger_first {
+                true => [ledger, rows],
+                false => [rows, ledger],
+            };
+            let mut read = vec![];
+            for (ns, name) in tables {
+                reader.side_rows_now(ns, name).await.unwrap();
+                read.push(reads(ben).await);
+            }
+            // Rows whose commit isn't read yet change nothing; from the ledger that names it on, it holds.
+            let after = &read[usize::from(!ledger_first)..];
+            let hers = reads(amy).await;
+            if after.iter().any(|r| *r != Some(false)) || hers != Some(change != "a forget") {
+                found.push(format!(
+                    "{change}, ledger first {ledger_first}: {read:?}, {hers:?}"
+                ));
+            }
+        }
+    }
+    assert!(found.is_empty(), "{found:#?}");
+}
+
+/// Commits queued together are written as one batch. Where one memory's part fails, its sender hears why, and the sender
+/// of another's hears only that nothing of its own was saved: also where one's name begins the other's, and where one
+/// is a person's.
+#[tokio::test]
+async fn a_sender_hears_only_of_its_own_part_of_a_batch() {
+    let org = |o: &str| Scope::org(o).unwrap();
+    let person = || Scope::User("xdana".into());
+    let note = |t: &str| {
+        [Episode::sourced(
+            &format!("note:{t}"),
+            t.as_bytes(),
+            &["user:alice"],
+        )]
+    };
+    for (gone, here) in [
+        (org("xacme"), org("xacme2")),
+        (org("xacme2"), org("xacme")),
+        (person(), org("xacme")),
+        (org("xacme"), person()),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::local_store(dir.path()).await;
+        for scope in [&here, &gone] {
+            store.ensure_scope(scope).await.unwrap();
+            let first = note("first");
+            store.commit(scope, "agent", &first, &[]).await.unwrap();
+        }
+        let ns = iceberg::NamespaceIdent::new(gone.namespace());
+        for table in store.catalog().list_tables(&ns).await.unwrap() {
+            store.catalog().drop_table(&table).await.unwrap();
+        }
+        store.catalog().drop_namespace(&ns).await.unwrap();
+        let (one, two, three) = (note("one"), note("two"), note("three"));
+        let (a, b, c) = tokio::join!(
+            store.commit(&here, "agent", &one, &[]),
+            store.commit(&gone, "agent", &two, &[]),
+            store.commit(&here, "agent", &three, &[]),
+        );
+        let failed = format!("{:#}", b.expect_err("saved to a memory that is gone"));
+        assert!(failed.contains(&gone.namespace()), "its own: {failed}");
+        for heard in [a, c].into_iter().filter_map(Result::err) {
+            let heard = format!("{heard:#}");
+            assert!(!heard.contains("memory_"), "{here} heard: {heard}");
+            assert!(heard.starts_with("nothing was saved"), "{heard}");
+        }
+    }
 }

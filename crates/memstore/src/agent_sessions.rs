@@ -1,4 +1,4 @@
-//! One agent's sessions as a list: `/browse {op: "agent_sessions", harness}`, Studio's page for `sessions/<agent>`.
+//! Sessions with agents as a list: `/browse {op: "agent_sessions", harness?}`, Studio's Traces (`harness`: one agent's).
 //!
 //! A row per conversation the reader had with that agent (a harness ends a session at a compaction or when idle and
 //! opens the next for the same conversation: those parts share a `thread` and make one row), and per task where the
@@ -51,7 +51,7 @@ use serde_json::{Value, json};
 
 use crate::browse::{Reader, bad};
 use crate::qa_log::Logged;
-use crate::session_usage::Usage;
+use crate::session_usage::{ModelUsage, Usage};
 use crate::{Session, Store, now_micros};
 
 /// The days a window may span.
@@ -141,7 +141,23 @@ impl<'a> Row<'a> {
             .any(|p| p.session.as_ref().is_some_and(|s| s.ended_at.is_none()))
     }
 
-    /// Its parts' usage summed; none where no part sent any.
+    /// What its model calls used on each day, by model: a part's of no known day on the day that part began.
+    fn used(&self) -> BTreeMap<(chrono::NaiveDate, &'a str), ModelUsage> {
+        let mut out: BTreeMap<_, ModelUsage> = BTreeMap::new();
+        for (i, p) in self.parts.iter().enumerate() {
+            let Some(u) = p.session.as_ref().and_then(|s| s.usage.as_ref()) else {
+                continue;
+            };
+            // A backfilled one began when it ran (`at`), not when it was sent.
+            let began = if i == 0 { self.at } else { p.asked_at };
+            for (k, x) in u.by_day(date_of(began)) {
+                out.entry(k).or_default().add(&x);
+            }
+        }
+        out
+    }
+
+    /// Its parts' usage summed (`days` left out: [`Row::used`]); none where no part sent any.
     fn usage(&self) -> Option<Usage> {
         let mut sent = self
             .parts
@@ -165,13 +181,7 @@ impl<'a> Row<'a> {
                 e.errors = e.errors.saturating_add(x.errors);
             }
             for (m, x) in &u.models {
-                let e = all.models.entry(m.clone()).or_default();
-                e.input = e.input.saturating_add(x.input);
-                e.cache_write = e.cache_write.saturating_add(x.cache_write);
-                e.cache_write_1h = e.cache_write_1h.saturating_add(x.cache_write_1h);
-                e.cache_read = e.cache_read.saturating_add(x.cache_read);
-                e.output = e.output.saturating_add(x.output);
-                e.calls = e.calls.saturating_add(x.calls);
+                all.models.entry(m.clone()).or_default().add(x);
             }
         }
         Some(all)
@@ -773,8 +783,9 @@ fn insights(
     out
 }
 
-/// The answer to `/browse {op: "agent_sessions", harness, days?, automated?, q?, outcome?, arm?, kind?, limit?, after?,
-/// whose?, user?}`: `reader`'s own sessions, or everyone's for a memory's admin (`whose: "all"`, `harness` optional).
+/// The answer to `/browse {op: "agent_sessions", harness?, days?, automated?, q?, outcome?, arm?, kind?, limit?, after?,
+/// whose?, user?}`: `reader`'s own sessions, or everyone's for a memory's admin (`whose: "all"`), with
+/// every agent unless `harness` names one.
 pub async fn run(
     store: &Store,
     session: &Session,
@@ -794,7 +805,7 @@ pub async fn run(
         return Err(bad("only this memory's admins read everyone's sessions"));
     }
     let harness = match &req["harness"] {
-        Value::Null if everyone => None,
+        Value::Null => None,
         v => Some(
             v.as_str()
                 .filter(|h| {
@@ -833,7 +844,21 @@ pub async fn run(
         .as_u64()
         .map_or(PAGE, |n| n as usize)
         .clamp(1, PAGE_MAX);
-    // The last row a page showed, `<asked_at>:<id>`: the next page carries on past it.
+    // Newest first, or by how many later sessions of others each one's notes helped over the `days`, whenever it ran
+    // itself: those that helped any, for one who reads everyone's.
+    let helped = match &req["sort"] {
+        Value::Null => None,
+        v if v == "newest" => None,
+        v if v == "helped" && everyone => {
+            Some(crate::contributors::helped_by(store, session.scope(), reader.who, days).await?)
+        }
+        _ => {
+            return Err(bad(
+                "sort is \"newest\", or \"helped\" of everyone's sessions",
+            ));
+        }
+    };
+    // The last row a page showed, `<asked_at>:<id>` (`<helped>:<id>` by that): the next page carries on past it.
     let after: Option<(i64, String)> = match &req["after"] {
         Value::Null => None,
         v => Some(
@@ -855,6 +880,7 @@ pub async fn run(
     let narrow = Narrow::of(req)?;
     let asked = Asked {
         among: None,
+        helped,
         everyone,
         harness: harness.map(String::from),
         user,
@@ -862,7 +888,11 @@ pub async fn run(
         automated,
         narrow,
     };
-    let whole = whole_kept(store, session, reader, asked).await?;
+    // Whether it is the list as the log stands now: an older one is answered while the next is worked out, and the page
+    // reads it again shortly (`refreshing`), as the skills list's does.
+    let (whole, now) =
+        crate::kept_answers::sharable(whole_kept(store, session, reader, asked)).await;
+    let whole = whole?;
 
     // The page: past the last row the one before showed.
     let start = match &after {
@@ -870,12 +900,12 @@ pub async fn run(
         Some((t, id)) => whole
             .rows
             .iter()
-            .position(|r| (r.asked_at, &r.id) < (*t, id))
+            .position(|r| (r.rank, &r.id) < (*t, id))
             .unwrap_or(whole.rows.len()),
     };
     let page: Vec<&Listed> = whole.rows.iter().skip(start).take(limit).collect();
     let next = (start + page.len() < whole.rows.len())
-        .then(|| page.last().map(|r| format!("{}:{}", r.asked_at, r.id)))
+        .then(|| page.last().map(|r| format!("{}:{}", r.rank, r.id)))
         .flatten();
     // The reader's own hook notes of the agent named (another person's row opens its trace, not a note): read on
     // every page, never kept.
@@ -894,6 +924,7 @@ pub async fn run(
     let mut out = whole.head.clone();
     out["rows"] = json!(rows);
     out["next"] = json!(next);
+    out["refreshing"] = json!(!now);
     Ok(out)
 }
 
@@ -905,6 +936,9 @@ struct Asked {
     /// A team's people (`directory::user_id`), whose sessions alone are read: nothing of anyone else's reaches the
     /// answer, not a name it lists.
     among: Option<BTreeSet<String>>,
+    /// Those that helped later sessions of others alone, by how many ([`crate::contributors::helped_by`]), most first,
+    /// whenever they ran.
+    helped: Option<BTreeMap<String, i64>>,
     harness: Option<String>,
     user: Option<String>,
     days: u64,
@@ -914,7 +948,8 @@ struct Asked {
 
 /// A row of [`Whole`], as a page lists it, but its hook note (`episode_id`, read on each page).
 struct Listed {
-    asked_at: i64,
+    /// What the rows are ordered by, most first: when it began, or how many later sessions it helped.
+    rank: i64,
     id: String,
     thread: Option<String>,
     row: Value,
@@ -968,6 +1003,15 @@ static OWN: std::sync::LazyLock<crate::kept_answers::Kept<Whole>> =
             .sized("team_usage_own", Whole::bytes)
     });
 
+/// Everyone's sessions that helped later ones, most helpful first: kept apart, as each is worked out again once another
+/// session is helped.
+static HELPED: std::sync::LazyLock<crate::kept_answers::Kept<Whole>> =
+    std::sync::LazyLock::new(|| {
+        crate::kept_answers::Kept::new(8)
+            .however_old()
+            .sized("agent_sessions_helped", Whole::bytes)
+    });
+
 /// Teams' people's sessions, as [`team_usage`]'s `members_of` asks for them: kept apart too, so an admin going from
 /// team to team pushes out neither.
 static TEAMS: std::sync::LazyLock<crate::kept_answers::Kept<Whole>> =
@@ -982,7 +1026,8 @@ static TEAMS: std::sync::LazyLock<crate::kept_answers::Kept<Whole>> =
 /// where `agent_sessions` lists everyone's ([`Reader::every_session`]); the reader's own alone for anyone else
 /// (`of: "you"`): it names no person and no `whose`. `members_of` names a team: its people's alone, wherever they
 /// worked in the org's memory (`of: "team"`), for that team's admins and the org's ([`Reader::teams`]), refused to
-/// anyone else. `may` says which of these the reader may ask for. A person's sessions alone unless `automated` is true (a program's alone).
+/// anyone else. `may` says which of these the reader may ask for, and with everyone's, `teams` which of them are on
+/// each team. A person's sessions alone unless `automated` is true (a program's alone).
 ///
 /// It is the [`Whole`] a page of everyone's sessions is read from, so an admin's read shares that kept answer and
 /// makes no second pass over the log.
@@ -1022,6 +1067,7 @@ pub async fn team_usage(
         // Never the request's to say: a team it names is one the server let this reader read.
         everyone: reader.every_session || team.is_some(),
         among: team.map(|t| t.people.clone()),
+        helped: None,
         harness: None,
         user: None,
         days,
@@ -1051,14 +1097,38 @@ pub async fn team_usage(
     // What people's own machines sent ([`crate::local_usage`]), read apart from the kept answer: a machine's send
     // then costs no one a second pass over the log. Never beside a program's sessions alone, and only while the org
     // takes it: turned off, what was sent before is no longer shown.
-    let takes = match session.scope().org_name() {
-        Some(org) => store.directory().await?.dir.takes_local_usage(org),
-        None => false,
+    let (takes, since) = match session.scope().org_name() {
+        Some(org) => {
+            let dir = &store.directory().await?.dir;
+            (
+                dir.takes_local_usage(org),
+                crate::local_usage::since(dir, org),
+            )
+        }
+        None => (false, 0),
     };
     if takes && !automated {
-        let rows = store.usage_days(session.scope()).await?;
+        let rows = store.usage_days(session.scope(), since).await?;
         let repos = crate::local_usage::Repos::read(store, session.scope()).await?;
         crate::local_usage::add_to(&mut usage, rows, &repos, of);
+    }
+    // Who of these is on which team, for a page of teams: only for one who reads everyone's.
+    if reader.every_session && team.is_none() {
+        let users: Vec<&str> = usage["people"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p["user"].as_str())
+            .collect();
+        let teams: BTreeMap<&str, Vec<&str>> = reader
+            .teams
+            .iter()
+            .map(|t| {
+                let on = |u: &&&str| t.people.contains(&crate::people::directory::user_id(u));
+                (t.name.as_str(), users.iter().filter(on).copied().collect())
+            })
+            .collect();
+        usage["teams"] = json!(teams);
     }
     Ok(usage)
 }
@@ -1111,8 +1181,9 @@ async fn whole_kept(
         reader.every_session,
     );
     let lag = asked.everyone;
-    // A reader's own of every agent is only [`team_usage`]'s to ask: `agent_sessions` names an agent for those.
+    // A reader's own of every agent: [`team_usage`]'s and Traces' share one.
     let kept: &crate::kept_answers::Kept<Whole> = match (&asked.among, &asked.harness) {
+        _ if asked.helped.is_some() => &HELPED,
         (Some(_), _) => &TEAMS,
         (None, None) if !asked.everyone => &OWN,
         _ => &WHOLE,
@@ -1162,6 +1233,13 @@ pub(crate) async fn ran_at<'a>(
         .collect())
 }
 
+/// The day (UTC) of `at` (µs).
+fn date_of(at: i64) -> chrono::NaiveDate {
+    chrono::DateTime::from_timestamp_micros(at)
+        .unwrap_or_default()
+        .date_naive()
+}
+
 /// The answer to `asked` but its page ([`run`]).
 async fn whole(
     store: &Store,
@@ -1172,6 +1250,7 @@ async fn whole(
     let Asked {
         everyone,
         among,
+        helped,
         harness,
         user,
         days,
@@ -1185,62 +1264,88 @@ async fn whole(
     let now = now_micros();
     let today = now.div_euclid(DAY_MICROS) * DAY_MICROS;
     let first_day = today - (days as i64 - 1) * DAY_MICROS;
-    let since = first_day;
+    let since = match helped {
+        Some(_) => i64::MIN,
+        None => first_day,
+    };
 
-    let log = crate::sessions::list(store, scope).await?;
-    crate::phases::mark("agent sessions log read");
-    // The reader's own parts of this agent's sessions (everyone's, of every agent unless one is named), by
-    // conversation, which is its person's: another's that names the same one is a row of its own.
-    let mut by: BTreeMap<(&str, &str), Vec<&Logged>> = BTreeMap::new();
-    for l in log.iter().map(|l| &**l) {
-        let theirs = match among {
-            Some(people) => people.contains(&crate::people::directory::user_id(&l.asker)),
-            None => everyone || crate::auth::acl::norm_id(&l.asker) == me,
-        };
-        if !theirs || !shown(l, harness) {
-            continue;
-        }
-        let key = l
-            .session
-            .as_ref()
-            .and_then(|s| s.thread.as_deref())
-            .unwrap_or(&l.answer_id);
-        by.entry((l.asker.as_str(), key)).or_default().push(l);
-    }
-    let mut rows: Vec<Row> = by
-        .into_values()
-        .flat_map(|mut parts| {
-            parts.sort_by(|a, b| (a.asked_at, &a.answer_id).cmp(&(b.asked_at, &b.answer_id)));
-            // A conversation cut into one session per task ([`crate::task_turns`]): a row per task, from each part
-            // that follows a cut on.
-            let mut tasks: Vec<Vec<&Logged>> = vec![];
-            for p in parts {
-                let follows = p
-                    .session
-                    .as_ref()
-                    .and_then(|s| s.span.as_ref())
-                    .is_some_and(|s| s.after.is_some());
-                match tasks.last_mut() {
-                    Some(t) if !follows => t.push(p),
-                    _ => tasks.push(vec![p]),
-                }
-            }
-            tasks.into_iter().map(|parts| Row {
-                at: parts[0].asked_at,
-                parts,
+    // Begun before the window, and used in it: their use alone counts, by person ([`crate::team_usage`]).
+    let first_date = date_of(first_day);
+    let went_on = |r: &Row| {
+        r.at < since
+            && (r.parts.iter()).any(|p| {
+                let u = p.session.as_ref().and_then(|s| s.usage.as_ref());
+                u.is_some_and(|u| u.days.keys().next_back().is_some_and(|d| *d >= first_date))
             })
-        })
-        .filter(|r| r.at >= since)
-        .collect();
-    // A backfilled one began when it ran, before it was sent: the window is the days it ran in.
-    let ran = ran_at(store, scope, rows.iter().map(|r| r.first())).await?;
-    crate::phases::mark("agent sessions run times read");
+    };
+    // What the sessions were about is read beside them: neither read needs the other, and both wait on storage.
+    let listed = std::sync::OnceLock::new();
+    let sessions = async {
+        let got = crate::sessions::list(store, scope).await?;
+        let log: &[std::sync::Arc<Logged>] = listed.get_or_init(|| got);
+        crate::phases::mark("agent sessions log read");
+        // The reader's own parts of this agent's sessions (everyone's, of every agent unless one is named), by
+        // conversation, which is its person's: another's that names the same one is a row of its own.
+        let mut by: BTreeMap<(&str, &str), Vec<&Logged>> = BTreeMap::new();
+        for l in log.iter().map(|l| &**l) {
+            let theirs = match among {
+                Some(people) => people.contains(&crate::people::directory::user_id(&l.asker)),
+                None => everyone || crate::auth::acl::norm_id(&l.asker) == me,
+            };
+            if !theirs || !shown(l, harness) {
+                continue;
+            }
+            let key = l
+                .session
+                .as_ref()
+                .and_then(|s| s.thread.as_deref())
+                .unwrap_or(&l.answer_id);
+            by.entry((l.asker.as_str(), key)).or_default().push(l);
+        }
+        let rows: Vec<Row> = by
+            .into_values()
+            .flat_map(|mut parts| {
+                parts.sort_by(|a, b| (a.asked_at, &a.answer_id).cmp(&(b.asked_at, &b.answer_id)));
+                // A conversation cut into one session per task ([`crate::task_turns`]): a row per task, from each part
+                // that follows a cut on.
+                let mut tasks: Vec<Vec<&Logged>> = vec![];
+                for p in parts {
+                    let follows = p
+                        .session
+                        .as_ref()
+                        .and_then(|s| s.span.as_ref())
+                        .is_some_and(|s| s.after.is_some());
+                    match tasks.last_mut() {
+                        Some(t) if !follows => t.push(p),
+                        _ => tasks.push(vec![p]),
+                    }
+                }
+                tasks.into_iter().map(|parts| Row {
+                    at: parts[0].asked_at,
+                    parts,
+                })
+            })
+            .filter(|r| r.at >= since || went_on(r))
+            .collect();
+        // A backfilled one began when it ran, before it was sent: the window is the days it ran in.
+        let ran = ran_at(store, scope, rows.iter().map(|r| r.first())).await?;
+        crate::phases::mark("agent sessions run times read");
+        anyhow::Ok((log, rows, ran))
+    };
+    let topics = async {
+        let topics = crate::advice::topics(session, store, who).await?;
+        crate::phases::mark("agent sessions topics read");
+        anyhow::Ok(topics)
+    };
+    let ((log, mut rows, ran), topics) = tokio::try_join!(sessions, topics)?;
     for r in &mut rows {
         if let Some(t) = ran.get(r.first().answer_id.as_str()) {
             r.at = *t;
         }
     }
-    rows.retain(|r| r.at >= since);
+    let (mut rows, mut earlier): (Vec<Row>, Vec<Row>) = (rows.into_iter())
+        .filter(|r| r.at >= since || went_on(r))
+        .partition(|r| r.at >= since);
     // Everyone's: the window's people, whichever is picked, then the one picked alone.
     let people: Option<Vec<String>> = everyone.then(|| {
         let set: std::collections::BTreeSet<String> = rows
@@ -1250,7 +1355,9 @@ async fn whole(
         set.into_iter().collect()
     });
     if let Some(u) = &user {
-        rows.retain(|r| crate::auth::acl::norm_id(&r.first().asker) == *u);
+        let theirs = |r: &Row| crate::auth::acl::norm_id(&r.first().asker) == *u;
+        rows.retain(theirs);
+        earlier.retain(theirs);
     }
     let automated_sessions = rows
         .iter()
@@ -1269,16 +1376,29 @@ async fn whole(
         });
         hidden_threads.sort();
         hidden_threads.dedup();
+        earlier.retain(|r| crate::sessions::automated(r.first()) == a);
     }
-    rows.sort_by(|a, b| (b.at, &b.first().answer_id).cmp(&(a.at, &a.first().answer_id)));
+    // A conversation's parts are one row: the most any of them helped, as the parts' notes help the same sessions.
+    let rank = |r: &Row| match helped {
+        Some(h) => r
+            .parts
+            .iter()
+            .filter_map(|p| h.get(&p.answer_id))
+            .max()
+            .copied()
+            .unwrap_or(0),
+        None => r.at,
+    };
+    if helped.is_some() {
+        rows.retain(|r| rank(r) > 0);
+    }
+    rows.sort_by(|a, b| (rank(b), &b.first().answer_id).cmp(&(rank(a), &a.first().answer_id)));
 
-    let topics = crate::advice::topics(session, store, who).await?;
-    crate::phases::mark("agent sessions topics read");
     let named = |k: &str| crate::session_topics::named(&topics, k);
     // Rules told and repeated, over every session kept (an earlier teller may be before the window): everyone's only,
     // where every teller is the reader's to count.
     let told = match everyone {
-        true => crate::repeat_rules::of(&log),
+        true => crate::repeat_rules::of(log),
         false => HashMap::new(),
     };
     crate::phases::mark("agent sessions rules told");
@@ -1308,6 +1428,7 @@ async fn whole(
         .into_iter()
         .filter(|r| narrow.keeps(r, &topics))
         .collect();
+    earlier.retain(|r| narrow.keeps(r, &topics));
 
     // Totals and the days, over every row the narrowing kept.
     #[derive(Default, Clone)]
@@ -1344,6 +1465,26 @@ async fn whole(
     // The same rows by person, in cells ([`crate::team_usage`]): the reader's own where not everyone's.
     let mut tally = crate::team_usage::Tally::default();
     let mut known = crate::traced_usage::Known::default();
+    // Each day's use at its place in the window: none for a day before it.
+    let in_window = |r: &Row| -> Vec<(u32, String, ModelUsage)> {
+        (r.used().into_iter())
+            .filter_map(|((day, m), u)| {
+                let i = u32::try_from((day - first_date).num_days()).ok()?;
+                // A machine whose clock runs ahead: today's.
+                Some((i.min(n_days as u32 - 1), m.to_string(), u))
+            })
+            .collect()
+    };
+    for r in &earlier {
+        let f = r.first();
+        let s = f.session.as_ref();
+        tally.used(
+            &crate::auth::acl::norm_id(&f.asker),
+            s.and_then(|s| s.repo.as_deref()),
+            s.and_then(|s| s.harness.as_deref()),
+            &in_window(r),
+        );
+    }
     for r in &rows {
         let i = ((r.at - first_day).div_euclid(DAY_MICROS)).clamp(0, n_days as i64 - 1) as usize;
         let ok = r.outcome().0;
@@ -1402,6 +1543,7 @@ async fn whole(
                 repo: s.and_then(|s| s.repo.as_deref()),
                 harness: s.and_then(|s| s.harness.as_deref()),
                 usage: usage.as_ref(),
+                used: &in_window(r),
                 went_well: ok,
                 stepped: st.as_ref(),
                 kind: r.kind(&topics).filter(|k| !k.is_empty()),
@@ -1562,8 +1704,11 @@ async fn whole(
             for k in ["tool_calls", "tool_errors", "tools", "turns", "tokens", "cost_usd", "priced", "models"] {
                 row[k] = usage.as_ref().map_or(Value::Null, |u| u[k].clone());
             }
+            if helped.is_some() {
+                row["helped"] = json!(rank(r));
+            }
             Listed {
-                asked_at: r.at,
+                rank: rank(r),
                 id: f.answer_id.clone(),
                 thread,
                 row,

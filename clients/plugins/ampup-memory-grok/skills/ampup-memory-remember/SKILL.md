@@ -8,7 +8,8 @@ description: Write what lasts to the team memory (AmpUp Memory) and forget it ag
 `remember_memory` adds text to the memory as an episode of its own, signed with who wrote it. **By default it is
 the user's alone** (`for` "me"): `start_session` hands it back to them in later conversations, and AmpUp Memory shares
 it with the whole team once at least three people have said the same. `for` "team" is for a document or note
-that isn't anyone's feedback, which everyone who reads the memory then reads.
+that isn't anyone's feedback, which everyone who reads the memory then reads. `for` "team_rule" is for a rule an org
+admin sets for everyone: AmpUp Memory hands it to each person's sessions it bears on.
 
 Where AmpUp Memory's hooks run (Claude Code, Cursor, Codex), each session is already recorded when it compacts or
 ends. Don't remember the session itself. Remember what should outlast it.
@@ -21,6 +22,7 @@ ends. Don't remember the session itself. Remember what should outlast it.
 | A decision, procedure or fix the user states as settled | Yes, in that turn, before you answer, without being asked | The user alone. AmpUp Memory shares it with the team once at least three people have said the same |
 | Anything the user asks you to remember | Yes | The user alone |
 | A document or reference note that isn't anyone's feedback (a runbook, a spec the user asks to file) | When asked | The team: `for` "team" |
+| A rule the user asks you to set for the whole team ("make this a rule for everyone") | Only when asked | Everyone, in the sessions it bears on: `for` "team_rule", one short rule a call. Only an org admin may; if it is refused, say so and offer to keep it for them alone |
 | Ephemeral chat, one-off events, work in progress, your own guesses | No | |
 | Secrets, credentials, personal data, raw transcripts or tool output | Never | |
 

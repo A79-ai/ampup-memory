@@ -4,7 +4,7 @@
 // (learned.css). The scorecard (`Card`) is the same row drawn as a card, for the looks that list traces as cards.
 import "./looks.css";
 import "./trace-table.css";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { when } from "../memory/format";
 import { useSaved } from "../memory/saved";
 import { otelId, otelSessionId, type OtelListed } from "./otelSteps";
@@ -53,6 +53,8 @@ export type TRow = {
   /** When it started, in microseconds. */
   at: number;
   person?: string;
+  /** How many later sessions of others its notes helped, where the list is in that order. */
+  helped?: number;
   advice?: { held: boolean; notes: Named[] };
   running?: boolean;
   sessionTraces?: number;
@@ -136,6 +138,7 @@ export function rowOfSession(r: AgentRow, traces: OtelListed[] = []): TRow {
     ms: !r.running && r.ended_at != null && r.ended_at > r.asked_at ? (r.ended_at - r.asked_at) / 1000 : null,
     at: r.asked_at,
     person: r.user,
+    helped: r.helped,
     advice: { held: r.arm === "holdout", notes: r.notes },
     running: r.running,
   };
@@ -235,6 +238,7 @@ export type ColId =
   | "calls"
   | "tools"
   | "tokens"
+  | "helped"
   | "started";
 
 type Col = {
@@ -257,6 +261,7 @@ const TONES: Tone[] = ["bad", "warn", "run", "none", "ok"];
 
 export const COLS: Col[] = [
   { id: "name", label: "Name", w: "minmax(240px, 3fr)", fixed: true, def: true, key: (r) => r.name.toLowerCase() },
+  { id: "helped", label: "Helped", tip: "How many later sessions of other people were helped by advice learned from it", w: "84px", num: true, def: false, key: (r) => r.helped ?? null },
   { id: "status", label: "Status", tip: "How it went: Running; Failed (its top span failed); errors, recovered (a step failed, the run still finished); a session's outcome", w: "minmax(112px, 0.9fr)", def: true, key: (r) => TONES.indexOf(r.status.tone) },
   { id: "person", label: "Triggered by", tip: "Who or what started it: a person, or the service of the agent or job that sent the trace", w: "minmax(144px, 1fr)", def: true, wideOnly: true, key: (r) => r.person?.toLowerCase() ?? null },
   { id: "model", label: "Model", tip: "The model its calls were made with; the busiest first where there were several", w: "minmax(110px, 1fr)", def: true, key: (r) => r.models[0]?.toLowerCase() ?? null },
@@ -272,11 +277,14 @@ export const COLS: Col[] = [
 
 export type Sort = { by: ColId; desc: boolean };
 const NEWEST: Sort = { by: "started", desc: true };
+const HELPFUL: Sort = { by: "helped", desc: true };
 // v3: Type is said under each name, so its column starts hidden again; a browser that kept old choices starts here.
 const KEY = "studio.traces.columns.v3";
 
-/** The columns the reader shows (kept in this browser) and the order the rows are sorted in (newest first). */
-export function useTableView(who: boolean, sessions: boolean) {
+/** The columns the reader shows (kept in this browser) and the order the rows are sorted in: newest first, or with
+ * `helped`, by how many later sessions each helped, a column only such a list has. */
+export function useTableView(who: boolean, sessions: boolean, helped = false) {
+  const first = helped ? HELPFUL : NEWEST;
   const [said, setSaid] = useState<Partial<Record<ColId, boolean>>>(() => {
     try {
       return JSON.parse(localStorage.getItem(KEY) || "{}") as Partial<Record<ColId, boolean>>;
@@ -292,19 +300,20 @@ export function useTableView(who: boolean, sessions: boolean) {
     }
   }, [said]);
   const byDefault = (c: Col) => (c.def === "who" ? who : c.def === "sessions" ? sessions : c.def);
-  const isOn = (c: Col) => c.fixed || (said[c.id] ?? byDefault(c));
-  const [sort, setSort] = useState<Sort>(NEWEST);
+  const isOn = (c: Col) => c.id === "helped" ? helped : c.fixed || (said[c.id] ?? byDefault(c));
+  const [sort, setSort] = useState<Sort>(first);
+  useEffect(() => setSort(first), [first]);
   return {
     cols: COLS.filter(isOn),
-    menu: COLS.filter((c) => !c.fixed).map((c) => ({ c, on: isOn(c) })),
+    menu: COLS.filter((c) => !c.fixed && c.id !== "helped").map((c) => ({ c, on: isOn(c) })),
     toggle: (id: ColId) => setSaid((s) => ({ ...s, [id]: !isOn(COLS.find((c) => c.id === id)!) })),
     reset: () => setSaid({}),
     sort,
-    sorted: sort.by !== NEWEST.by || sort.desc !== NEWEST.desc,
+    sorted: sort.by !== first.by || sort.desc !== first.desc,
     sortBy: (id: ColId) =>
       // A number sorts largest first; words, and Status (worst first), from the top.
       setSort((s) => (s.by === id ? { by: id, desc: !s.desc } : { by: id, desc: !!COLS.find((c) => c.id === id)?.num })),
-    unsort: () => setSort(NEWEST),
+    unsort: () => setSort(first),
   };
 }
 export type TableView = ReturnType<typeof useTableView>;
@@ -390,6 +399,8 @@ function Cell({ c, r }: { c: Col; r: TRow }) {
       return <span className={`${cls} tt-model`}>{r.models.length ? <ModelMark models={r.models} /> : dash}</span>;
     case "cost":
       return <span className={`${cls} tt-cost`}>{r.cost ? money(r.cost) : dash}</span>;
+    case "helped":
+      return <span className={cls}>{r.helped != null ? r.helped.toLocaleString() : dash}</span>;
     case "advice":
       return (
         <span className={cls}>
@@ -553,7 +564,67 @@ function Card({ r, meta }: { r: TRow; scale?: Scale; meta?: Set<string> }) {
   );
 }
 
-/** A row: a button that opens it, its cells in the columns shown; on one that went wrong, a way to fix it. */
+/** What a reader may do to a row's session from the list (its More menu): delete it. */
+export type RowAction = { label: string; sub?: string; danger?: boolean; run: () => void };
+
+/** A row's More menu: closed by a pick, Escape or a click outside. */
+function RowMore({ actions }: { actions: RowAction[] }) {
+  const [open, setOpen] = useState(false);
+  const root = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const away = (e: MouseEvent) => {
+      if (!(e.target instanceof Node && root.current?.contains(e.target))) setOpen(false);
+    };
+    const esc = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
+    document.addEventListener("mousedown", away);
+    document.addEventListener("keydown", esc);
+    return () => {
+      document.removeEventListener("mousedown", away);
+      document.removeEventListener("keydown", esc);
+    };
+  }, [open]);
+  return (
+    <div className="tt-more" data-open={open || undefined} ref={root}>
+      <button
+        type="button"
+        className="tt-more-btn"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-label="More actions"
+        title="More actions"
+        onClick={() => setOpen((o) => !o)}
+      >
+        <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden>
+          <path d="M3 8h.4 M7.8 8h.4 M12.6 8h.4" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" />
+        </svg>
+      </button>
+      {open && (
+        <div className="tt-more-menu" role="menu">
+          {actions.map((a) => (
+            <button
+              key={a.label}
+              type="button"
+              role="menuitem"
+              className="tt-more-item"
+              data-danger={a.danger || undefined}
+              onClick={() => {
+                setOpen(false);
+                a.run();
+              }}
+            >
+              {a.label}
+              {a.sub && <span className="tt-more-sub">{a.sub}</span>}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** A row: a button that opens it, its cells in the columns shown; on one that went wrong, a way to fix it; and,
+ * where the reader may delete it, a More menu. */
 export function TableRow({
   r,
   view,
@@ -561,6 +632,7 @@ export function TableRow({
   scale,
   meta,
   pick,
+  actions,
 }: {
   r: TRow;
   view: TableView;
@@ -570,13 +642,15 @@ export function TableRow({
   /** The list's largest figures, for a card's bars. */
   scale?: Scale;
   pick: () => void;
+  /** What the reader may do to it from the list; none, no menu. */
+  actions?: RowAction[];
 }) {
   const [sending, setSending] = useState(false);
   const cells = view.cols.filter((c) => c.id !== "name" && c.id !== "started");
   const wrong = r.status.tone === "bad" || r.status.tone === "warn";
   const saved = useSaved();
   return (
-    <li className="tt-row" data-wrong={wrong || undefined}>
+    <li className="tt-row" data-wrong={wrong || undefined} data-more={(actions?.length && !saved) || undefined}>
       <button
         className={`lv-item tt-item${r.what !== "session" ? " trs-otel" : ""}${r.what === "group" ? " trs-session" : ""}${on ? " on" : ""}`}
         aria-current={on || undefined}
@@ -624,6 +698,7 @@ export function TableRow({
           Fix with Claude
         </button>
       )}
+      {!!actions?.length && !saved && <RowMore actions={actions} />}
       {sending && <SendToAgent briefs={[briefOfRow(r)]} onClose={() => setSending(false)} />}
     </li>
   );

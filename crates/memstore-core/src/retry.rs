@@ -61,8 +61,71 @@ pub(crate) const MADE_AGAIN: &str = "nothing was saved: this memory was deleted 
 /// rewritten ([`send_again`]).
 pub(crate) const OUTCOME_UNKNOWN: &str = "it isn't known whether this was saved. Send it again";
 
+/// An append that may have landed, or may land yet, where its table couldn't be read to tell: the ledger's row of a
+/// commit, or a table's rows. Apart from [`OUTCOME_UNKNOWN`], after which a commit is made again here under a new id:
+/// the ledger may name this one, and a catalog that doesn't answer isn't asked again for each commit of a batch.
+pub(crate) const MAY_BE_SAVED: &str =
+    "it isn't known whether this was saved, and it may be yet. Send it again";
+
+/// An append to a table some of whose files are gone, as while its memory is being deleted ([`send_again`]).
+pub(crate) const FILES_GONE: &str =
+    "nothing was saved: files of this memory are gone, as while it is being deleted. Send it again";
+
+/// Any use of a memory one of whose tables has no metadata file ([`crate::missing`]).
+pub const TABLE_GONE: &str = "this memory can't be read or written now: a file of it is missing, and has to be put back. Nothing was saved. Send it again later";
+
+/// Whether `e` is [`FILES_GONE`].
+pub fn files_gone(e: &anyhow::Error) -> bool {
+    format!("{e:#}").contains(FILES_GONE)
+}
+
+/// A read that met [`FILES_GONE`]'s table ([`is_swept`]) after the tries a compaction needs.
+pub const UNREADABLE: &str = "this memory can't be read just now: files of it are gone, as while it is being deleted. Send it again";
+
+/// What a read is told that met a table whose files are gone ([`is_swept`]).
+pub fn unreadable(e: &anyhow::Error) -> &'static str {
+    match crate::missing::is_missing(e) {
+        true => TABLE_GONE,
+        false => UNREADABLE,
+    }
+}
+
+/// A commit one of whose tables may hold its rows ([`MAY_BE_SAVED`]): it never got to the ledger, so nothing names them
+/// and no one reads them. Not made again here either, for the same reason.
+pub(crate) const NOT_SAVED: &str = "nothing was saved: the storage failed. Send it again";
+
+/// `e`, of a commit's rows, before its ledger row: [`NOT_SAVED`] where it is [`MAY_BE_SAVED`].
+pub(crate) fn unnamed(e: anyhow::Error) -> anyhow::Error {
+    match may_be_saved(&e) {
+        true => heard(anyhow::anyhow!(
+            "{NOT_SAVED}: {}",
+            format!("{e:#}").replace(MAY_BE_SAVED, "its rows may be written")
+        )),
+        false => e,
+    }
+}
+
+/// Whether `e` is [`MAY_BE_SAVED`].
+pub(crate) fn may_be_saved(e: &anyhow::Error) -> bool {
+    format!("{e:#}").contains(MAY_BE_SAVED)
+}
+
 /// A write in the name of someone forgotten since it began ([`crate::forgets`]), to them.
 pub const FORGOTTEN: &str = "nothing was saved: you were removed from this org while this was being saved. If you have been invited again, send it again";
+
+/// A write to an org or a team deleted since it began ([`crate::offboard::Making`]), or cleared
+/// ([`crate::own_rows`]). Not to be sent again: one of the same name made since is another's.
+pub const DELETED: &str = "nothing was saved: this memory was deleted while this was being saved";
+
+/// A write to an org whose memory is being cleared ([`crate::own_rows`]).
+pub(crate) const CLEARING: &str =
+    "nothing was saved: this memory is being cleared. Send it again in a minute";
+
+/// Whether `e` is a refusal that sending again doesn't change: [`FORGOTTEN`] or [`DELETED`], as its sender is told.
+pub fn refused_for_good(e: &anyhow::Error) -> Option<&'static str> {
+    let text = format!("{e:#}");
+    [FORGOTTEN, DELETED].into_iter().find(|m| text.contains(m))
+}
 
 /// A write that holds something of someone forgotten since it began ([`crate::forgets`]), to whoever else sent it.
 pub(crate) const NAMES_FORGOTTEN: &str = "nothing was saved: someone this is from was removed from this org while it was being saved. Send it again";
@@ -70,6 +133,21 @@ pub(crate) const NAMES_FORGOTTEN: &str = "nothing was saved: someone this is fro
 /// A write that couldn't be checked against the forgets of its org ([`crate::forgets`]).
 pub(crate) const NOT_CHECKED: &str =
     "nothing was saved: who is in this org couldn't be read just now. Send it again";
+
+/// What a request is told that failed because the catalog or the object store did ([`is_transient`]): nothing it asked
+/// was wrong, and the same request can go through later. Never the error's own words, which name a table.
+pub const NOT_ANSWERING: &str = "the storage isn't answering just now. Send it again";
+
+/// What an error's `text` says of the storage and nothing else of it: that it failed ([`is_transient`]) or is throttled
+/// ([`is_throttled`]), with the wait it named ([`crate::wait_hint`]). None for any other error.
+pub(crate) fn kind_of(text: &str) -> Option<String> {
+    let status = match is_throttled_text(text) {
+        true => 429,
+        false => is_transient(&anyhow::anyhow!(text.to_string())).then_some(503)?,
+    };
+    let wait = retry_after(text).map(|w| format!(", \"retry-after\": \"{}\"", w.as_secs().max(1)));
+    Some(format!("status: {status}{}", wait.unwrap_or_default()))
+}
 
 /// The seconds a sender is told to wait before it sends again ([`send_again`]).
 pub const SEND_AGAIN_SECS: u64 = 5;
@@ -82,9 +160,19 @@ pub fn send_again(e: &anyhow::Error) -> Option<&'static str> {
 
 /// [`send_again`] of an error's text.
 pub(crate) fn says_send_again(text: &str) -> Option<&'static str> {
-    [MADE_AGAIN, OUTCOME_UNKNOWN, NAMES_FORGOTTEN, NOT_CHECKED]
-        .into_iter()
-        .find(|m| text.contains(m))
+    [
+        MADE_AGAIN,
+        OUTCOME_UNKNOWN,
+        MAY_BE_SAVED,
+        NOT_SAVED,
+        FILES_GONE,
+        NAMES_FORGOTTEN,
+        NOT_CHECKED,
+        CLEARING,
+        TABLE_GONE,
+    ]
+    .into_iter()
+    .find(|m| text.contains(m))
 }
 
 tokio::task_local! {
@@ -94,15 +182,14 @@ tokio::task_local! {
 
 /// `e`, noted for the request it failed ([`watching`]) when only sending again settles it.
 pub fn heard(e: anyhow::Error) -> anyhow::Error {
-    let refused = || format!("{e:#}").contains(FORGOTTEN).then_some(FORGOTTEN);
-    if let Some(m) = send_again(&e).or_else(refused) {
+    if let Some(m) = send_again(&e).or_else(|| refused_for_good(&e)) {
         let _ = HEARD.try_with(|h| h.set(Some(m)));
     }
     e
 }
 
 /// `fut` (a request's work), and what to tell its sender if a save of its failed so that it should be sent again
-/// ([`send_again`]), or was refused as [`FORGOTTEN`]: a handler that answers it as a failure (500) is answered that instead.
+/// ([`send_again`]), or was refused ([`refused_for_good`]): a handler that answers it as a failure (500) is answered that instead.
 pub async fn watching<F: std::future::Future>(fut: F) -> (F::Output, Option<&'static str>) {
     HEARD
         .scope(Default::default(), async {
@@ -259,7 +346,7 @@ where
     let mut tries = 0;
     loop {
         match op().await {
-            Err(e) if is_swept(&e) && tries < 5 => {
+            Err(e) if is_swept(&e) && !crate::missing::is_missing(&e) && tries < 5 => {
                 tries += 1;
                 tokio::time::sleep(Duration::from_millis(20 * tries)).await;
             }

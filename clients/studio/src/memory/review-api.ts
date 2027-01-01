@@ -124,7 +124,8 @@ export interface Conflict {
   entity: string;
   predicate: string;
   owner: string | null;
-  /** The caller is the entity's owner or an org admin. */
+  /** The caller is the entity's owner or an org admin; or, where the org lets its people settle what their own notes
+   * disagree on (`member_decisions`), one of those people. */
   can_resolve: boolean;
   /** The older first. */
   facts: [ConflictSide, ConflictSide];
@@ -179,6 +180,19 @@ export interface Resolution {
   review?: Review | null;
 }
 
+/** `list_resolutions`: a conflict settled lately on a thing nobody owns, that the caller may open again. */
+export interface Settled {
+  id: string;
+  entity: string;
+  predicate: string;
+  /** Who settled it, and when (µs). */
+  by: string | null;
+  at: number;
+  /** What holds now, and the values it ended. */
+  now: string[];
+  ended: string[];
+}
+
 /** `add_fact`: the fact, its episode, and its review (none when it went straight to main). */
 export interface AddedFact {
   fact_id: string;
@@ -197,11 +211,14 @@ export interface NewFact {
 /** What a dream decision did: ended a replaced fact, linked two that say the same, named a thing, merged one thing
  * filed under two spellings of its id into one, pruned older versions of session notes a newer version holds whole,
  * or (the server's own) shared with the team what several people said. */
-export type DreamKind = "end" | "link" | "name" | "merge" | "share" | "prune";
+export type DreamKind = "end" | "link" | "name" | "merge" | "share" | "prune" | "own" | "task";
+/** The kinds about facts and sharing: Review's Dream tab. `own` and `task`, edits to advice, are To decide's. */
+export const FACT_KINDS: DreamKind[] = ["end", "link", "name", "merge", "share", "prune"];
 /** `applied`: in force; `waiting`: the dream was unsure and waits for a builder; `undone` / `dismissed`: a builder
  * took it back (the dream won't make it again); `released`: the dream let it go (what it rested on is gone). */
 export type DreamStatus = "applied" | "waiting" | "undone" | "dismissed" | "released";
-/** Whose of the dream's decisions a list reads: the admin's own (`mine`) or the whole org's (`org`). */
+/** Whose of the dream's decisions a list reads: the reader's own (`mine`) or, an admin's to ask, the whole org's
+ * (`org`). */
 export type DreamView = "mine" | "org";
 
 /** A fact a decision rests on, with its part in it (`old`/`by` for an ending, `keep`/`dup` for a link,
@@ -247,6 +264,19 @@ export interface DreamDecision {
   /** A prune's class: `superseded_version` (older versions retired), or `copied_passage` or `repeated_passage`
    * (copies of what another source, or the same one, holds, taken out of search). */
   prune_class?: string | null;
+  /** An advice decision's parts (a server before it answers none): for `own`, the notes it takes (`texts`) and what
+   * it leaves (`text`), or for an ending, the newer note (`by_text`); for `task`, which note (`key`) and the steps it
+   * takes out of it, each with the line it repeats, clashes with or the team rule it goes against (`with`). */
+  detail?: DreamDetail | null;
+}
+
+export interface DreamDetail {
+  change?: "merge" | "rewrite" | "end" | string | null;
+  texts?: string[] | null;
+  text?: string | null;
+  by_text?: string | null;
+  key?: string | null;
+  items?: { kind?: "rule" | "clash" | "repeat" | string | null; text?: string | null; with?: string | null; why?: string | null }[];
 }
 
 export interface DreamPass {
@@ -266,7 +296,14 @@ export interface DreamList {
   total?: number;
   /** The scope's decisions in all, whatever the filters; `applied_week` those applied in the last seven days (a
    * server before it answers none). */
-  counts: { waiting: number; applied: number; applied_week?: number; history: number };
+  counts: {
+    waiting: number;
+    /** Of those waiting, the edits to advice (`own`, `task`); a server before it answers none. */
+    waiting_advice?: number;
+    applied: number;
+    applied_week?: number;
+    history: number;
+  };
   /** The newest pass that decided something. */
   last_pass: DreamPass | null;
   /** When a pass last ran at all, a change or not (its last commit), whichever process ran it, and the pass it was
@@ -274,6 +311,9 @@ export interface DreamList {
   last_run?: { at: number; pass: number | null } | null;
   /** The memory the dream ran over (`org:acme`, `team:acme/eng`). */
   scope?: string;
+  /** Whether a model reads this memory for facts. False: the dream leaves its facts as they are, and none of its
+   * decisions about them waits here (a server before it answers none). */
+  extracting?: boolean;
   dreaming: {
     /** A builder may start a pass here (a dreaming model, and passes run by this server). */
     available: boolean;
@@ -362,15 +402,25 @@ export const review = {
         next: r.next ?? null,
       }),
     ),
-  /** How many conflicts there are (only those on what the caller owns, with `mine`). */
-  conflictCount: (sel: Selection, opts: { mine?: boolean } = {}) =>
-    op<{ total?: number; conflicts?: unknown[] }>(sel, {
+  /** What was settled lately that the caller may open again. */
+  settled: (sel: Selection) =>
+    op<{ resolutions: Settled[]; total: number }>(sel, { op: "list_resolutions" }).then((r) => r.resolutions),
+  /** Take a resolution back: the facts are in conflict again, and an admin settles them. */
+  reopen: (sel: Selection, resolution: string) => op<unknown>(sel, { op: "reopen_conflict", resolution }),
+  /** Make a note of the caller's own the team's, or theirs alone again (`share: false`). */
+  shareNote: (sel: Selection, episode_id: string, share: boolean) =>
+    op<unknown>(sel, { op: "share_note", episode_id, share }),
+  /**
+   * How many conflicts the reader may see, and whether a model reads this memory for facts: where none does, only
+   * those with a value from elsewhere are listed (a server before `extracting` lists them all).
+   */
+  conflictsSeen: (sel: Selection) =>
+    op<{ total?: number; conflicts?: unknown[]; extracting?: boolean }>(sel, {
       op: "list_conflicts",
       view: "count",
       // A server before `view` answers one conflict in full beside the total.
       limit: 1,
-      ...opts,
-    }).then((r) => r.total ?? r.conflicts?.length ?? 0),
+    }).then((r) => ({ total: r.total ?? r.conflicts?.length ?? 0, extracting: r.extracting ?? true })),
   /** One thing's conflict over one attribute, in full: what a row opens to. None once it is settled. */
   conflict: (sel: Selection, entity: string, predicate: string) =>
     op<{ conflicts: Conflict[] }>(sel, {
@@ -383,16 +433,17 @@ export const review = {
   resolve: (sel: Selection, facts: [string, string], how: { keep: string } | { value: string }) =>
     op<Resolution>(sel, { op: "resolve_conflict", facts, ...how }),
   /**
-   * The dream's decisions (an org admin's), newest first: those resting on a fact about `entity`, and decided at
+   * The dream's decisions, newest first: those resting on a fact about `entity`, and decided at
    * `since` (µs) or later, where given. The whole org's (`view` `org`, the default: an admin reviews all of it), or
-   * only those resting on what the admin reads as a member (`mine`).
+   * only those resting on what the admin reads as a member (`mine`; a member's, those over their own memory, and
+   * where the org lets its people decide, those resting on their own notes, is the only view they may ask).
    */
   dream: (
     sel: Selection,
     opts: {
       view?: DreamView;
       status?: DreamStatus | DreamStatus[];
-      kind?: DreamKind;
+      kind?: DreamKind | DreamKind[];
       entity?: string;
       since?: number;
       limit?: number;

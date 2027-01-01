@@ -730,10 +730,9 @@ pub async fn transcript(
     let mut v = entry(l);
     // A backfilled session is dated when it ran, as Traces lists it ([`crate::agent_sessions::ran_at`]): how long it
     // ran the server never heard, so it ends then too, not weeks later when it was sent.
-    if let Some(t) = crate::agent_sessions::ran_at(store, scope, [&**l])
-        .await?
-        .remove(&l.answer_id)
-    {
+    let ran = crate::agent_sessions::ran_at(store, scope, [&**l]).await?;
+    crate::phases::mark("conversation time read");
+    if let Some(t) = ran.get(&l.answer_id) {
         v["asked_at"] = json!(t);
         if v["session"]["ended_at"].is_i64() {
             v["session"]["ended_at"] = json!(t);
@@ -751,16 +750,32 @@ pub async fn transcript(
     // the last part alone, and an ended one's at nothing once its record went with some of its conversation, until one
     // is written from what is left (`sessions::keep_without`), which only a judge does.
     let open = l.session.as_ref().is_some_and(|s| s.ended_at.is_none());
-    let parted = match open || (l.session.is_some() && transcript_of(l).is_none()) {
-        true => crate::sessions::stitched(store, scope, None, &l.answer_id).await?,
-        false => None,
+    let body = async {
+        let parted = match open || (l.session.is_some() && transcript_of(l).is_none()) {
+            true => crate::sessions::stitched(store, scope, None, &l.answer_id).await?,
+            false => None,
+        };
+        let body = match transcript_of(l).filter(|_| kind_of(l) != "answer") {
+            _ if parted.is_some() => parted,
+            // A transcript still held for the next flush is read from where it is held: a session just ended opens
+            // whole.
+            Some(e) => crate::sessions::pointed(store, scope, None, e).await?,
+            None => None,
+        };
+        crate::phases::mark("conversation text read");
+        anyhow::Ok(body)
     };
-    let body = match transcript_of(l).filter(|_| kind_of(l) != "answer") {
-        _ if parted.is_some() => parted,
-        // A transcript still held for the next flush is read from where it is held: a session just ended opens whole.
-        Some(e) => crate::sessions::pointed(store, scope, None, e).await?,
-        None => None,
+    let saved = async {
+        let saved = match &l.session {
+            Some(s) => savings(store, scope, l, s).await,
+            None => Ok(None),
+        };
+        crate::phases::mark("conversation savings read");
+        saved
     };
+    // Side by side: both read storage, and neither needs the other.
+    let (body, saved) = tokio::join!(body, saved);
+    let body = body?;
     if let Some(t) = body {
         // The repository by `owner/name`, as the end's header names it: the row keeps its name alone, the key advice
         // routes by (`session.repo`).
@@ -777,7 +792,7 @@ pub async fn transcript(
     }
     // Figures that never cost the transcript: one that doesn't read is left out.
     if let Some(s) = &l.session {
-        match savings(store, scope, l, s).await {
+        match saved {
             Ok(Some(x)) => v["session"]["savings"] = x,
             Ok(None) => {}
             Err(e) => eprintln!("conversation {id} in {scope}: savings left out: {e:#}"),
@@ -786,6 +801,7 @@ pub async fn transcript(
             Ok(x) => v["session"]["advice_effect"] = x,
             Err(e) => eprintln!("conversation {id} in {scope}: advice effect left out: {e:#}"),
         }
+        crate::phases::mark("conversation advice effect");
     }
     Ok(Some(v))
 }
@@ -827,6 +843,8 @@ fn team_key(k: &str) -> bool {
 /// in points of success rate over the holdout once each side has `min_sessions` decided; and its situation (the
 /// first it was routed, [`crate::savings::kind_of`], else its first lookup's) given advice against held out over the
 /// last [`SITUATION_DAYS`], as the savings report reads sessions: everyone's for an `admin`, else the reader's own.
+/// Both from `log`, the listing `l` was found in, and only from the sessions they concern: what a judge said of a
+/// session is parsed for those that had one of its notes, not for every session of the scope.
 async fn advice_effect(
     store: &Store,
     scope: &Scope,
@@ -852,10 +870,18 @@ async fn advice_effect(
         Ok(d) => crate::sessions::min_evidence(Some(&d.dir), scope),
         Err(_) => crate::sessions::min_evidence(None, scope),
     };
-    let tallies = match keys.is_empty() {
-        true => BTreeMap::new(),
-        false => crate::sessions::evidence(store, scope).await?,
-    };
+    // A note's evidence counts only the sessions that had it, served or withheld: those alone, in the log's order (each
+    // person's newest counts), make the same tallies of these notes as the whole log.
+    let had: Vec<Arc<Logged>> = log
+        .iter()
+        .filter(|o| {
+            o.session.as_ref().is_some_and(|s| {
+                (s.served.iter().chain(s.withheld.iter())).any(|k| keys.contains(&k.as_str()))
+            })
+        })
+        .cloned()
+        .collect();
+    let tallies = crate::sessions::evidence_of(&had);
     let points = |v: Option<f64>| v.map(|v| (v * 1000.0).round() / 10.0);
     let notes: Vec<Value> = keys
         .iter()

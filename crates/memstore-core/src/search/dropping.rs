@@ -113,15 +113,7 @@ const KEEPS_VECTORS: &str = "keep-vectors";
 async fn mark(store: &Store, ns: &str, keep_vectors: bool) -> Result<()> {
     let what = if keep_vectors { KEEPS_VECTORS } else { "all" };
     let uri = format!("{}/{ns}", marks(store));
-    if let Some(path) = local(&uri) {
-        std::fs::create_dir_all(marks(store).trim_start_matches("file://"))?;
-        return std::fs::write(path, what).with_context(|| format!("write {path}"));
-    }
-    let (os, path) = lance::io::ObjectStore::from_uri(&uri).await?;
-    os.put(&path, what.as_bytes())
-        .await
-        .with_context(|| format!("write {uri}"))?;
-    Ok(())
+    super::write_whole(&uri, what.into()).await
 }
 
 /// Whether the mark of `ns` leaves the vectors kept; everything goes where it can't be told.
@@ -386,7 +378,10 @@ pub(super) async fn delete_objects(dir: &str) -> Result<()> {
     let (os, path) = lance::io::ObjectStore::from_uri(dir).await?;
     let files = os.read_dir_all(&path, None).map_ok(|f| f.location).boxed();
     os.remove_stream(files)
-        .try_for_each(|_| async { Ok(()) })
+        .try_for_each(|_| async {
+            crate::silence::moved();
+            Ok(())
+        })
         .await
         .with_context(|| format!("delete index {dir}"))
 }

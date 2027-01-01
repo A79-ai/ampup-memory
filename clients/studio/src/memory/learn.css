@@ -601,14 +601,17 @@
   }
   .rs-tabs {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 4px;
     border-bottom: 1px solid var(--line);
   }
   .rs-tab {
+    margin-bottom: -1px;
     padding: 6px 10px;
     border: 0;
     border-bottom: 2px solid transparent;
+    border-radius: 0;
     background: none;
     color: var(--ink-2);
     font: inherit;
@@ -1113,6 +1116,11 @@
     padding: var(--s4) var(--s4) var(--s3);
     border-bottom: 1px solid var(--line);
   }
+  /* As tall as the close button beside it. */
+  .rs-modal-head > .btn {
+    height: 28px;
+    text-decoration: none;
+  }
   .rs-modal-title {
     flex: 1;
     min-width: 0;
@@ -1128,6 +1136,17 @@
     gap: 6px;
     margin-top: 2px;
     font-size: var(--t-xs, 12px);
+  }
+  .rs-modal-title h3:has(.rs-kicker) {
+    font-size: 22px;
+  }
+  .rs-kicker {
+    display: block;
+    margin-bottom: 6px;
+    font-size: var(--t-xs, 12px);
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--muted);
   }
   .rs-modal-title .rs-badge {
     margin-left: 0;
@@ -1177,23 +1196,96 @@
     padding: 0;
     display: flex;
     flex-direction: column;
-    gap: var(--s3);
-    font-size: var(--t-sm);
-  }
-  .rs-numbered li {
-    display: flex;
     gap: var(--s2);
+  }
+  .rs-numbered > li {
+    border: 1px solid var(--line);
+    border-radius: 10px;
+  }
+  .rs-numbered > li > details > summary {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--s3);
+    padding: 10px var(--s3);
+    border-radius: 10px;
+    list-style: none;
+    cursor: pointer;
+  }
+  .rs-numbered > li > details > summary::-webkit-details-marker {
+    display: none;
+  }
+  .rs-numbered > li > details > summary:hover {
+    background: var(--surface-2);
+  }
+  .rs-numbered > li > details > summary > svg {
+    flex-shrink: 0;
+    margin-top: 5px;
+    color: var(--muted);
+    transition: transform 150ms;
+  }
+  .rs-numbered > li > details[open] > summary > svg {
+    transform: rotate(90deg);
+  }
+  .rs-change-body {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    /* Under the words, past the number. */
+    padding: 0 var(--s3) var(--s3) 48px;
+    overflow-wrap: anywhere;
+  }
+  /* A change made before changes had titles shows its text: two lines of it closed, all of it open. */
+  .rs-change {
+    flex: 1;
+    min-width: 0;
+    font-size: var(--t-md);
+    font-weight: 600;
+    line-height: 24px;
+    overflow-wrap: anywhere;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+  }
+  details[open] > summary > .rs-change {
+    display: block;
+  }
+  .rs-tab-btn {
+    margin-bottom: var(--s2);
+    padding: 4px 10px;
+  }
+  textarea.rs-edit {
+    /* As tall as the panel shows; it scrolls inside. */
+    flex: none;
+    resize: vertical;
+    font: 12px / 1.55 var(--mono, ui-monospace, monospace);
+  }
+  .rs-source summary {
+    width: fit-content;
+    cursor: pointer;
+    color: var(--muted);
+  }
+  .rs-source ul {
+    display: grid;
+    gap: var(--s1);
+    margin: var(--s1) 0 0;
+    padding-left: var(--s4);
+    list-style: none;
+  }
+  .rs-source .link {
+    text-align: left;
   }
   .rs-num {
     flex-shrink: 0;
     display: grid;
     place-items: center;
-    width: 20px;
-    height: 20px;
+    width: 24px;
+    height: 24px;
     border-radius: 50%;
     background: var(--error-soft);
     color: var(--error);
-    font-size: 11px;
+    font-size: 12px;
+    font-weight: 600;
   }
   @media (max-width: 860px) {
     .rs-grid {

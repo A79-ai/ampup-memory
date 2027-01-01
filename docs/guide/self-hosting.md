@@ -20,6 +20,11 @@ an adapter only supplies the address, auth and storage properties.
 
 Storage is resolved per table location: `gs://`, `s3://`, `abfss://` (Azure Data Lake Storage Gen2) and `file://`.
 
+On a `file://` disk a server replaces a table's file by writing the new one in the table's `.writing` folder and renaming
+it, so that no server finds it half written. That holds once every server that shares the disk does so (after v0.2.56):
+update them together. What a server that stopped leaves in that folder is deleted by the next purge, or by the next server
+to use the table once it is 10 minutes old.
+
 On `aws` each scope's namespace is a Glue database named `memory_<scope>` (`memory_system`, `memory_org`,
 `memory_user_<id>`), a table's files are under `<warehouse>/<database>.db/<table>`, and a commit is Glue's
 `UpdateTable` with the `VersionId` the commit was checked against, which Glue refuses when the table changed since.
@@ -48,6 +53,8 @@ ampup-memory service install                 # or keep it running in the backgro
 
 - `DIR/warehouse` holds the tables, `DIR/index` the search index, `DIR/embeddings` the embedding cache, and
   `DIR/catalog.json` names each table's current metadata file, so a restart picks up where it stopped.
+  A shared table that can't be opened stops the start, and the message names the table and its metadata file. Put
+  the file back from a backup of `DIR`.
 - No Docker, no catalog service, no sign-in. Every request reads as one caller in group `local` (or the groups
   given after the port). It binds to 127.0.0.1 and refuses to start if `AMPUP_MEMORY_SERVE_BIND` names anything else;
   requests whose `Host` or `Origin` isn't this machine are refused.
@@ -132,11 +139,13 @@ since its last revision (three sessions that used it, one that failed, a new vot
 most 10 a scope a night within 10 minutes. Each is two calls to the learning model: one reconciles the sessions that went wrong against what shows why
 (an error, the person's correction, a reward's reason, a vote's reason) and notes what went right; the other turns
 that into operations on the skill's rule ledger (add, reword, merge, refute, amend), each citing the sessions it rests
-on, which code applies. The revision keeps the skill's own text and adds a section of what was learned. An imported
-skill is served revised at once (`/skills/review {op: undo}` serves it as imported again, and later revisions wait
-until an admin applies one with `{op: approve}`); a repository skill's
+on, which code applies. The revision keeps the skill's own text and adds a section of what was learned. A revision
+waits for a person: the memory's admins, or whoever imported the skill. They approve it (`/skills/review {op: approve}`),
+edit its text first (`{op: edit, at, text}`), or reject all of it (`{op: reject, at}`), which leaves the skill as it
+was. An imported skill is served revised once approved, and its last approved revision while a newer one waits
+(`{op: undo}` serves it as imported again); a repository skill's
 revision can become a pull request where a connector opens them (the hosted console's GitHub connector): on its own
-where the org turned that on, else once an admin approves it (`/skills/review {op: approve}`). The org's own ingest
+where the org turned that on, else once an admin approves it. The org's own ingest
 key lists what to open (`connector_list`) and says what came of each (`pr`: open, merged, or closed with the
 reviewers' reason, which the next revision is told so it doesn't propose the same again). A revision rests on the
 sessions it was drawn from: forgetting any of them takes it away at once, and that night's pass keeps the rules that
@@ -276,12 +285,24 @@ Any number of servers may share a catalog.
   interval before returning 503. Check the server log if startup stalls. For rolling deployments use `maxUnavailable: 0` and
   room for a surge replica so the previous server stays available. A failed cold start without an older
   replica leaves traffic unavailable until the dependency recovers.
+- **A missing table file.** When the storage says that the metadata file of one org's table isn't there, the server
+  starts and serves every other org. In that org, what needs the table is refused: over HTTP with a 503, and by an MCP
+  tool with an error that says when to call again. A server that starts without one of the tables an org's memory is
+  built from (`episodes`, `facts`, `fact_quotes`, `fact_closures`, `episode_retractions`, `retention`, `governance`,
+  `schemas`) refuses the whole org. One that was running goes on searching it, unless the table is `schemas`. No empty
+  table is made in its place. The log names the table, at once and then every hour, and
+  `memstore_orgs_missing_a_table` counts such orgs by table. The server looks for the file every 30 seconds, so once
+  you put it back from a backup the org is served again without a restart. Session records that couldn't be written
+  are held in the server's memory until then, and lost if it stops first. Deleting the org works meanwhile.
 - **One writer.** Background writing (extraction, compiling, advice learning, session sweeps, index updates) runs
   on one server per catalog at a time: the holder of a lease kept beside the system tables. A commit is refused
   once the lease is lost. `AMPUP_MEMORY_WRITER_LEASE=off` skips it, for a catalog no other server shares. Alert on
   `sum(memstore_writer_lease_held) == 0` for 5 minutes.
-- **Freshness.** A server reads other servers' writes within `AMPUP_MEMORY_MAX_STALENESS_MS` (1000); a read blocks only
-  on a cold cache, right after its own write, or once what it holds is six times that old, a minute at least.
+- **Freshness.** A read is answered from what the server holds. Once that is `AMPUP_MEMORY_MAX_STALENESS_MS` (1000) old,
+  a read refreshes it in the background, so a server in steady use sees another server's saves and deletes about a
+  second later. After a quiet spell the first read can be up to a minute behind (six times the setting, if that is
+  longer), and the reads after the refresh are current. A read waits for fresh rows only on a cold cache, right after
+  the server's own write, or once what it holds is older than that minute.
 - **Stopping.** On SIGTERM a server answers `/ready` with 503 but keeps answering for
   5 seconds, then finishes in-flight requests for up to 60.
   A Kubernetes `terminationGracePeriodSeconds` must cover both plus about 30 seconds.
@@ -331,6 +352,17 @@ ledger last. A backup holds what was deleted after it: apply forgets and deletes
   `memstore_model_cache_total`, `memstore_writer_lease_held`, `memstore_directory_blocked`,
   `memstore_background_panics_total` (by `job`: background work that panicked, counted as a failed round while the rest
   goes on; above 0, look for `ERROR background` in the log).
+  `memstore_index_update_silent_seconds` (how long the search index work under way has done nothing) and
+  `memstore_index_updates_given_up_total`: at 30 minutes it is given up, so that it keeps no other org's waiting, and
+  that org is left out for 30 minutes, then longer each time, up to 4 hours. A worker (`AMPUP_MEMORY_ROLE=worker`)
+  that gives up twice with no update finished in between stops with an error, to be started again. Alert on the first
+  above 900, or on any rise of the second.
+  `memstore_side_writes_given_up_total` (by `table`): writes of usage totals, traces, scores and advice scripts given up
+  after 5 seconds because the directory couldn't be read or their org was being cleared.
+  `memstore_background_silent_seconds` (by `loop`: how long that background loop's round under way has shown no sign of
+  life, 0 while it waits for its next) and `memstore_background_stuck_total`: at an hour the log says which loop, and
+  what it was working on, and a worker stops with an error, to be started again. It goes on from what is committed.
+  Any other server only says so. Alert on the first above 1800, or on any rise of the second.
   Where the time goes, by stage only: `memstore_search_stage_seconds` (stages overlap, so they don't add up to a
   search's time) and `memstore_write_stage_seconds`; `memstore_search_rows_read_total` (index rows searches read from
   storage) and `memstore_write_searchable_seconds` (from a commit to the first state reads are served from that holds

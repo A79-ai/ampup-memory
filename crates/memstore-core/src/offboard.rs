@@ -79,6 +79,11 @@ const PENDING_PREFIX: &str = "memstore.rewrite-pending.";
 const ENDED_PREFIX: &str = "memstore.rewrite-ended.";
 /// The snapshot that ends passes, which holds nothing new, carries this summary property: how many it ended.
 const ENDED_PROP: &str = "memstore.passes-ended";
+/// How long after a check that couldn't tell whether the catalog can end a rewrite a sweep asks again
+/// ([`Store::ends_rewrites`]).
+const ENDS_ASK_AGAIN: std::time::Duration = std::time::Duration::from_secs(600);
+/// The snapshot that changes a mark ([`Store::change_mark`]), which holds nothing new either: the mark's name.
+const MARK_PROP: &str = "memstore.mark-changed";
 /// A pass named for longer than this never landed and isn't running: a sweep deletes its files.
 const PENDING_STALE_MS: i64 = 60 * 60 * 1000;
 /// How often a pass tries its commit again before it gives up.
@@ -175,6 +180,19 @@ impl std::fmt::Display for PutOff {
 }
 
 impl std::error::Error for PutOff {}
+
+/// A rewrite committed, and the table read back doesn't hold what it should: the files it replaced were kept, and an
+/// erasure run again may find nothing to take out, and leave them. Someone has to look.
+#[derive(Debug)]
+pub struct KeptReplaced(String);
+
+impl std::fmt::Display for KeptReplaced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for KeptReplaced {}
 
 /// How a rewrite of the episodes that drops nothing keeps them found by searches: before its commit, under the
 /// scope's index turn, it leaves the index a record of what it did ([`crate::search::passages::rewritten`]).
@@ -353,7 +371,9 @@ pub struct Compacted {
 }
 
 /// A count of rows and a checksum of their contents that ignores their order and their files: the sum of a
-/// hash of each row's values. A row lost, added, duplicated or changed changes it.
+/// hash of each row's values. A row lost, added, duplicated or changed changes it. A null isn't hashed: a scan reads
+/// the columns its snapshot was written with, so a column added since reads as null after a rewrite and not at all
+/// before it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Digest {
     pub rows: usize,
@@ -368,14 +388,11 @@ impl Digest {
             let mut rows = vec![sha2::Sha256::new(); b.num_rows()];
             for (field, col) in b.schema().fields().iter().zip(b.columns()) {
                 for (i, h) in rows.iter_mut().enumerate() {
-                    h.update(field.name().as_bytes());
-                    match cell(col.as_ref(), i)? {
-                        None => h.update([0u8]),
-                        Some(v) => {
-                            h.update([1u8]);
-                            h.update((v.len() as u64).to_le_bytes());
-                            h.update(&v);
-                        }
+                    if let Some(v) = cell(col.as_ref(), i)? {
+                        h.update(field.name().as_bytes());
+                        h.update([1u8]);
+                        h.update((v.len() as u64).to_le_bytes());
+                        h.update(&v);
                     }
                 }
             }
@@ -533,12 +550,21 @@ impl Store {
 
     /// Delete a namespace and everything in it for good: each table's files, then the table, then its metadata files;
     /// then the namespace and its search indexes. Missing pieces are skipped, so it can be run again.
+    ///
+    /// It ends once the catalog has no such namespace: a table made again meanwhile, by a save that began before, goes
+    /// too.
     pub async fn purge_namespace(&self, ns: &str) -> Result<usize> {
+        self.purge_namespace_of(ns, false).await
+    }
+
+    /// [`Store::purge_namespace`]. `live`: of an org that stays, as `clear_org` empties it: what is made in the
+    /// namespace once its tables were listed is the org's, and is left.
+    async fn purge_namespace_of(&self, ns: &str, live: bool) -> Result<usize> {
         let _losing = crate::Losing::of(ns);
         // Index updates of it stop and stay out until its indexes are gone.
         let mut dropping = Dropping::begin(self, ns, false, dropping::turn_wait()).await?;
         let purged = async {
-            let tables = dropping.store().purge_tables(ns, self).await?;
+            let tables = dropping.store().purge_tables(ns, self, live).await?;
             dropping.delete().await?;
             Ok(tables)
         }
@@ -557,23 +583,76 @@ impl Store {
     ///
     /// A table leaves the catalog only once a listing of its location holds nothing but its metadata files, which hold
     /// no row's values ([`empty_table`]). Any failure before that leaves it listed, so the next run finds it.
-    async fn purge_tables(&self, ns: &str, held: &Store) -> Result<usize> {
+    ///
+    /// Then the tables are listed again, as a save that began before may have made one again since: until the namespace
+    /// is out of the catalog, or, where the org stays (`live`), once.
+    async fn purge_tables(&self, ns: &str, held: &Store, live: bool) -> Result<usize> {
         let ident = NamespaceIdent::new(ns.into());
         let mut tables = 0;
-        if !self.catalog().namespace_exists(&ident).await? {
-            return Ok(tables);
+        for round in 0..PURGE_ROUNDS {
+            if !self.catalog().namespace_exists(&ident).await? {
+                return Ok(tables);
+            }
+            // Another run may have ended this delete meanwhile, and the name been taken again: those are the new one's.
+            anyhow::ensure!(
+                round == 0 || is_deleted(&Directory::fresh(self).await?, ns),
+                "{ns} was made again while it was deleted: what is in it now is left"
+            );
+            tables += self.purge_listed(ns, held).await?;
+            if !self.catalog().list_tables(&ident).await?.is_empty() {
+                match live {
+                    true => return Ok(tables),
+                    false => continue,
+                }
+            }
+            let dropped = while_held(held, self.catalog().drop_namespace(&ident)).await;
+            if let Err(e) = dropped
+                && self.catalog().namespace_exists(&ident).await?
+                && self.catalog().list_tables(&ident).await?.is_empty()
+            {
+                return Err(e).with_context(|| format!("drop namespace {ns}"));
+            }
+            if live {
+                return Ok(tables);
+            }
         }
-        let ledger = self.system_storage().await?.ledger;
-        let listed = self.catalog().list_tables(&ident).await?;
+        anyhow::ensure!(
+            !self.catalog().namespace_exists(&ident).await?,
+            "{ns} was made again each of the {PURGE_ROUNDS} times it was deleted"
+        );
+        Ok(tables)
+    }
+
+    /// Deletes the tables of `ns` the catalog lists now ([`Store::purge_tables`]): how many.
+    async fn purge_listed(&self, ns: &str, held: &Store) -> Result<usize> {
+        let mut tables = 0;
+        let system = self.system_storage().await?;
+        let ledger = &system.ledger;
+        let listed = self
+            .catalog()
+            .list_tables(&NamespaceIdent::new(ns.into()))
+            .await?;
         for (n, t) in listed.iter().enumerate() {
             let table = match self.catalog().load_table(t).await {
                 Ok(t) => t,
                 Err(_) if !self.catalog().table_exists(t).await? => continue,
-                Err(e) => return Err(e).with_context(|| format!("load {ns}.{}", t.name())),
+                Err(e) => {
+                    let e = anyhow::Error::from(e);
+                    if !crate::retry::is_swept(&e) {
+                        return Err(e).with_context(|| format!("load {ns}.{}", t.name()));
+                    }
+                    self.purge_unloadable(&system, ns, t, held).await?;
+                    tables += 1;
+                    continue;
+                }
             };
-            while_held(held, empty_table(&table, &ledger))
+            while_held(held, empty_table(&table, ledger))
                 .await
                 .with_context(|| format!("delete the files of {ns}.{}", t.name()))?;
+            let io = table.file_io();
+            let loc = table.metadata().location().trim_end_matches('/');
+            let at = crate::platform::located(loc, io.config().props());
+            let own = files_in(&at, io.config().props()).await?;
             // Never with purge: a catalog's purge reads the manifests, which are gone.
             if let Err(e) = while_held(held, self.catalog().drop_table(t)).await
                 && !matches!(self.catalog().table_exists(t).await, Ok(false))
@@ -584,10 +663,9 @@ impl Store {
             // One a rewrite left renamed aside shares its table's location: the last of them takes it.
             let base = |t: &TableIdent| t.name().split(OLD_TAG).next().map(str::to_string);
             if !listed[n + 1..].iter().any(|o| base(o) == base(t)) {
-                let loc = table.metadata().location().trim_end_matches('/');
-                if let Err(e) =
-                    while_held(held, table.file_io().delete_prefix(format!("{loc}/"))).await
-                {
+                let named = TableIdent::new(t.namespace().clone(), base(t).unwrap_or_default());
+                let rest = self.delete_dropped(io, loc, &at, &own, &named);
+                if let Err(e) = while_held(held, rest).await {
                     crate::metrics::PURGED_TABLE_METADATA_LEFT.inc();
                     let org = crate::cell::org_of_namespace(ns).unwrap_or(DEFAULT_ORG);
                     eprintln!(
@@ -600,10 +678,82 @@ impl Store {
             }
             tables += 1;
         }
-        while_held(held, self.catalog().drop_namespace(&ident))
-            .await
-            .with_context(|| format!("drop namespace {ns}"))?;
         Ok(tables)
+    }
+
+    /// Deletes what is left in the location `loc` (`at`, as it is listed) of a table that was dropped: the files `own`
+    /// it had just before, and what a write to it has put there since. Never those of a table made again there, as a
+    /// catalog may give it the same location: while `named` is in the catalog, only `own`; and a first metadata file
+    /// that isn't in `own` is of one being made.
+    async fn delete_dropped(
+        &self,
+        io: &iceberg::io::FileIO,
+        loc: &str,
+        at: &str,
+        own: &[String],
+        named: &TableIdent,
+    ) -> Result<()> {
+        // Listed first: a table writes its rows only once the catalog has it.
+        let left = files_in(at, io.config().props()).await?;
+        let again = self.catalog().table_exists(named).await?;
+        let goes = |p: &&String| {
+            let first = is_metadata(p) && p.starts_with("metadata/00000-");
+            own.contains(*p) || !again && !first
+        };
+        let paths: Vec<String> = (left.iter().filter(goes))
+            .map(|p| format!("{loc}/{p}"))
+            .collect();
+        io.delete_stream(futures::stream::iter(paths)).await?;
+        Ok(())
+    }
+
+    /// Deletes table `t` of `ns`, which the catalog lists and can't load as its metadata file is gone: whatever is in
+    /// its folder, then the table, which isn't loaded for it. Only as part of the delete of all of `ns`.
+    ///
+    /// The folder is the table's fixed place, its name in the namespace's folder ([`namespace_folder`]), and only where
+    /// the ledger's own location shows that this catalog puts a table there. Where it isn't known, nothing is deleted
+    /// and the table stays: an error that says so.
+    async fn purge_unloadable(
+        &self,
+        system: &crate::SystemStorage,
+        ns: &str,
+        t: &TableIdent,
+        held: &Store,
+    ) -> Result<()> {
+        let org = crate::cell::org_of_namespace(ns).unwrap_or(DEFAULT_ORG);
+        let at = table_folder(&system.ledger, ns, t.name()).with_context(|| {
+            format!(
+                "{ns}.{} can't be loaded, as its metadata file is gone, and where its other files are isn't known: \
+                 nothing of it was deleted",
+                t.name()
+            )
+        })?;
+        deletable(&at, &system.ledger)?;
+        // One a rewrite left renamed aside has its files where the table of its own name has them, which deletes them.
+        let base = t.name().split(OLD_TAG).next().unwrap_or_default();
+        let shared = base != t.name()
+            && (self.catalog())
+                .table_exists(&TableIdent::new(t.namespace().clone(), base.into()))
+                .await?;
+        let mut files = 0;
+        if !shared {
+            let io = self.table(SYSTEM_NS, LEDGER).await?.file_io().clone();
+            files = files_in(&at, &system.props).await?.len();
+            while_held(held, empty_folder(&io, &at, &at, &system.ledger, true))
+                .await
+                .with_context(|| format!("delete the files of {ns}.{}", t.name()))?;
+        }
+        if let Err(e) = while_held(held, self.catalog().drop_table(t)).await
+            && !matches!(self.catalog().table_exists(t).await, Ok(false))
+        {
+            return Err(e).with_context(|| format!("drop {ns}.{}", t.name()));
+        }
+        self.forget_cached(ns, t.name());
+        eprintln!(
+            "a purge in org {org} dropped 1 table it couldn't load, as its metadata file was gone, and the {files} files \
+             in its folder"
+        );
+        Ok(())
     }
 
     /// Deletes the files in namespace `ns`'s folder, where this catalog keeps one ([`namespace_folder`]), and lists it
@@ -1120,7 +1270,7 @@ impl Store {
         .await
     }
 
-    async fn load_fresh(&self, ident: &TableIdent) -> Result<iceberg::table::Table> {
+    pub(crate) async fn load_fresh(&self, ident: &TableIdent) -> Result<iceberg::table::Table> {
         crate::with_retries(|| async { Ok(self.catalog().load_table(ident).await?) })
             .await
             .with_context(|| format!("load {ident}"))
@@ -1667,13 +1817,12 @@ impl Store {
                     .all(|b| listed.contains(&b.manifest_path));
                 let part = digest_files(&committed, template.as_ref(), &merged).await?;
                 if !base_there || paths != expected || part != after {
-                    self.update_props(ident, &[], &[SWEEP_PROP.to_string()])
-                        .await?;
-                    anyhow::bail!(
+                    let why = format!(
                         "the rewritten {ident} holds {part} besides its base (base kept: {base_there}), not the {kept} \
                      read plus the {late_digest} carried over: its replaced snapshots and files were kept, so it can \
                      be rolled back to them"
                     );
+                    return Err(self.kept_replaced(ident, &rewrite_id, why).await);
                 }
             } else if compact {
                 let ours = committed.metadata().snapshots().find(|s| {
@@ -1697,12 +1846,11 @@ impl Store {
                 drop(batches);
                 if whole != after {
                     // Its files stay: the replaced snapshots keep theirs until someone looks.
-                    self.update_props(ident, &[], &[SWEEP_PROP.to_string()])
-                        .await?;
-                    anyhow::bail!(
+                    let why = format!(
                         "the rewritten {ident} holds {whole}, not the {kept} read plus the {late_digest} carried over: \
                      its replaced snapshots and files were kept, so it can be rolled back to them"
                     );
+                    return Err(self.kept_replaced(ident, &rewrite_id, why).await);
                 }
             }
             anyhow::Ok(Some((late_digest, late_dropped)))
@@ -2087,6 +2235,108 @@ impl Store {
         Ok(())
     }
 
+    /// Change the mark `key` of `ident` to what `to` makes of it as it is (None: not there), on the very state of the
+    /// table that was read. Properties alone carry no requirement: such a commit sent late takes off or puts back a mark
+    /// another server has changed since. So a snapshot is made with nothing new in it, in the same commit, and that is
+    /// accepted only on the snapshot read ([`Store::end_passes`]). A try whose answer was lost is read for: the mark as
+    /// wanted, it is done; else it is tried on the table as it is now, and once one lands no earlier one can.
+    async fn change_mark(
+        &self,
+        ident: &TableIdent,
+        key: &str,
+        to: impl Fn(Option<&str>) -> Option<String>,
+    ) -> Result<()> {
+        for attempt in 0u32.. {
+            self.check_fence()?;
+            let table = self.load_fresh(ident).await?;
+            let is = table.metadata().properties().get(key).map(String::as_str);
+            let wanted = to(is);
+            if wanted.as_deref() == is {
+                return Ok(());
+            }
+            let tx = Transaction::new(&table);
+            let tx = tx
+                .fast_append()
+                .with_check_duplicate(false)
+                .set_snapshot_properties(HashMap::from([(MARK_PROP.to_string(), key.to_string())]))
+                .apply(tx)?;
+            let action = tx.update_table_properties();
+            let action = match wanted {
+                Some(v) => action.set(key.into(), v),
+                None => action.remove(key.into()),
+            };
+            let catalog = self.catalog();
+            let pinned = crate::PinnedCatalog::of(&*catalog, table.clone());
+            let e = match action.apply(tx)?.commit(&pinned).await {
+                Ok(_) => return Ok(()),
+                Err(e) => anyhow::Error::from(e),
+            };
+            let again = crate::is_commit_conflict(&e)
+                || crate::is_transient(&e)
+                || crate::commit_state_unknown(&e);
+            if attempt >= 50 || !again {
+                return Err(e).with_context(|| format!("change {key} of {ident}"));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(
+                50 + (uuid::Uuid::new_v4().as_u128() % 100) as u64,
+            ))
+            .await;
+        }
+        unreachable!()
+    }
+
+    /// Take the sweep mark off `ident` where it names the sweep file `ours` says: a later rewrite's stays. Answers
+    /// whether it is off. On a catalog that takes no snapshot with nothing new in it it goes as a property alone. Where
+    /// that can't be found out now ([`Store::ends_rewrites`]) it stays for the next sweep, unless it `must` go: what it
+    /// says to delete is to be kept.
+    async fn swept(
+        &self,
+        ident: &TableIdent,
+        ours: impl Fn(&str) -> bool,
+        must: bool,
+    ) -> Result<bool> {
+        // The check's own table, which no other server writes to: the answer is what it is there to find.
+        let ends = match ident.name().starts_with(PROBE_PREFIX) {
+            true => Some(false),
+            false => self.ends_rewrites().await,
+        };
+        match ends {
+            Some(true) => {
+                let kept = |is: Option<&str>| is.filter(|is| !ours(is)).map(str::to_string);
+                self.change_mark(ident, SWEEP_PROP, kept).await?;
+            }
+            None if !must => {
+                eprintln!("memstore: the sweep mark of {ident} was left for the next sweep");
+                return Ok(false);
+            }
+            _ => {
+                let props = self.props_of(ident).await?;
+                if props.get(SWEEP_PROP).is_some_and(|s| ours(s)) {
+                    self.update_props(ident, &[], &[SWEEP_PROP.to_string()])
+                        .await?;
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// `why` the rewrite `id` of `ident` doesn't hold what it should, as an error: what it replaced is kept, its sweep
+    /// mark taken off so no sweep deletes that. Said in the log first, and again if the mark couldn't be.
+    async fn kept_replaced(&self, ident: &TableIdent, id: &str, why: String) -> anyhow::Error {
+        eprintln!("ALERT memstore: {why}");
+        match self.swept(ident, |s| s.contains(id), true).await {
+            Ok(_) => KeptReplaced(why).into(),
+            Err(e) => {
+                let left = format!(
+                    "{why}. BUT the mark {SWEEP_PROP} of {ident} is still there, and the next sweep deletes what was \
+                     replaced: remove it first ({e:#})"
+                );
+                eprintln!("ALERT memstore: {left}");
+                KeptReplaced(left).into()
+            }
+        }
+    }
+
     /// Set a pass's pending name `key` to `at`, only if the table still holds it: false (nothing set) once a sweep
     /// took the pass for dead.
     async fn refresh_pending(&self, ident: &TableIdent, key: &str, at: &str) -> Result<bool> {
@@ -2457,12 +2707,9 @@ impl Store {
             n += paths.len();
             delete_files(&io, paths.iter().map(String::as_str)).await?;
         }
-        let table = self.load_fresh(ident).await?;
-        if table.metadata().properties().get(SWEEP_PROP) == Some(&sweep) {
-            self.update_props(ident, &[], &[SWEEP_PROP.to_string()])
-                .await?;
+        if self.swept(ident, |s| s == sweep, false).await? {
+            let _ = io.delete(&sweep).await;
         }
-        let _ = io.delete(&sweep).await;
         Ok(n)
     }
 
@@ -2561,24 +2808,39 @@ impl Store {
             }
             let _ = table.file_io().delete_prefix(&loc).await;
         }
-        let ends = matches!(result, Ok(true));
-        self.dir
-            .ends_rewrites
-            .store(ends, std::sync::atomic::Ordering::Relaxed);
-        result.map_err(|(step, e)| busy_or_refused(step, e))
+        self.dir.ends_rewrites.lock().unwrap().0 = result.as_ref().ok().copied().flatten();
+        result
+            .map(|ends| ends == Some(true))
+            .map_err(|(step, e)| busy_or_refused(step, e))
     }
 
     /// Whether this server's last [`Store::check_rewrites`] found that the catalog can end a rewrite.
     fn can_end_rewrites(&self) -> bool {
-        self.dir
-            .ends_rewrites
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.dir.ends_rewrites.lock().unwrap().0 == Some(true)
+    }
+
+    /// Whether the catalog can end a rewrite, checked now where this server's last check didn't tell, or none was made
+    /// since it started. None: it can't be told now, and isn't asked again for [`ENDS_ASK_AGAIN`]: the check tries for
+    /// over a minute, for each table of a window. Boxed: the check rewrites a table itself.
+    fn ends_rewrites(&self) -> futures::future::BoxFuture<'_, Option<bool>> {
+        Box::pin(async move {
+            let (known, asked) = *self.dir.ends_rewrites.lock().unwrap();
+            if known.is_some() || asked.is_some_and(|at| at.elapsed() < ENDS_ASK_AGAIN) {
+                return known;
+            }
+            if let Err(e) = self.check_rewrites().await {
+                eprintln!("memstore: whether this catalog can end a rewrite wasn't told: {e:#}");
+            }
+            let mut ends = self.dir.ends_rewrites.lock().unwrap();
+            ends.1 = Some(std::time::Instant::now());
+            ends.0
+        })
     }
 
     async fn probe_rewrite(
         &self,
         ident: &TableIdent,
-    ) -> std::result::Result<bool, (&'static str, anyhow::Error)> {
+    ) -> std::result::Result<Option<bool>, (&'static str, anyhow::Error)> {
         fn at<E: Into<anyhow::Error>>(
             step: &'static str,
         ) -> impl Fn(E) -> (&'static str, anyhow::Error) {
@@ -2672,7 +2934,10 @@ impl Store {
             .purge_table(ident)
             .await
             .map_err(at("drop a table with purge"))?;
-        Ok(ends.is_ok())
+        Ok(match &ends {
+            Err(e) if crate::is_transient(e) => None,
+            e => Some(e.is_ok()),
+        })
     }
 
     /// Commits nothing new on `table`, the probe's as rewritten, reads it back, and commits the same again on the
@@ -2912,6 +3177,7 @@ impl Store {
         let (mut theirs_ids, mut others) = (HashSet::new(), HashSet::new());
         // The retired recurrence counts, which may name their sessions: gone whoever is forgotten.
         let mut counts = HashSet::new();
+        let mut suggested = HashSet::new();
         // Ids with a row only they may read, and ids with a row someone else may read too.
         let (mut sole, mut shared) = (HashSet::new(), HashSet::new());
         for b in &rows {
@@ -2936,8 +3202,22 @@ impl Store {
                 };
             }
         }
+        // What the dream suggested about their notes quotes them, under a source of its own.
+        for b in &rows {
+            let documents = optional_strings(b, "document");
+            let ids = strings(b, "episode_id").into_iter();
+            for ((id, source), document) in ids.zip(strings(b, "source")).zip(documents) {
+                if source == crate::NOTE_REVIEW_SOURCE
+                    && document.is_some_and(|d| d.starts_with(crate::NOTE_SUGGESTIONS))
+                {
+                    suggested.insert(id);
+                }
+            }
+        }
+        let suggested = self.suggested_to(ns, suggested, &theirs).await?;
         // Theirs alone in every row: gone whoever wrote it.
         let sole: HashSet<String> = sole.difference(&shared).cloned().collect();
+        counts.extend(suggested);
         let theirs = theirs_ids;
         if theirs.is_empty() && sole.is_empty() && counts.is_empty() {
             return Ok(Forgotten {
@@ -2961,6 +3241,33 @@ impl Store {
         out.feedback += voted;
         out.quotes += sentences;
         Ok(out)
+    }
+
+    /// Those of `suggestions` ([`crate::NOTE_SUGGESTIONS`]) made to one of `readers`, as each one's text says. One with no
+    /// text left names no one, and quotes nothing.
+    async fn suggested_to(
+        &self,
+        ns: &str,
+        suggestions: HashSet<String>,
+        readers: &[String],
+    ) -> Result<HashSet<String>> {
+        use futures::{StreamExt, TryStreamExt};
+        if suggestions.is_empty() {
+            return Ok(suggestions);
+        }
+        let scope = crate::Scope::of_namespace(ns).context("not a memory's namespace")?;
+        let scope = &scope;
+        let read = suggestions.into_iter().map(|id| async move {
+            let body = self.stored_body(scope, &id).await?;
+            let body = body.and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+            let whose = body.and_then(|b| b["audience"].as_str().map(String::from));
+            anyhow::Ok(whose.filter(|w| readers.contains(w)).map(|_| id))
+        });
+        let found: Vec<Option<String>> = futures::stream::iter(read)
+            .buffer_unordered(16)
+            .try_collect()
+            .await?;
+        Ok(found.into_iter().flatten().collect())
     }
 
     /// Every governance row of `ns` as (commit id, body), or none when the scope predates the table.
@@ -3069,6 +3376,7 @@ impl Store {
     /// ([`Store::purgeable_in`], an [`Erasure`]), with a grace and inside its compactions.
     pub async fn purge_retracted_in(&self, ns: &str) -> Result<Forgotten> {
         self.sweep_rewrites(ns).await?;
+        let unfinished = self.unfinished_in(ns).await?;
         let Picked {
             gone,
             sessions,
@@ -3086,6 +3394,7 @@ impl Store {
             .await?;
         let nothing = gone.is_empty() && facts.is_empty() && sessions.is_empty() && !unwritten;
         if nothing && forgot.is_empty() {
+            crate::platform::clear_unfinished(&unfinished)?;
             // An earlier purge's rows went and its indexes didn't.
             dropping::finish_one(self, ns).await.map_err(left)?;
             return Ok(waiting);
@@ -3255,21 +3564,10 @@ impl Store {
         again.retain(|id| !left.contains(id));
         gone.retain(|id| !left.contains(id));
         // A person's profile version that names any of them goes with them (its lines hold their notes' words), as
-        // does one an earlier purge should have taken and didn't finish.
-        gone.extend(self.profiles_naming(ns, &episodes, &gone).await?);
-        for id in episodes.iter().flat_map(crate::session_markers) {
-            gone.remove(id);
-        }
-        // Only those still stored: a purge run again finds the rest of what it left, nothing more.
-        let stored: HashSet<String> = episodes
-            .iter()
-            .flat_map(|b| strings(b, "episode_id"))
-            .filter(|id| gone.contains(id))
-            .collect();
-        gone.retain(|id| !stored.contains(id) && !left.contains(id));
-        let unwritten = self.logged_citing(ns, &gone).await?;
-        again.retain(|id| stored.contains(id));
+        // does one an earlier purge should have taken and didn't finish. So does one naming what its author forgot, whose
+        // row stays when its text goes: by this purge or, by what the row says, an earlier one.
         let mut forgot = forgotten::Due::default();
+        let mut named = gone.clone();
         if crate::settings::PURGE_FORGOTTEN.get() {
             forgot = self
                 .forgotten_due(
@@ -3282,9 +3580,35 @@ impl Store {
                     cutoff,
                 )
                 .await?;
-            due.extend(forgot.waiting.iter().map(|(id, at)| (id.clone(), *at)));
-            left.extend(forgot.waiting.keys().cloned());
+            named.extend(forgot.emptied.keys().cloned());
+            // One saved again since is its author's again, beside that row.
+            let (mut erased, mut live) = (HashSet::new(), HashSet::new());
+            for b in &episodes {
+                let done: HashSet<usize> = forgotten::erased(b).collect();
+                for (i, id) in strings(b, "episode_id").into_iter().enumerate() {
+                    match done.contains(&i) {
+                        true => erased.insert(id),
+                        false => live.insert(id),
+                    };
+                }
+            }
+            named.extend(erased.into_iter().filter(|id| !live.contains(id)));
         }
+        gone.extend(self.profiles_naming(ns, &episodes, &named).await?);
+        for id in episodes.iter().flat_map(crate::session_markers) {
+            gone.remove(id);
+        }
+        // Only those still stored: a purge run again finds the rest of what it left, nothing more.
+        let stored: HashSet<String> = episodes
+            .iter()
+            .flat_map(|b| strings(b, "episode_id"))
+            .filter(|id| gone.contains(id))
+            .collect();
+        gone.retain(|id| !stored.contains(id) && !left.contains(id));
+        let unwritten = self.logged_citing(ns, &gone).await?;
+        again.retain(|id| stored.contains(id));
+        due.extend(forgot.waiting.iter().map(|(id, at)| (id.clone(), *at)));
+        left.extend(forgot.waiting.keys().cloned());
         Ok(Picked {
             gone: stored,
             sessions,
@@ -3366,6 +3690,9 @@ impl Store {
                 }
                 let of = crate::conversation_of(apps[i].as_deref(), of[i].as_deref(), &id);
                 let whole = of.and_then(|c| crate::forgotten_as(&forgotten, &c, &asker));
+                // Or deleted by its own id, whatever conversation it ran in.
+                let deleted = crate::deleted_session(&id);
+                let whole = whole.or_else(|| crate::forgotten_as(&forgotten, &deleted, &asker));
                 let Some((app, _)) = whole.and_then(|of| of.rsplit_once('/')) else {
                     continue;
                 };
@@ -3666,7 +3993,7 @@ impl Store {
     /// still written again in the last keeps its rows, for the next purge to find, and the answer is
     /// [`WrittenAgain`]. Those of [`Erasure::released`]
     /// are new records then, and stay.
-    async fn erase_in(
+    pub(crate) async fn erase_in(
         &self,
         ns: &str,
         mut erasure: Erasure<'_>,
@@ -3676,6 +4003,7 @@ impl Store {
         let mut counts = Forgotten::default();
         let mut episodes = erasure.gone.len();
         let mut index_left = None;
+        let unfinished = self.unfinished_in(ns).await?;
         for pass in 1.. {
             for name in ERASED_TABLES {
                 let done = self
@@ -3708,6 +4036,13 @@ impl Store {
             };
             rows.retain(|id, _| !released.contains(id));
             again.extend(rows.keys().cloned());
+            // Another commit's by now: it is left to it, whole.
+            if let Some(by) = &erasure.written_by {
+                again.retain(|id| {
+                    rows.get(id)
+                        .is_none_or(|of| of.iter().all(|c| by.contains(c)))
+                });
+            }
             if again.is_empty() {
                 break;
             }
@@ -3725,8 +4060,30 @@ impl Store {
         if let Some(e) = index_left {
             return Err(Unfinished::and_left(e, counts.left_for_later));
         }
+        crate::platform::clear_unfinished(&unfinished)?;
         counts.episodes = episodes;
         Ok(counts)
+    }
+
+    /// The folders a write that never finished leaves its bytes in, beside the files of `ns`
+    /// ([`crate::platform::clear_unfinished`]). Asked before a purge looks at anything: it clears them last, and may read no
+    /// table after its last look for what was written again.
+    async fn unfinished_in(&self, ns: &str) -> Result<Vec<std::path::PathBuf>> {
+        let mut dirs = vec![];
+        // Held here: no more is asked of a catalog whose files are in an object store.
+        let ledger = self.table(SYSTEM_NS, LEDGER).await?;
+        if crate::platform::unfinished_beside(&ledger).is_none() {
+            return Ok(dirs);
+        }
+        for name in ERASED_TABLES {
+            let ident = TableIdent::new(NamespaceIdent::new(ns.into()), name.into());
+            if self.catalog().table_exists(&ident).await? {
+                dirs.extend(crate::platform::unfinished_beside(
+                    &self.table(ns, name).await?,
+                ));
+            }
+        }
+        Ok(dirs)
     }
 
     /// The rows of the episodes table of `ns` that `erasure` takes, by episode: the commits that wrote them.
@@ -3757,7 +4114,7 @@ impl Store {
     }
 
     /// Those of `commits` the ledger holds now.
-    async fn landed(&self, commits: &HashSet<String>) -> Result<HashSet<String>> {
+    pub(crate) async fn landed(&self, commits: &HashSet<String>) -> Result<HashSet<String>> {
         if commits.is_empty() {
             return Ok(HashSet::new());
         }
@@ -4564,6 +4921,8 @@ pub struct Erasure<'a> {
     /// The review proposals citing a gone episode, read when the governance table is rewritten: they go, with
     /// the decisions on them.
     gone_proposals: HashSet<String>,
+    /// Where only what these commits wrote is to go ([`Erasure::written_by`]).
+    written_by: Option<HashSet<String>>,
     /// The commits of the rows it takes of the episodes table, read before the first table is rewritten: only rows of
     /// these go.
     seen: Option<HashSet<String>>,
@@ -4613,6 +4972,7 @@ impl<'a> Erasure<'a> {
             there: HashMap::new(),
             gone_answers: HashMap::new(),
             gone_proposals: HashSet::new(),
+            written_by: None,
             seen: None,
             pending: HashMap::new(),
             kept: HashSet::new(),
@@ -4635,6 +4995,7 @@ impl<'a> Erasure<'a> {
         again.retain(|id| !self.emptied.contains_key(id));
         Erasure {
             rows: self.rows,
+            written_by: self.written_by.clone(),
             index_wait: self.index_wait,
             ..Erasure::of(again)
         }
@@ -4704,6 +5065,12 @@ impl<'a> Erasure<'a> {
             rows: Some(rows),
             ..Erasure::of(gone)
         }
+    }
+
+    /// The episodes were these `commits`' alone: one another commit writes meanwhile is let go, not taken by a pass more.
+    pub(crate) fn written_by(mut self, commits: HashSet<String>) -> Self {
+        self.written_by = Some(commits);
+        self
     }
 
     /// And the facts `facts` names, whatever they cite.
@@ -5404,6 +5771,18 @@ fn namespace_folder(ledger: &str, ns: &str) -> Option<String> {
         .then(|| format!("{}/{before}{ns}{after}", parts[..at - 1].join("/")))
 }
 
+/// The folder of table `name` of namespace `ns`, where this catalog gives a table one it can be told by: its name, in
+/// the namespace's folder. None where the ledger's location has a part of the catalog's own after its name, as then
+/// every table's has, and for a name that is no single folder's.
+fn table_folder(ledger: &str, ns: &str, name: &str) -> Option<String> {
+    let folder = namespace_folder(ledger, ns)?;
+    let own = name.split(OLD_TAG).next()?;
+    (ledger.trim_end_matches('/').rsplit('/').next() == Some(LEDGER)
+        && !matches!(own, "" | "." | "..")
+        && !own.contains(['/', '\\']))
+    .then(|| format!("{folder}/{own}"))
+}
+
 /// Refuses a location that no single table or namespace can have, before anything under it is deleted: a store's root
 /// or a bucket, one with a relative part, and one the ledger is in.
 /// No test covers the root and bucket cases: check a change to them by hand.
@@ -5463,17 +5842,59 @@ fn is_metadata(path: &str) -> bool {
 /// an error unless nothing else is left. Refused, deleting nothing, where another table is in there.
 async fn empty_table(table: &iceberg::table::Table, ledger: &str) -> Result<()> {
     let io = table.file_io();
-    let props = io.config().props();
     let loc = table.metadata().location().trim_end_matches('/');
-    let at = crate::platform::located(loc, props);
-    deletable(&at, ledger)?;
-    let mut found = entries_in(&at, "/", false, props).await?;
+    let at = crate::platform::located(loc, io.config().props());
+    empty_folder(io, loc, &at, ledger, false).await
+}
+
+/// How long a delete goes on emptying a table that is still written to: an append to a table whose files are gone gives
+/// up after about 2 seconds ([`crate::retry::FILES_GONE`]).
+const EMPTY_FOR: std::time::Duration = std::time::Duration::from_secs(4);
+/// And how long it waits before it empties it again.
+const EMPTY_AGAIN: std::time::Duration = std::time::Duration::from_millis(250);
+/// How often a delete goes over a namespace's tables, as some are made again, before it says it isn't finished.
+const PURGE_ROUNDS: usize = 5;
+
+/// [`empty_table`], by the table's location: `loc` as its files are deleted, `at` as they are listed. With `all`, its
+/// metadata files too. Again for [`EMPTY_FOR`] while something is left.
+async fn empty_folder(
+    io: &iceberg::io::FileIO,
+    loc: &str,
+    at: &str,
+    ledger: &str,
+    all: bool,
+) -> Result<()> {
+    let began = std::time::Instant::now();
+    loop {
+        let left = empty_once(io, loc, at, ledger, all).await?;
+        if left == 0 {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            began.elapsed() < EMPTY_FOR,
+            "{loc} still holds {left} files"
+        );
+        tokio::time::sleep(EMPTY_AGAIN).await;
+    }
+}
+
+/// One pass of [`empty_folder`]: how many files it finds left.
+async fn empty_once(
+    io: &iceberg::io::FileIO,
+    loc: &str,
+    at: &str,
+    ledger: &str,
+    all: bool,
+) -> Result<usize> {
+    let props = io.config().props();
+    deletable(at, ledger)?;
+    let mut found = entries_in(at, "/", false, props).await?;
     for dir in found.iter().filter(|p| p.ends_with('/')) {
         // The table's own, by the names the engine and Iceberg give them.
         if ["data/", "bodies/", "metadata/", "readers/", "stats/"].contains(&dir.as_str()) {
             continue;
         }
-        let inside = entries_in(&at, dir, true, props).await?;
+        let inside = entries_in(at, dir, true, props).await?;
         anyhow::ensure!(
             !inside.iter().any(|p| p.contains(".metadata.json")),
             "another table is in {loc}/{dir}: nothing there was deleted"
@@ -5487,17 +5908,71 @@ async fn empty_table(table: &iceberg::table::Table, ledger: &str) -> Result<()> 
             false => io.delete(format!("{loc}/{p}")).await?,
         }
     }
-    let rest = entries_in(&at, "metadata/", true, props).await?;
+    let rest = entries_in(at, "metadata/", true, props).await?;
     let paths: Vec<String> = rest
         .iter()
-        .filter(|p| !p.ends_with('/') && !is_metadata(p))
+        .filter(|p| !p.ends_with('/') && (all || !is_metadata(p)))
         .map(|p| format!("{loc}/{p}"))
         .collect();
     io.delete_stream(futures::stream::iter(paths)).await?;
-    let mut left = files_in(&at, props).await?;
-    left.retain(|p| !is_metadata(p));
-    anyhow::ensure!(left.is_empty(), "{loc} still holds {} files", left.len());
-    Ok(())
+    let left = files_in(at, props).await?;
+    Ok(left.iter().filter(|p| all || !is_metadata(p)).count())
+}
+
+/// Whether the tables of a namespace one write needs may be made, by the directory: one check just before the first that
+/// is missing is made, and one once they are.
+///
+/// Not for an org or a team that was deleted: a write that began before would make its tables again, after its delete
+/// has gone over them. A name the directory doesn't know, as a local memory's or a person's own, is made as asked. What
+/// is made between the two checks stays, empty, until the delete is asked again or the name is taken again.
+#[derive(Default)]
+pub(crate) struct Making {
+    checked: tokio::sync::OnceCell<()>,
+}
+
+impl Making {
+    pub(crate) async fn begins(&self, store: &Store, ns: &str) -> Result<()> {
+        (self.checked)
+            .get_or_try_init(|| may_make(store, ns))
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn ended(&self, store: &Store, ns: &str) -> Result<()> {
+        match self.checked.initialized() {
+            true => may_make(store, ns).await,
+            false => Ok(()),
+        }
+    }
+}
+
+/// Whether `dir` says the org or the team whose namespace `ns` is was deleted, its memory too or about to be, and has
+/// none of its name now.
+pub(crate) fn is_deleted(dir: &Directory, ns: &str) -> bool {
+    let Some(org) = crate::cell::org_of_namespace(ns) else {
+        return false;
+    };
+    let team = ns.split_once("__team_").map(|(_, t)| t);
+    match (dir.orgs.get(org), team) {
+        (None, _) => dir.purging.contains(org) || dir.purged.contains(org),
+        (Some(o), Some(t)) => {
+            !o.teams.contains_key(t) && (o.team_is_purged(t) || o.purge_of(t).is_some())
+        }
+        (Some(_), None) => false,
+    }
+}
+
+async fn may_make(store: &Store, ns: &str) -> Result<()> {
+    if crate::cell::org_of_namespace(ns).is_none_or(|o| o == DEFAULT_ORG) {
+        return Ok(());
+    }
+    let dir = Box::pin(Directory::fresh(store))
+        .await
+        .map_err(|e| crate::retry::heard(e.context(crate::retry::NOT_CHECKED)))?;
+    match is_deleted(&dir, ns) {
+        true => Err(crate::retry::heard(anyhow::anyhow!(crate::retry::DELETED))),
+        false => Ok(()),
+    }
 }
 
 /// Delete every file `table`'s metadata references (its data files, manifests, manifest lists and metadata
@@ -5940,12 +6415,21 @@ pub async fn purge_memory(
     store: &Store,
     org: &str,
 ) -> Result<(usize, usize, Option<anyhow::Error>)> {
+    purge_memory_of(store, org, false).await
+}
+
+/// [`purge_memory`]; `live`, of an org that stays ([`Store::purge_namespace_of`]).
+async fn purge_memory_of(
+    store: &Store,
+    org: &str,
+    live: bool,
+) -> Result<(usize, usize, Option<anyhow::Error>)> {
     anyhow::ensure!(org != DEFAULT_ORG, "the default org can't be deleted");
     let mut tables = 0;
     let mut stopped = Ok(());
     let namespaces = store.org_namespaces(org).await?;
     for ns in &namespaces {
-        match store.purge_namespace(ns).await {
+        match store.purge_namespace_of(ns, live).await {
             Ok(n) => tables += n,
             Err(e) => stopped = first_error(stopped, ns, e),
         }
@@ -6045,17 +6529,37 @@ fn delete_row(actor: &str, org: Option<&str>, incarnation: Option<i64>) -> crate
     }
 }
 
+/// How a [`clear_org`] ended.
+pub struct Clear {
+    /// Whether it began: its `org.cleared` is in the directory's log, or may be, as the store didn't say. One that
+    /// didn't changed nothing.
+    pub begun: bool,
+    pub done: Result<Value>,
+}
+
 /// `clear_org`: empty `org`'s memory and keep the org. Every namespace of it and its teams goes with its search
 /// indexes, and its ledger rows with it: every episode, fact, session, note, piece of advice and lesson. Its members,
 /// teams, keys and settings stay in the directory, so the same people sign in to an empty memory (a rehearsal org
 /// cleared between runs, a trial org started over). The operator's alone, with the org's name in `confirm`, as a
-/// delete is. For an org nobody is using while it runs: what is written to it meanwhile may outlive the clear.
+/// delete is. For an org nobody is using while it runs: what is written to it meanwhile may outlive the clear, and may
+/// go with it, also where its sender was told that it was saved.
 /// Recorded in the org's audit. Run again, it clears what is there then.
-pub async fn clear_org(
+///
+/// One at a time, and never beside a delete of the org or a late write being taken back ([`Store::take_late`]): it
+/// waits its turn as a delete does ([`finish_org_delete`]). An org deleted meanwhile, or made again under the name,
+/// is not cleared.
+pub async fn clear_org(store: &Store, actor: &Actor, org: &str, confirm: Option<&str>) -> Clear {
+    let mut begun = false;
+    let done = clear_in_turn(store, actor, org, confirm, &mut begun).await;
+    Clear { begun, done }
+}
+
+async fn clear_in_turn(
     store: &Store,
     actor: &Actor,
     org: &str,
     confirm: Option<&str>,
+    begun: &mut bool,
 ) -> Result<Value> {
     if !actor.superuser {
         return Err(refused(format!(
@@ -6077,28 +6581,71 @@ pub async fn clear_org(
     }
     // Another cell's org: refused here, never cleared halfway from a server that doesn't hold it.
     crate::cell::check_org(org)?;
-    let dir = Directory::load(store).await?;
+    // As it is now: by an older copy, an org made again before this was asked would look made again since.
+    let dir = Directory::fresh(store).await?;
     let Some(entry) = dir.orgs.get(org) else {
         return Err(refused(format!("no org {org}")));
     };
-    let teams: Vec<String> = entry.teams.keys().cloned().collect();
+    let made = entry.created_at;
     // Before anything changes: a catalog that can't rewrite the ledger would leave the clear halfway.
     store.check_rewrites().await?;
+    let deadline = chrono::Utc::now() + crate::team_purge::ASKED_WAIT;
+    let turn = match Turn::acquire(store, &format!("purge:{}", Scope::org(org)?), deadline).await {
+        Ok(t) => Some(t),
+        Err(e) if e.is::<Unavailable>() => None,
+        Err(e) if e.is::<Fenced>() => return Err(e),
+        Err(e) => {
+            return Err(e.context(Busy(format!(
+                "the memory of org {org} is being deleted or cleared by another request: nothing cleared, try again \
+                 in a minute"
+            ))));
+        }
+    };
+    let held = turn
+        .as_ref()
+        .map_or_else(|| store.clone(), |t| t.store(store));
+    let done = clear_held(&held, actor, org, made, begun).await;
+    if let Some(t) = turn {
+        t.finish().await;
+    }
+    done
+}
+
+/// [`clear_org`], its turn taken, of the org of this name made at `made`.
+async fn clear_held(
+    store: &Store,
+    actor: &Actor,
+    org: &str,
+    made: i64,
+    begun: &mut bool,
+) -> Result<Value> {
     // First, in the directory: from now on nothing asked or written before it is the org's, so a slow writer that
     // read it before the purge (a keep, a note's facts, a session held on a server) writes none of it after.
     let me = actor.user.clone();
-    store
-        .append_directory_with(|dir| match dir.orgs.contains_key(org) {
-            // A new op: written at the version an engine from before it stops at, rather than skipping it.
-            true => {
+    let teams = std::sync::Mutex::new(None);
+    let said = store
+        .append_directory_with(|dir| match dir.orgs.get(org) {
+            Some(o) if o.created_at == made => {
+                *teams.lock().unwrap() = Some(o.teams.keys().cloned().collect::<Vec<_>>());
+                // A new op: written at the version an engine from before it stops at, rather than skipping it.
                 let mut e = Event::new(&me, "org.cleared", org);
                 e.version = crate::people::directory::OPS_VERSION;
                 Ok(vec![e])
             }
-            false => Err(refused(format!("no org {org}"))),
+            Some(_) => Err(refused(format!(
+                "org {org} was deleted and made again while the clear waited: nothing cleared"
+            ))),
+            None => Err(refused(format!("no org {org}"))),
         })
-        .await?;
-    let purged = purge_memory(store, org).await;
+        .await;
+    let teams = teams.into_inner().unwrap();
+    *begun = match &said {
+        Ok(_) => true,
+        Err(e) => teams.is_some() && crate::may_have_landed(e),
+    };
+    said?;
+    let teams = teams.unwrap_or_default();
+    let purged = purge_memory_of(store, org, true).await;
     let row = delete_row(&actor.user, Some(org), None);
     let what = format!("clear org {org}");
     let (namespaces, tables, left) = unfinished(store, row.clone(), &what, purged).await?;
@@ -6622,6 +7169,7 @@ impl At {
         let again = "Run it again: that is safe, and finishes it";
         let known = e.is::<crate::people::directory::Refused>()
             || e.is::<WrittenAgain>()
+            || e.is::<OrgGone>()
             || e.is::<Unfinished>()
             || crate::cell::is_other_cell(&e);
         let why = match self {
@@ -6655,6 +7203,33 @@ impl std::fmt::Display for ForgetStopped {
 
 impl std::error::Error for ForgetStopped {}
 
+/// A person's forget that stopped as its org was deleted, or made again, while it ran: the new org is another one.
+#[derive(Debug)]
+pub struct OrgGone {
+    org: String,
+    user: String,
+}
+
+impl OrgGone {
+    /// The answer to it.
+    pub fn answer(&self) -> Value {
+        json!({"error": self.to_string(), "code": "org_gone", "finished": false})
+    }
+}
+
+impl std::fmt::Display for OrgGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (org, user) = (&self.org, &self.user);
+        write!(
+            f,
+            "org {org} was deleted, or made again, while {user} was being forgotten there, so this forget stopped. What \
+             they wrote in the deleted org goes with its delete"
+        )
+    }
+}
+
+impl std::error::Error for OrgGone {}
+
 async fn forget_steps(
     store: &Store,
     actor: &Actor,
@@ -6675,7 +7250,8 @@ async fn forget_steps(
             "{user} can't forget themselves (an admin key or another admin can)"
         )));
     }
-    let dir = Directory::load(store).await?;
+    // As the catalog has it now: the orgs it lists, or the one named, may have been made on another server just before.
+    let dir = Directory::fresh(store).await?;
     let orgs: Vec<String> = match org {
         Some(o) => vec![o.to_string()],
         None if actor.superuser => dir.orgs.keys().cloned().collect(),
@@ -6746,14 +7322,28 @@ async fn forget_steps(
         // demoted after the removal deletes nothing more and leaves no tombstone. What is left is safe (the
         // person is out of the org, nothing of theirs is half-deleted in a scope: each scope's forget is whole)
         // and the forget can be run again by someone who may.
-        let still = |dir: &Directory| {
+        let began = removal.first().map_or(0, |e| e.at);
+        // False once another run of this forget came to its end: they may be back by now, and nothing is left for this one.
+        let still = |dir: &Directory| -> Result<bool> {
+            let Some(now) = dir.orgs.get(o).filter(|o| o.created_at < began) else {
+                return Err(OrgGone {
+                    org: o.clone(),
+                    user: user.clone(),
+                }
+                .into());
+            };
+            if now.forgot.get(&user).is_some_and(|f| f.ended) {
+                return Ok(false);
+            }
             may_manage(dir, actor, o, &format!("forget {user}")).map_err(|e| {
                 refused(format!(
                     "{e:#}: {user} is out of org {o}, but what they wrote there is not all deleted yet; \
                      an admin of {o} can run the forget again to finish it"
                 ))
-            })
+            })?;
+            Ok(true)
         };
+        let by_another = format!("another run of the forget of {user} in {o} finished it");
         let mut total = Forgotten::default();
         // A platform's user: what it ingested for them alone is theirs too.
         let sole_reader = actor.via.platform.is_some();
@@ -6761,8 +7351,12 @@ async fn forget_steps(
         // revoked before (they left earlier, or this forget is run again), are in the directory's log alone.
         let copies = crate::otel_spans::own_copies(&store.directory_events().await?, o, &user);
         let mut stopped = Ok(());
+        let mut over = false;
         for ns in store.org_namespaces(o).await? {
-            still(&Directory::fresh(store).await?)?;
+            over = !still(&Directory::fresh(store).await?)?;
+            if over {
+                break;
+            }
             match store.forget_in_with(&ns, &user, sole_reader, &copies).await {
                 Ok(n) => total.add(&n),
                 Err(e) => {
@@ -6774,6 +7368,12 @@ async fn forget_steps(
             if let Err(e) = dropping::finish_one(store, &ns).await {
                 stopped = first_error(stopped, &ns, e);
             }
+        }
+        if over || !still(&Directory::fresh(store).await?)? {
+            *at = At::Between;
+            changes.push(by_another);
+            counts.insert(o.clone(), total);
+            continue;
         }
         let row = delete_row(&actor.user, Some(o), dir.orgs.get(o).map(|o| o.created_at));
         // An index left to the next index round holds nothing else back: the person is forgotten all the same. Records
@@ -6799,7 +7399,9 @@ async fn forget_steps(
         let detail = serde_json::to_string(&total)?;
         let tomb = store
             .append_directory_with(|dir| {
-                still(dir)?;
+                if !still(dir)? {
+                    return Ok(vec![]);
+                }
                 Ok(vec![
                     Event::new(&me, "member.forget", o)
                         .user(&user)
@@ -6808,7 +7410,10 @@ async fn forget_steps(
             })
             .await?;
         *at = At::Between;
-        changes.extend(tomb.iter().map(|e| e.describe()));
+        match tomb.is_empty() {
+            true => changes.push(by_another),
+            false => changes.extend(tomb.iter().map(|e| e.describe())),
+        }
         counts.insert(o.clone(), total);
     }
     left?;
@@ -6895,7 +7500,8 @@ pub async fn forget_sources(
     if crate::check_name("org", org).is_err() {
         return Err(Invalid(format!("invalid org name {org:?}")).into());
     }
-    let dir = Directory::load(store).await?;
+    // As the catalog has it now: what goes can't be brought back.
+    let dir = Directory::fresh(store).await?;
     may_manage(&dir, actor, org, "delete sources")?;
     let known = dir.orgs.get(org);
     if org != DEFAULT_ORG && known.is_none() {

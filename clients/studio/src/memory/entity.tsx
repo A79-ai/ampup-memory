@@ -597,7 +597,7 @@ const DREAM_SHOWN = 20;
 
 /**
  * What the dream decided about this entity (an ending, a link, a name), each with Undo, or Apply and Dismiss while
- * it waits: Review's own card. An org admin's, as the decisions are; nothing for anyone else, from a server without
+ * it waits: Review's own card. The whole org's for an admin, a member's own for them; nothing from a server without
  * them, or where none touches it.
  */
 export function DreamDecisions({
@@ -618,10 +618,9 @@ export function DreamDecisions({
 }) {
   const [list, setList] = useState<{ decisions: DreamDecision[]; total: number } | null>(null);
   useEffect(() => {
-    if (!admin) return;
     let live = true;
     setList(null);
-    review.dream(sel, { entity, limit: DREAM_SHOWN }).then(
+    review.dream(sel, { view: admin ? "org" : "mine", entity, limit: DREAM_SHOWN }).then(
       (r) => {
         // A server before the `entity` filter answers every decision: keep those touching this one.
         const decisions = r.decisions.filter((d) => d.facts.some((f) => f.entity === entity));
@@ -633,13 +632,13 @@ export function DreamDecisions({
       live = false;
     };
   }, [admin, entity, sel]);
-  if (!admin || !list?.decisions.length) return null;
+  if (!list?.decisions.length) return null;
   return (
     <>
       <div className="h-section">
         <Icon name="moon" size={14} /> What the dream decided{" "}
         <span className="count">{list.total}</span>
-        <a className="link en-head-link" href="#/review?tab=done">
+        <a className="link en-head-link" href="#/review?tab=dream&dream=applied">
           {list.total > list.decisions.length ? `All ${list.total} in Review` : "Open in Review"}
         </a>
       </div>

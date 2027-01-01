@@ -21,7 +21,7 @@
 //! - **Never in the way.** A failed read or write is logged once and costs a model call, never the call itself.
 //!
 //! The location is a directory or an object-store URI (`gs://`, `s3://`, `file://`), reached as the embedding cache
-//! reaches its own ([`crate::search::embed_cache::operator`]). `off` turns it off. Unset, the commands that build a
+//! reaches its own ([`crate::whole_files::Folder`]). `off` turns it off. Unset, the commands that build a
 //! memory (`compile`, `backfill`, `extract`, `advice`, `load`) and `serve --local` keep it in
 //! `~/.cache/memstore/model-calls` ([`default_to`]), and any other process (a server serving people) keeps none:
 //! an answer to a live question isn't replayed unless its operator names a location.
@@ -76,12 +76,12 @@ static CACHE: LazyLock<Option<Cache>> = LazyLock::new(|| {
     if location.eq_ignore_ascii_case("off") {
         return None;
     }
-    match crate::search::embed_cache::operator(&location) {
-        Ok(op) => {
+    match crate::whole_files::Folder::open(&location) {
+        Ok(files) => {
             let location = format!("{}/{RECIPE}", location.trim_end_matches('/'));
             eprintln!("model-call cache: {location}");
             Some(Cache {
-                op,
+                files,
                 location,
                 warned_read: AtomicBool::new(false),
                 warned_write: AtomicBool::new(false),
@@ -110,7 +110,7 @@ pub fn counts() -> (u64, u64) {
 }
 
 struct Cache {
-    op: opendal::Operator,
+    files: crate::whole_files::Folder,
     location: String,
     warned_read: AtomicBool,
     warned_write: AtomicBool,
@@ -144,7 +144,7 @@ pub(crate) fn key(backend: &str, model: &str, body: &str) -> Option<Key> {
 /// The reply kept for `key`, if any.
 pub(crate) async fn get(key: &Key) -> Option<String> {
     let c = CACHE.as_ref()?;
-    match c.op.read(&key.0).await {
+    match c.files.op.read(&key.0).await {
         Ok(b) => match String::from_utf8(b.to_vec()) {
             Ok(s) => Some(s),
             Err(_) => {
@@ -187,18 +187,6 @@ impl Cache {
     }
 
     async fn write(&self, path: &str, b: Vec<u8>, replace: bool) -> Result<()> {
-        use anyhow::Context;
-        let w = self.op.write_with(path, b);
-        let r = if !replace && self.op.info().full_capability().write_with_if_not_exists {
-            w.if_not_exists(true).await
-        } else {
-            w.await
-        };
-        match r {
-            Err(e) if e.kind() != opendal::ErrorKind::ConditionNotMatch => {
-                Err(e).context(format!("write {path}"))
-            }
-            _ => Ok(()),
-        }
+        self.files.put(path, b, replace).await
     }
 }

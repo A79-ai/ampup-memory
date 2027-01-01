@@ -7,6 +7,7 @@ export function Modal({
   sub,
   onClose,
   onBack,
+  actions,
   footer,
   children,
 }: {
@@ -14,6 +15,8 @@ export function Modal({
   sub?: React.ReactNode;
   onClose: () => void;
   onBack?: () => void;
+  /** Beside the close button. */
+  actions?: React.ReactNode;
   footer?: React.ReactNode;
   children: React.ReactNode;
 }) {
@@ -45,6 +48,7 @@ export function Modal({
             <h3>{title}</h3>
             {sub && <div className="muted">{sub}</div>}
           </div>
+          {actions}
           <button
             type="button"
             className="rs-icon-btn"

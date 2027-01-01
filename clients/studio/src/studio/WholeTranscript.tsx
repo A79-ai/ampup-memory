@@ -1,8 +1,9 @@
 // A session's whole transcript on its trace's page, in place of the short record its end kept: `/admin {op:
 // "conversation", full: true}`, a page of its text at a time. The server decides who may read it (its author, and the
 // org's admins where the org lets them) and audits each read, so it is asked for when a person opens it, never with
-// the page. Its steps are its own: the page's step links, timeline and advice count the short record's.
-import { useEffect, useMemo, useRef, useState } from "react";
+// the page. Its steps are its own: the page's step links, timeline and advice count the short record's. `member` reads
+// another session of the chain its work was carried along (`Chain.tsx`) in its place, as the same reader.
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { call } from "../memory/api";
 import type { Selection } from "../memory/types";
 import { errorText } from "../transport";
@@ -27,6 +28,8 @@ export function WholeTranscript({
   id,
   person,
   at,
+  member,
+  split,
 }: {
   sel: Selection;
   id: string;
@@ -34,6 +37,11 @@ export function WholeTranscript({
   person: string;
   /** When the session ran (µs). */
   at: number;
+  /** A session of `id`'s chain to read in its place. */
+  member?: { app: string; session_id: string };
+  /** For a session that took its work back from another agent: what goes between its turns before that and the ones
+   * from it on (`after` heads those). Where its transcript doesn't show where that was, all of it comes first. */
+  split?: { between: ReactNode; after: ReactNode };
 }) {
   const [page, setPage] = useState<Page | null>(null);
   const [why, setWhy] = useState<string | null>(null);
@@ -47,6 +55,7 @@ export function WholeTranscript({
       op: "conversation",
       id,
       full: true,
+      ...(member ? { member } : {}),
       ...(from != null ? { from } : {}),
     })
       .then(
@@ -80,6 +89,17 @@ export function WholeTranscript({
       return now;
     });
 
+  // Where it took the work back: the last turn that resumed a session.
+  const cut = useMemo(() => {
+    if (!split) return -1;
+    for (let k = each.length - 1; k > 0; k--) {
+      const t = each[k]!;
+      const ask = t.ask != null ? all[t.ask]!.text : "";
+      if (/^\/(ampup-memory:)?resume\b/.test(ask.trim()) || t.steps.some((i) => resumed(all[i]!))) return k;
+    }
+    return -1;
+  }, [split, each, all]);
+
   const failed = error ? (
     <p className="tr-bad" role="alert">
       {errorText(error)}{" "}
@@ -96,10 +116,10 @@ export function WholeTranscript({
         </p>
       )
     );
-  return (
-    <>
+  const rows = (lo: number, hi: number) => (
       <ol className="tr-turns">
-        {each.map((t, k) => {
+        {each.slice(lo, hi).map((t, n) => {
+          const k = lo + n;
           const ask = t.ask != null ? all[t.ask]! : null;
           const replies = t.steps.filter((i) => isReply(all[i]!)).length;
           const calls = t.steps.filter((i) => all[i]!.tool).length;
@@ -143,6 +163,23 @@ export function WholeTranscript({
           );
         })}
       </ol>
+  );
+  return (
+    <>
+      {rows(0, cut > 0 ? cut : each.length)}
+      {split?.between}
+      {split && cut > 0 && (
+        <>
+          {split.after}
+          {rows(cut, each.length)}
+        </>
+      )}
+      {split && cut <= 0 && page.next_from == null && (
+        <p className="tr-muted tr-small">
+          This session took the work back after the ones above; its transcript doesn&rsquo;t show where, so all of it
+          is first.
+        </p>
+      )}
       {!each.length && <p className="tr-muted">There is nothing to show in what is left of this transcript.</p>}
       {failed}
       {page.next_from != null && !error && (
@@ -155,6 +192,9 @@ export function WholeTranscript({
 }
 
 const isReply = (s: Step) => s.kind === "assistant" && !s.tool;
+/** A step that resumed a session: the tool's call, or the command's words in a result. */
+const resumed = (s: Step) =>
+  /resume_session/.test(s.tool ?? "") || `${s.text}\n${s.result ?? ""}`.includes("Session resumed from AmpUp Memory (");
 
 /** What a message led to: each reply, and the steps between two as one line. */
 function TurnBody({ all, idx, sel, at }: { all: Step[]; idx: number[]; sel: Selection; at: number }) {

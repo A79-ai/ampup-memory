@@ -1,12 +1,14 @@
-// Review: one inbox for everything that changes the memory without a person typing it. "Needs you" (changes
-// waiting for your approval, the dream's decisions it wasn't sure of, facts that disagree), "Done automatically"
-// (what the dream and the team share did on their own, each with why and Undo), "History" (what was taken back
-// or decided). Then the owners' review: one proposal (each row as before → after, the evidence you may read, who else must approve,
+// Review: one inbox for everything that changes the memory without a person typing it. "To decide" (only skills and
+// advice: skill revisions, the dream's edits to advice, team notes to ratify, and what it applied to advice on its own
+// this week; see decide.tsx), "History" (what was taken back or decided), and beside them "Dream" (the dream's
+// decisions about facts, waiting or applied on their own, each with why and Undo), proposals and conflicts. Then the owners' review: one proposal (each row as before → after, the evidence you may read, who else must approve,
 // your decision), the owned entities (an admin assigns, the owner hands on), the facts that disagree
 // (the owner or an admin keeps one or writes the right value), and the owner panel an entity's page
 // shows. Modelled on an approvals inbox: requests, not rows; completed ones stay as the record.
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { ApiError, call, keep, keptAs, refused } from "./api";
+import { useEffect, useMemo, useState } from "react";
+import { refused } from "./api";
+import { ToDecide, useDecide } from "./decide";
+import { errorOf, useRead, type Read } from "./reviewRead";
 import { setOptions, useChoice, useFlag } from "./hashOptions";
 import { usePoll } from "./poll";
 import { ago, entityName, humanize, when } from "./format";
@@ -15,6 +17,7 @@ import {
   needsMe,
   review,
   STATUS_BADGE,
+  FACT_KINDS,
   STATUS_WORD,
   titleOf,
   type Change,
@@ -34,6 +37,7 @@ import {
   type ProposalStatus,
   type ProposalSummary,
   type Resolution,
+  type Settled,
   type Review as ReviewView,
 } from "./review-api";
 import { closedValues, ValueField } from "./schema";
@@ -43,65 +47,8 @@ import { useCanWrite } from "./writes";
 import { READS_ONLY } from "../transport";
 import "./review.css";
 
-const errorOf = (e: unknown) =>
-  e instanceof ApiError && e.status === 404
-    ? "It isn't here, or you can't read it."
-    : e instanceof Error
-      ? e.message
-      : String(e);
-
-/**
- * A read, done again on `reload`; `data` stays while a fresh read replaces it. With a `name`, what this page last read
- * under it (and `deps`) shows until then, when it is opened again.
- */
-function useRead<T>(load: () => Promise<T>, deps: unknown[], name?: string) {
-  const as = name && `review:${name}:${JSON.stringify(deps)}`;
-  const [s, setS] = useState<{ data?: T; error?: string; loading: boolean }>(() => ({
-    data: as ? keptAs<T>(as) : undefined,
-    loading: true,
-  }));
-  const [n, setN] = useState(0);
-  useEffect(() => {
-    let live = true;
-    setS((x) => ({ ...x, loading: true }));
-    (as ? keep(as, load) : load()).then(
-      (data) => live && setS({ data, loading: false }),
-      (e: unknown) => live && setS((x) => ({ data: refused(e) ? undefined : x.data, error: errorOf(e), loading: false })),
-    );
-    return () => {
-      live = false;
-    };
-  }, [...deps, n]);
-  return { ...s, reload: useCallback(() => setN((x) => x + 1), []) };
-}
-
 /* ---------- small pieces ---------- */
 
-/** A skill whose newest revision (the dream's, or one an admin asked for) nobody has acted on: the Skills page's
- * Needs attention. */
-type SkillWaiting = {
-  key: string;
-  name: string;
-  origin: "repo" | "imported" | "compiled";
-  repo?: string | null;
-  proposal?: { verdict?: string; stale?: boolean; pr?: { state?: string } | null } | null;
-};
-type SkillsWaiting = { skills: SkillWaiting[]; total: number };
-const SKILLS_SHOWN = 20;
-const waits = (p: SkillWaiting["proposal"]) =>
-  !!p && p.verdict === "revise" && !p.stale && p.pr?.state !== "merged";
-/** The skills waiting, the newest page of them, and how many in all. An engine before the list's paging answers
- * every skill and no count: those it would list are kept. */
-const skillsWaiting = (sel: Selection): Promise<SkillsWaiting> =>
-  call<{ skills: SkillWaiting[]; attention_total?: number }>(sel, "skills", {
-    op: "list",
-    attention: true,
-    limit: SKILLS_SHOWN,
-  }).then((r) => {
-    const skills = typeof r.attention_total === "number" ? r.skills : r.skills.filter((x) => waits(x.proposal));
-    return { skills: skills.slice(0, SKILLS_SHOWN), total: r.attention_total ?? skills.length };
-  });
-const revisionsSaid = (n: number) => `${n.toLocaleString()} skill ${n === 1 ? "revision" : "revisions"} waiting`;
 
 function StatusBadge({ status }: { status: ProposalStatus }) {
   return (
@@ -224,40 +171,46 @@ function Inbox({
   const key = JSON.stringify([sel.org, sel.team]);
   const ps = useRead(() => review.proposals(sel), [key], "proposals");
   // Every conflict the reader may see, for the tab: only how many.
-  const cs = useRead(() => review.conflictCount(sel), [key], "conflicts");
+  const cs = useRead(() => review.conflictsSeen(sel), [key], "conflicts");
   // The conflicts on what the reader owns: Needs you lists a page of them as rows and counts them all, as Home does.
   const own = useRead(() => review.conflictRows(sel, { mine: true, limit: CONFLICT_PAGE }), [key], "own");
   // The dream's decisions are its builders' (an org admin's), who review the whole org's: counts and the last pass,
-  // for the tabs and banner, and the first page of those waiting (Org review reads the rest a page at a time).
+  // for the tabs and banner, and the first page of those waiting (the Dream tab reads the rest a page at a time).
   const ds = useRead(
     () =>
       admin
-        ? review.dream(sel, { status: "waiting", limit: WAITING_PAGE })
+        ? review.dream(sel, { status: "waiting", kind: FACT_KINDS, limit: WAITING_PAGE })
         : Promise.resolve(null),
     [key, admin],
     "dream",
   );
-  // The admin's own of them, for Your review: those resting only on what they read as a member.
+  // The reader's own of them, for Your review: an admin's, those resting only on what they read as a member; a
+  // member's, those over their own memory (null where the server refuses them: a viewer, or a server from before it).
   const dsMine = useRead(
     () =>
-      admin
-        ? review.dream(sel, { view: "mine", status: "waiting", limit: WAITING_PAGE })
-        : Promise.resolve(null),
+      review.dream(sel, { view: "mine", status: "waiting", kind: FACT_KINDS, limit: WAITING_PAGE }).catch((e: unknown) => {
+        if (!admin && refused(e)) return null;
+        throw e;
+      }),
     [key, admin],
     "mine",
   );
-  // The skills the dream revised that wait on an admin, for Org review: a revision is the whole skill's, so it is
-  // reviewed on the Skills page, with its changes and its diff; here, what waits and a way there.
-  const sk = useRead(
-    () => (admin ? skillsWaiting(sel) : Promise.resolve(null)),
-    [key, admin],
-    "skills",
-  );
+  // To decide and History lead; the dream's decisions about facts, proposals and conflicts are beside them. A link to
+  // a tab from before (Your review, Org review) opens To decide; Done automatically, the dream's applied decisions.
   const [view, setView] = useChoice(
     "tab",
-    ["needs", "org", "done", "history", "proposals", "conflicts"] as const,
-    "needs",
+    ["decide", "history", "dream", "proposals", "conflicts", "needs", "org", "done"] as const,
+    "decide",
   );
+  useEffect(() => {
+    if (view === "needs" || view === "org") setView("decide");
+    else if (view === "done") setOptions({ tab: "dream", dream: "applied" });
+  }, [view]);
+  // Whose To decide lists: an admin's own (Mine) or the whole org's (Everyone); a member's only their own.
+  const [who, setWho] = useChoice("who", ["mine", "all"] as const, "mine");
+  const everyone = admin && who === "all";
+  const decide = useDecide(sel, admin, everyone);
+  const [dreamShown, setDreamShown] = useChoice("dream", ["waiting", "applied"] as const, "waiting");
   const [filter, setFilter] = useChoice(
     "filter",
     FILTERS.map(([k]) => k),
@@ -283,11 +236,11 @@ function Inbox({
     if (ps.data && me && buckets.mine.length === 0 && filter === "mine") setFilter("all");
   }, [ps.data, me, buckets.mine.length, filter]);
 
-  // What needs the reader: the proposals waiting on them, the dream's decisions waiting on what they read (an admin's
-  // own), and every conflict on what they own. Each in all, not the page read. The whole org's dream decisions are
-  // Org review's, as Home counts them.
-  const needsN = buckets.mine.length + (dsMine.data?.counts.waiting ?? 0) + (own.data?.total ?? 0);
-  const orgN = (ds.data?.counts.waiting ?? 0) + (sk.data?.total ?? 0);
+  // The dream's decisions waiting, on the Dream tab: the whole org's for an admin's Everyone, else the reader's own.
+  const dreamWaiting = everyone ? ds : dsMine;
+  // No model reads this memory for facts (fact extraction is off), as the conflicts' or the dream's read says: until
+  // one answers, the tabs about facts show as before.
+  const factsOff = cs.data?.extracting === false || dreamWaiting.data?.extracting === false;
   const tab = (id: typeof view, label: string, n?: number, nTitle?: string) => (
     <button
       role="tab"
@@ -309,100 +262,106 @@ function Inbox({
     own.reload();
     ds.reload();
     dsMine.reload();
-    sk.reload();
+    decide.reload();
   };
   // Refresh also reads the dream's lists afresh (a card acted on otherwise stays put, showing its new state).
   const [fresh, setFresh] = useState(0);
+  const refresh = (
+    <button
+      className="btn"
+      onClick={() => {
+        reloadAll();
+        setFresh((x) => x + 1);
+      }}
+      disabled={ps.loading || cs.loading || own.loading || decide.loading}
+    >
+      <Icon name="refresh" size={14} /> Refresh
+    </button>
+  );
   const views = (
     <div className="rv-views" role="tablist" aria-label="Review">
-      {tab("needs", admin ? "Your review" : "Needs you", needsN)}
-      {admin && tab("org", "Org review", orgN)}
-      {tab(
-        "done",
-        "Done automatically",
-        ds.data?.counts.applied,
-        ds.data ? `Applied on its own: ${appliedSaid(dreamState(ds.data))}` : undefined,
-      )}
+      {tab("decide", "To decide", decide.n)}
       {tab("history", "History")}
       <span className="rv-views-gap" aria-hidden />
-      <button
-        role="tab"
-        aria-selected={view === "proposals"}
-        className={view === "proposals" ? "rv-view-on" : ""}
-        onClick={() => setView("proposals")}
-      >
-        Proposals
-        {buckets.mine.length > 0 && (
-          <span className="rv-n">{buckets.mine.length.toLocaleString()}</span>
-        )}
-      </button>
-      <button
-        role="tab"
-        aria-selected={view === "conflicts"}
-        className={view === "conflicts" ? "rv-view-on" : ""}
-        onClick={() => setView("conflicts")}
-      >
-        Conflicts
-        {cs.data ? <span className="rv-n">{cs.data.toLocaleString()}</span> : null}
-      </button>
+      {/* The tabs about facts. Where no model reads the memory for facts, each is there only while something in it
+          waits (or it is open, as a link to it opens it): nothing waiting is ever hidden. Decided proposals are in
+          History. */}
+      {(view === "dream" || !factsOff || (dreamWaiting.data?.total ?? 0) > 0) &&
+        tab("dream", "Dream", dreamWaiting.data?.total, "The dream's decisions about facts waiting")}
+      {(view === "proposals" || !factsOff || buckets.mine.length + buckets.others.length > 0) &&
+        tab("proposals", "Proposals", buckets.mine.length)}
+      {(view === "conflicts" || !factsOff || (cs.data?.total ?? 0) > 0) &&
+        tab("conflicts", "Conflicts", cs.data?.total)}
+      {admin && (view === "decide" || view === "dream") && (
+        <div className="rv-who" role="radiogroup" aria-label="Show what is">
+          <button type="button" role="radio" aria-checked={!everyone} onClick={() => setWho("mine")}>
+            Mine
+          </button>
+          <button type="button" role="radio" aria-checked={everyone} onClick={() => setWho("all")}>
+            Everyone
+          </button>
+        </div>
+      )}
     </div>
   );
-  const banner = admin && (
-    <DreamBanner
-      sel={sel}
-      list={ds.data ?? undefined}
-      skills={sk.data?.total}
-      onChanged={reloadAll}
-    />
-  );
-  if (view === "needs" || view === "org" || view === "done" || view === "history")
+  if (view === "decide" || view === "needs" || view === "org")
     return (
       <section className="rv">
-        <Head
-          title={
-            view === "needs"
-              ? "What needs you"
-              : view === "org"
-                ? "What waits for the org's review"
-                : view === "done"
-                ? "What the memory did on its own"
-                : "What was decided"
-          }
-          tools={
-            <button className="btn" onClick={() => {
-                reloadAll();
-                setFresh((x) => x + 1);
-              }} disabled={ps.loading || cs.loading || own.loading}>
-              <Icon name="refresh" size={14} /> Refresh
-            </button>
-          }
-        />
+        <Head title="Review" tools={refresh} />
         <p className="lede">
-          {view === "needs"
-            ? `Changes waiting for your approval, decisions the dream wasn't sure of${admin ? " about what you read yourself" : ""}, and facts that disagree. Everything else the memory did on its own is under Done automatically, each with Undo.`
-            : view === "org"
-              ? "Every decision the dream wasn't sure of across the org, whoever's memory it rests on, private notes included. As an org admin you may apply or dismiss any of them."
-              : view === "done"
-              ? "The dream tidies the memory as facts arrive: it ends facts a newer one replaced, links facts that say the same thing and learns the other names things go by. When several people say the same thing, it's shared with the team. Each change says why; Undo takes back that one, and the dream won't make it again."
-              : "Decisions taken back or let go, and proposals decided. Apply brings one back."}
+          Only skills and advice come here: skill revisions wait for approval, the dream proposes edits to advice, and
+          team notes wait to be ratified. Everything else the memory settles on its own.
         </p>
         {views}
-        {banner}
-        {view === "org" && admin && sk.data && (
-          <SkillRevisions data={sk.data} onFocus={onFocus} />
-        )}
-        {view === "needs" || (view === "org" && admin) ? (
+        <ToDecide
+          sel={sel}
+          me={me}
+          admin={admin}
+          everyone={everyone}
+          data={decide}
+          onEveryone={() => setWho("all")}
+          onFocus={onFocus}
+        />
+      </section>
+    );
+  if (view === "dream" || view === "done")
+    return (
+      <section className="rv">
+        <Head title="What the dream decided" tools={refresh} />
+        <p className="lede">
+          {dreamShown === "waiting"
+            ? everyone
+              ? "Every decision the dream wasn't sure of across the org, whoever's memory it rests on, private notes included. As an org admin you may apply or dismiss any of them."
+              : `Decisions the dream wasn't sure of about ${admin ? "what you read yourself" : "your own memory"}, and facts that disagree about what you own.`
+            : "The dream tidies the memory as facts arrive: it ends facts a newer one replaced, links facts that say the same thing and learns the other names things go by. Each change says why; Undo takes back that one, and the dream won't make it again."}
+        </p>
+        {views}
+        {admin && <DreamBanner sel={sel} list={ds.data ?? undefined} onChanged={reloadAll} />}
+        <div className="rv-filters" role="tablist" aria-label="The dream's decisions">
+          {(["waiting", "applied"] as const).map((k) => (
+            <button
+              key={k}
+              role="tab"
+              aria-selected={dreamShown === k}
+              className={`chip ${dreamShown === k ? "chip-on" : ""}`}
+              onClick={() => setDreamShown(k)}
+            >
+              {k === "waiting" ? "Waiting" : "Applied on its own"}
+            </button>
+          ))}
+        </div>
+        {dreamShown === "waiting" ? (
           <NeedsYou
-            key={view}
+            key={everyone ? "org" : "mine"}
             sel={sel}
             me={me}
             admin={admin}
-            dreamView={view === "org" ? "org" : "mine"}
-            mine={view === "org" ? [] : buckets.mine}
-            proposalsLoading={view === "org" ? false : !ps.data}
-            dream={view === "org" || !admin ? ds : dsMine}
+            dreamView={everyone ? "org" : "mine"}
+            mine={[]}
+            proposalsLoading={false}
+            dream={dreamWaiting}
             conflicts={own}
-            allConflicts={cs.data}
+            allConflicts={cs.data?.total}
             schema={schema}
             onSeeConflicts={(mine) => {
               setView("conflicts");
@@ -411,46 +370,63 @@ function Inbox({
             onChanged={reloadAll}
             onFocus={onFocus}
           />
-        ) : !admin ? (
+        ) : !admin && dsMine.data === undefined && !dsMine.error ? (
+          <Skeleton rows={3} title={false} />
+        ) : !admin && !dsMine.data ? (
           <EmptyState icon="lock" title="Only the org's admins see this">
-            What the dream did, and Undo, are for the people who set up and look after this
-            memory.
+            What the dream did, and Undo, are for the people who set up and look after this memory.
           </EmptyState>
-        ) : view === "done" ? (
+        ) : (
           <DreamList
-            key={`done:${key}:${fresh}`}
+            key={`done:${key}:${fresh}:${everyone}`}
             sel={sel}
             me={me}
+            view={everyone ? "org" : "mine"}
             status="applied"
+            kinds={FACT_KINDS}
             onChanged={reloadAll}
             onFocus={onFocus}
           />
+        )}
+      </section>
+    );
+  if (view === "history")
+    return (
+      <section className="rv">
+        <Head title="What was decided" tools={refresh} />
+        <p className="lede">Decisions taken back or let go, and proposals decided. Apply brings one back.</p>
+        {views}
+        {!admin && dsMine.data === undefined && !dsMine.error ? (
+          <Skeleton rows={3} title={false} />
+        ) : !admin && !dsMine.data ? (
+          <EmptyState icon="lock" title="Only the org's admins see this">
+            What the dream did, and Undo, are for the people who set up and look after this memory.
+          </EmptyState>
         ) : (
-          <>
-            <DreamList
-              key={`history:${key}:${fresh}`}
-              sel={sel}
-              me={me}
-              status={["undone", "dismissed", "released"]}
-              onChanged={reloadAll}
-              onFocus={onFocus}
-            />
-            <div className="h-section rv-tight">Proposals decided</div>
-            {!ps.data ? (
-              <Skeleton rows={2} title={false} />
-            ) : buckets.published.length + buckets.rejected.length === 0 ? (
-              <p className="muted rv-small">No proposal has been decided yet.</p>
-            ) : (
-              <div className="card rv-rows">
-                {[...buckets.published, ...buckets.rejected]
-                  .sort((a, b) => (b.updated_at ?? 0) - (a.updated_at ?? 0))
-                  .slice(0, 20)
-                  .map((p) => (
-                    <ProposalRow key={p.id} p={p} me={me} onFocus={onFocus} />
-                  ))}
-              </div>
-            )}
-          </>
+          <DreamList
+            key={`history:${key}:${fresh}`}
+            sel={sel}
+            me={me}
+            view={admin ? "org" : "mine"}
+            status={["undone", "dismissed", "released"]}
+            onChanged={reloadAll}
+            onFocus={onFocus}
+          />
+        )}
+        <div className="h-section rv-tight">Proposals decided</div>
+        {!ps.data ? (
+          <Skeleton rows={2} title={false} />
+        ) : buckets.published.length + buckets.rejected.length === 0 ? (
+          <p className="muted rv-small">No proposal has been decided yet.</p>
+        ) : (
+          <div className="card rv-rows">
+            {[...buckets.published, ...buckets.rejected]
+              .sort((a, b) => (b.updated_at ?? 0) - (a.updated_at ?? 0))
+              .slice(0, 20)
+              .map((p) => (
+                <ProposalRow key={p.id} p={p} me={me} onFocus={onFocus} />
+              ))}
+          </div>
         )}
       </section>
     );
@@ -468,7 +444,7 @@ function Inbox({
         <p className="lede">
           Two sources say different things about one attribute that holds a single value. The
           entity's owner, or an org admin, keeps one or writes the right value; the other ends and
-          stays as history.
+          stays as history. Where your org allows it, so may someone whose own note is one of them.
         </p>
         {views}
         <Conflicts
@@ -647,6 +623,10 @@ function dreamVerb(d: DreamDecision): { icon: string; label: string } {
       return { icon: "branch", label: "Merged" };
     case "prune":
       return { icon: "close", label: "Pruned" };
+    case "own":
+      return { icon: "user", label: "Your notes" };
+    case "task":
+      return { icon: "branch", label: "Task note" };
   }
 }
 
@@ -956,8 +936,8 @@ function NeedsYou({
   sel: Selection;
   me?: string;
   admin: boolean;
-  /** Whose of the dream's decisions: the admin's own (Your review, beside their proposals and conflicts) or the
-   * whole org's (Org review, those alone). */
+  /** Whose of the dream's decisions: the reader's own (Mine, beside the conflicts on what they own) or the whole
+   * org's (an admin's Everyone, those alone). */
   dreamView: DreamView;
   mine: ProposalSummary[];
   proposalsLoading: boolean;
@@ -987,23 +967,23 @@ function NeedsYou({
   const first = dream.data?.decisions ?? [];
   const fresh = [...first, ...more.pages.filter((d) => !first.some((w) => w.id === d.id))];
   const waiting = [...fresh, ...decided.filter((d) => !fresh.some((w) => w.id === d.id))];
-  const waitingN = Math.max(dream.data?.counts.waiting ?? 0, fresh.length);
+  const waitingN = Math.max(dream.data?.total ?? 0, fresh.length);
   const showMore = () => {
     if (!more.next) return;
     setMore((m) => ({ ...m, loading: true }));
-    review.dream(sel, { view: dreamView, status: "waiting", limit: WAITING_PAGE, after: more.next }).then(
+    review.dream(sel, { view: dreamView, status: "waiting", kind: FACT_KINDS, limit: WAITING_PAGE, after: more.next }).then(
       (r) =>
         setMore((m) => ({ pages: [...m.pages, ...r.decisions], next: r.next_page, loading: false })),
       () => setMore((m) => ({ ...m, loading: false })),
     );
   };
-  // Org review is the dream's decisions alone: proposals and conflicts are the reader's own, under Your review.
+  // Everyone's is the dream's decisions alone: conflicts are the reader's own, under Mine.
   const org = dreamView === "org";
   const mineToSettle = org ? [] : (conflicts.data?.rows ?? []);
   const ownN = org ? 0 : (conflicts.data?.total ?? 0);
   // The conflicts on things others own (or no one does): not the reader's to do, though an admin may settle them.
   const othersN = org ? 0 : Math.max(0, (allConflicts ?? 0) - ownN);
-  const loading = proposalsLoading || (admin && !dream.data && !dream.error) || (!org && !conflicts.data);
+  const loading = proposalsLoading || (dream.data === undefined && !dream.error) || (!org && !conflicts.data);
   const others =
     othersN > 0 ? (
       <p className="muted rv-small">
@@ -1017,11 +997,13 @@ function NeedsYou({
   if (!loading && mine.length + waiting.length + mineToSettle.length === 0)
     return (
       <EmptyState icon="check" title={org ? "Nothing waits for the org's review" : "Nothing needs you"}>
-        {org
-          ? "When the dream isn't sure of something anywhere in the org, it waits here for an admin."
-          : othersN > 0
-            ? others
-            : "When a change waits for your approval, the dream isn't sure of something, or two sources disagree about what you own, it shows here."}
+        {org && dream.data?.extracting === false
+          ? "Fact extraction is off for this memory, so the dream leaves its facts as they are."
+          : org
+            ? "When the dream isn't sure of something anywhere in the org, it waits here for an admin."
+            : othersN > 0
+              ? others
+              : "When a change waits for your approval, the dream isn't sure of something, or two sources disagree about what you own, it shows here."}
       </EmptyState>
     );
   // Everything waiting, by the thing it changes: what waits on the reader as an owner first, then what disagrees about
@@ -1029,12 +1011,12 @@ function NeedsYou({
   const groups = byEntity<Pending>([
     ...mine.map((p): Pending => ({ t: "proposal", p })),
     ...mineToSettle.map((row): Pending => ({ t: "conflict", row })),
-    ...(admin ? dreamItems(waiting) : []),
+    ...dreamItems(waiting),
   ]);
-  const changesN = mine.length + ownN + (admin ? waitingN : 0);
+  const changesN = mine.length + ownN + waitingN;
   return (
     <div className="rv-needs">
-      {admin && dream.error && !dream.data && (
+      {dream.error && !dream.data && (
         <ErrorState message={dream.error} onRetry={dream.reload} />
       )}
       {loading && groups.length === 0 ? (
@@ -1045,8 +1027,7 @@ function NeedsYou({
             {changesN.toLocaleString()} {changesN === 1 ? "change" : "changes"}, by the thing each changes.
             Apply or dismiss each on its own, or all of a thing's at once; a dismissed suggestion isn't made
             again.
-            {admin &&
-              waitingN > fresh.length &&
+            {waitingN > fresh.length &&
               ` Showing the newest ${fresh.length.toLocaleString()} of the dream's ${waitingN.toLocaleString()}.`}
           </p>
           <div className="rv-ents">
@@ -1063,7 +1044,7 @@ function NeedsYou({
                 onFocus={onFocus}
               />
             ))}
-            {admin && more.next && (
+            {more.next && (
               <button className="btn rv-more" disabled={more.loading} onClick={showMore}>
                 {more.loading ? "Loading…" : "Show more"}
               </button>
@@ -1199,71 +1180,14 @@ export function appliedSaid(st: DreamState): string {
   return st.week === undefined ? all : `${st.week.toLocaleString()} this week, ${all}`;
 }
 
-/** Org review's card of the skills the dream revised that wait on an admin, each opening its revision (its changes
- * and diff) on the Skills page. */
-function SkillRevisions({ data, onFocus }: { data: SkillsWaiting; onFocus: (f: Focus) => void }) {
-  if (data.total === 0) return null;
-  const more = data.total - data.skills.length;
-  return (
-    <div className="card rv-ent rv-skills">
-      <div className="rv-ent-head">
-        <Icon name="skill" size={16} />
-        <div className="rv-ent-name">
-          <button className="link rv-ent-title" onClick={() => onFocus({ kind: "skill-proposals" })}>
-            Skills
-          </button>
-          <span className="muted rv-small">Revisions proposed from the sessions that used them</span>
-        </div>
-        <span className="muted rv-small rv-ent-n">
-          {data.total.toLocaleString()} {data.total === 1 ? "revision" : "revisions"}
-        </span>
-      </div>
-      <div className="rv-ent-rows">
-        {data.skills.map((x) => (
-          <div key={x.key} className="rv-er rv-er-waiting">
-            <div className="rv-er-kind">
-              <Icon name="skill" size={13} /> Revised
-            </div>
-            <div className="rv-er-main">
-              <div className="rv-er-body">{x.name}</div>
-              <div className="muted rv-small rv-er-meta">
-                {x.origin === "repo"
-                  ? `${x.repo ? `${x.repo} · ` : ""}a pull request once approved`
-                  : x.origin === "imported"
-                    ? "Imported skill"
-                    : "Compiled skill"}
-              </div>
-            </div>
-            <div className="rv-er-actions">
-              <button className="btn" onClick={() => onFocus({ kind: "skill-proposals", skill: x.key })}>
-                Review changes
-              </button>
-            </div>
-          </div>
-        ))}
-        {more > 0 && (
-          <div className="rv-er">
-            <button className="link rv-small" onClick={() => onFocus({ kind: "skill-proposals" })}>
-              {more.toLocaleString()} more on the Skills page
-            </button>
-          </div>
-        )}
-      </div>
-    </div>
-  );
-}
-
 /** "Dreamt 14:02: ended 2, linked 1, named 1, 1 new waiting for you", and Dream now. */
 function DreamBanner({
   sel,
   list,
-  skills,
   onChanged,
 }: {
   sel: Selection;
   list?: DreamList;
-  /** How many of the skills it revised wait on an admin. */
-  skills?: number;
   onChanged: () => void;
 }) {
   const [busy, setBusy] = useState(false);
@@ -1284,6 +1208,9 @@ function DreamBanner({
     [sel.org, sel.team],
   );
   if (!list) return null;
+  // Where extraction is off the dream leaves facts alone: nothing to say here while it isn't running.
+  const off = list.extracting === false;
+  if (off && !live) return null;
   const st = dreamState(list);
   const start = () => {
     setBusy(true);
@@ -1308,13 +1235,12 @@ function DreamBanner({
         {live ? (
           <b>Dreaming over this memory…</b>
         ) : (
-          <DreamSaid st={st} whenClass="muted" />
+          !off && <DreamSaid st={st} whenClass="muted" />
         )}
-        {!live && !!skills && <span> {revisionsSaid(skills)}.</span>}
-        {!live && st.applied > 0 && (
+        {!live && !off && st.applied > 0 && (
           <span className="muted"> Applied on its own: {appliedSaid(st)}.</span>
         )}
-        {list.dreaming.failed && !live && (
+        {list.dreaming.failed && !live && !off && (
           <span className="error-text rv-small"> The last pass failed: {list.dreaming.failed.error}</span>
         )}
         {err && (
@@ -1341,19 +1267,27 @@ const KIND_FILTERS: [DreamKind | "all", string][] = [
   ["merge", "Merged"],
   ["share", "Shared with team"],
   ["prune", "Pruned"],
+  ["own", "Your notes"],
+  ["task", "Task notes"],
 ];
 
-/** A page at a time of the dream's decisions in some status, with a filter by kind. */
+/** A page at a time of the dream's decisions in some status, with a filter by kind: the org's, or the reader's own
+ * (never a share or a prune, which are no one person's). */
 function DreamList({
   sel,
   me,
+  view,
   status,
+  kinds,
   onChanged,
   onFocus,
 }: {
   sel: Selection;
   me?: string;
+  view: DreamView;
   status: DreamStatus | DreamStatus[];
+  /** Only these kinds (the Dream tab's, about facts); every kind where absent. */
+  kinds?: DreamKind[];
   onChanged: () => void;
   onFocus: (f: Focus) => void;
 }) {
@@ -1364,7 +1298,7 @@ function DreamList({
   const load = (after?: string) => {
     setState({ loading: true });
     review
-      .dream(sel, { status, kind: kind === "all" ? undefined : kind, limit: 30, after })
+      .dream(sel, { view, status, kind: kind === "all" ? kinds : kind, limit: 30, after })
       .then(
         (r) => {
           setPages((p) => (after ? [...p, r.decisions] : [r.decisions]));
@@ -1382,7 +1316,11 @@ function DreamList({
   return (
     <div className="rv-dreamlist">
       <div className="rv-filters" role="tablist" aria-label="Filter by what it did">
-        {KIND_FILTERS.map(([k, label]) => (
+        {KIND_FILTERS.filter(
+          ([k]) =>
+            (k === "all" || !kinds || kinds.includes(k)) &&
+            (view === "org" || (k !== "share" && k !== "prune" && k !== "task")),
+        ).map(([k, label]) => (
           <button
             key={k}
             role="tab"
@@ -1436,6 +1374,8 @@ const DREAM_KIND: Record<DreamKind, { label: string; icon: string }> = {
   merge: { label: "Merged", icon: "branch" },
   share: { label: "Shared with team", icon: "user" },
   prune: { label: "Pruned", icon: "close" },
+  own: { label: "Your notes", icon: "user" },
+  task: { label: "Task notes", icon: "branch" },
 };
 
 const DREAM_STATUS: Record<DreamStatus, [string, string]> = {
@@ -1740,7 +1680,6 @@ export function ProposalRow({
 
 /* ---------- facts that disagree ---------- */
 
-type Read<T> = ReturnType<typeof useRead<T>>;
 
 /** How many conflicts one page shows. */
 const CONFLICT_PAGE = 20;
@@ -1759,7 +1698,7 @@ function Conflicts({
   me?: string;
   admin: boolean;
   /** How many conflicts the reader may see in all, read by the inbox for its tab. */
-  count: Read<number>;
+  count: Read<{ total: number; extracting: boolean }>;
   schema?: Map<string, OrgType>;
   onFocus: (f: Focus) => void;
 }) {
@@ -1828,7 +1767,7 @@ function Conflicts({
                 onClick={() => setMine(m)}
               >
                 {label}
-                {!m && count.data ? <span className="rv-n">{count.data}</span> : null}
+                {!m && count.data?.total ? <span className="rv-n">{count.data.total}</span> : null}
               </button>
             ))}
           </div>
@@ -1837,9 +1776,11 @@ function Conflicts({
         {!list ? (
           <Skeleton rows={3} title={false} />
         ) : list.length === 0 ? (
-          <EmptyState icon="check" title={mine ? "Nothing you own disagrees" : "No conflicts"}>
+          <EmptyState icon="check" title={mine ? "Nothing for you to settle" : "No conflicts"}>
             {mine
-              ? "Conflicts on the entities you own show here."
+              ? "Conflicts on what you own, and where your org lets people settle them, on what your own notes say, show here."
+              : count.data?.extracting === false
+                ? "Fact extraction is off for this memory: only a disagreement with a record's field, or with what a person or an admin wrote, shows here."
               : admin
                 ? "Check for conflicts to compare what each source says now."
                 : "When two sources disagree about something, it shows here."}
@@ -1874,6 +1815,7 @@ function Conflicts({
         )}
       </div>
       <aside className="rv-rail" aria-label="Conflicts">
+        <SettledCard sel={sel} me={me} onChanged={reload} onFocus={onFocus} />
         {admin && <AddFact sel={sel} onFocus={onFocus} />}
         <div className="card card-pad rv-how">
           <div className="h-section">What resolving does</div>
@@ -2199,6 +2141,84 @@ function ResolvedLine({ r, onFocus }: { r: Resolution; onFocus: (f: Focus) => vo
         >
           Open its review
         </button>
+      )}
+    </div>
+  );
+}
+
+/** What was settled lately that the reader may open again, each with who settled it and what it ended. Nothing where
+ * there is none, or from a server before it. */
+function SettledCard({
+  sel,
+  me,
+  onChanged,
+  onFocus,
+}: {
+  sel: Selection;
+  me?: string;
+  onChanged: () => void;
+  onFocus: (f: Focus) => void;
+}) {
+  const r = useRead(
+    () => review.settled(sel).catch((): Settled[] => []),
+    [JSON.stringify([sel.org, sel.team])],
+  );
+  const [busy, setBusy] = useState<string | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const writes = useCanWrite();
+  if (!r.data?.length) return null;
+  const reopen = (id: string) => {
+    setBusy(id);
+    setErr(null);
+    review
+      .reopen(sel, id)
+      .then(
+        () => {
+          r.reload();
+          onChanged();
+        },
+        (e: unknown) => setErr(errorOf(e)),
+      )
+      .finally(() => setBusy(null));
+  };
+  return (
+    <div className="card card-pad rv-how rv-settled">
+      <div className="h-section">Settled lately</div>
+      <ul>
+        {r.data.map((x) => (
+          <li key={x.id}>
+            <div>
+              <button className="link mono" onClick={() => onFocus(entityFocus(x.entity))} title={x.entity}>
+                {x.entity}
+              </button>{" "}
+              {humanize(x.predicate)}: <b>{x.now.join(", ") || "no value"}</b>
+              {x.ended.length > 0 && <span className="muted"> · was {x.ended.join(", ")}</span>}
+              <div className="muted rv-small">
+                {x.by && (
+                  <>
+                    by <Who user={x.by} me={me} />{" "}
+                  </>
+                )}
+                {ago(x.at)}
+              </div>
+              {writes && (
+                <button
+                  className="link rv-small"
+                  disabled={busy !== null}
+                  title="Both values stand again, and an admin settles them"
+                  onClick={() => reopen(x.id)}
+                >
+                  {busy === x.id ? "Opening…" : "Open it again"}
+                </button>
+              )}
+            </div>
+          </li>
+        ))}
+      </ul>
+      {err && (
+        <p className="error-text rv-small" role="alert">
+          {err}
+        </p>
       )}
     </div>
   );

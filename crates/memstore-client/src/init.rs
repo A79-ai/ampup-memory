@@ -1138,7 +1138,7 @@ impl OwnKey {
 }
 
 /// Who is signed in to `org` on `server`.
-fn signed_in_as(server: &str, org: &str) -> Option<String> {
+pub(crate) fn signed_in_as(server: &str, org: &str) -> Option<String> {
     client::Credentials::load_for(server, Some(org))
         .ok()
         .flatten()
