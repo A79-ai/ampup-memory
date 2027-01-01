@@ -1082,18 +1082,19 @@ pub(super) async fn send(client: &Client, input: &Value, harness: Harness, due: 
     let who = harness.speaker();
     let calls = calls_of(&entries);
     // A handoff among them: this session took another up, which its parts say from here on.
-    let mut took_up: Option<Value> = None;
+    let mut took_up: Option<(Value, usize)> = None;
     let rendered: Vec<Vec<String>> = entries[from..]
         .iter()
-        .map(|v| {
+        .enumerate()
+        .map(|(i, v)| {
             let turns = turns(v, harness, who, &calls);
             // Only what the memory's own tool answered says so: no text a person or another tool put here.
             let handed = turns
                 .iter()
                 .filter(|t| super::resume_result(t))
                 .find_map(|t| super::handed_over(t));
-            if let Some(from) = handed {
-                took_up = Some(from);
+            if let Some(handed) = handed {
+                took_up = Some((handed, from + i));
             }
             // Codex's rollout says which of its usage limits a turn reached.
             let limits = &v["payload"]["rate_limits"];
@@ -1107,8 +1108,8 @@ pub(super) async fn send(client: &Client, input: &Value, harness: Harness, due: 
             fitted(left_out(turns), ENTRY_MAX)
         })
         .collect();
-    if let Some(from) = &took_up {
-        super::note_resumed(session, harness, from);
+    if let Some((from, entry)) = &took_up {
+        super::note_resumed(session, harness, from, Some(*entry));
     }
     let about = super::about_session(input, session);
     if rendered.iter().all(Vec::is_empty) {

@@ -6531,7 +6531,7 @@ fn git_in(cwd: &str, args: &[&str]) -> Option<String> {
 /// How many files of the checkout at `cwd` are uncommitted, its submodules not entered. No filter program runs to
 /// count them: each one any setting names (the checkout's, the person's or the machine's, Git LFS among them) is
 /// switched off for the count, so a file a filter would have rewritten may count as changed. None where the
-/// settings can't be read.
+/// settings can't be read, or git can't say.
 fn dirty_count(cwd: &str) -> Option<usize> {
     // Every setting's name, read as bytes: no pattern of git's own decides which is a filter's.
     let listed = git_in(cwd, &["config", "--null", "--name-only", "--list"])?;
@@ -6567,7 +6567,8 @@ fn dirty_count(cwd: &str) -> Option<usize> {
     }
     let mut args: Vec<&str> = off.iter().map(String::as_str).collect();
     args.extend(["status", "--porcelain", "--ignore-submodules=all"]);
-    Some(git_in(cwd, &args).map_or(0, |s| s.lines().count()))
+    // A status git couldn't give counts nothing: it isn't a clean checkout.
+    git_in(cwd, &args).map(|s| s.lines().count())
 }
 
 /// A remote as a checkpoint names it: its host and path, with nothing that signs in to it (a user, a token), no
@@ -6596,7 +6597,7 @@ pub fn remote_name(remote: &str) -> String {
 /// part of its transcript says so from now on ([`about_session`]), and so the session it came from, if it ran here,
 /// tells its person at their next prompt that the work went on elsewhere ([`carried_on`]). The last session to take
 /// a chain up holds it.
-pub(crate) fn note_resumed(session: &str, harness: Harness, from: &Value) {
+pub(crate) fn note_resumed(session: &str, harness: Harness, from: &Value, entry: Option<usize>) {
     let (Some(app), Some(id)) = (from["app"].as_str(), from["session_id"].as_str()) else {
         return;
     };
@@ -6606,13 +6607,18 @@ pub(crate) fn note_resumed(session: &str, harness: Harness, from: &Value) {
     let Some(m) = kept_marker("resumed", session) else {
         return;
     };
-    // The same handoff seen again (its entry sent twice) keeps when it was first taken up.
+    // The same handoff seen again (its entry sent twice, or the entry of one the resume command just made) keeps
+    // when it was first taken up. The same session taken up again (work that went there and back) is a new handoff,
+    // by the command or at a later entry of this transcript (`entry`): it is taken up now, so this session holds
+    // the work again.
     let at = kept("resumed", session)
         .filter(|was| was["session_id"] == id && was["app"] == app)
+        .filter(|was| entry.is_some_and(|e| was["entry"].as_u64().is_none_or(|w| w >= e as u64)))
         .and_then(|was| was["at"].as_i64())
         .unwrap_or_else(micros_now);
     let mut link = from.clone();
     link["at"] = json!(at);
+    link["entry"] = json!(entry);
     let _ = std::fs::write(m, link.to_string());
     if let Some(m) = marker("continued", id)
         && marked("continued", id).is_none_or(|was| was["session_id"] != session)
@@ -6696,7 +6702,11 @@ fn checkout_of(cwd: &str) -> Option<Value> {
 /// ([`note_resumed`]), its checkout, and that its agent stopped it at a usage limit ([`limit_reached`]).
 pub(crate) fn about_session(input: &Value, session: &str) -> Value {
     let mut out = json!({});
-    if let Some(link) = kept("resumed", session) {
+    if let Some(mut link) = kept("resumed", session) {
+        // Where in this transcript the handoff stands is this machine's to know.
+        if let Some(l) = link.as_object_mut() {
+            l.remove("entry");
+        }
         out["resumes"] = link;
     }
     if let Some(c) = checkout_of(cwd_of(input)) {
@@ -6932,7 +6942,7 @@ pub async fn resume(ask: Resume<'_>) -> Result<()> {
         req["not_session_id"].as_str(),
         handed_over(v["text"].as_str().unwrap_or_default()),
     ) {
-        note_resumed(t, ask.harness, &from);
+        note_resumed(t, ask.harness, &from, None);
     }
     if v["session_id"].is_string() {
         let git = |args: &[&str]| git_in(&cwd, args);
