@@ -239,6 +239,9 @@ ampup-memory org delete acme --confirm acme           # the operator only; no un
   purge. On Google Cloud Storage and Azure the store itself refuses to delete text put again; on S3 and in a local
   directory the purge looks once more just before each delete, so text written again in that instant can go with the
   old. Sending the record again with a newer time stores its text again.
+- **The search indexes** hold the same text as the stored notes and facts. What was deleted or forgotten is hidden in
+  search as everywhere else, and its text leaves the indexes with the purge: what someone forgot themselves, only where
+  `AMPUP_MEMORY_PURGE_FORGOTTEN` is on.
 - **What people forgot themselves** is hidden at once, and its text stays stored: an operator can restore it. With
   `AMPUP_MEMORY_PURGE_FORGOTTEN=on` a purge erases it too, and a restore is possible until then, not after. A scheduled
   purge takes what was forgotten `AMPUP_MEMORY_PURGE_GRACE` ago, one by hand takes everything but texts stored within the
