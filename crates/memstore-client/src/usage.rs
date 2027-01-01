@@ -13,10 +13,13 @@
 //!   and one folder it may write (its cache). Its environment holds where the agents keep their logs and nothing else:
 //!   no key or token.
 //! - **What it prints is not passed on as it is.** [`day`] and [`plan`] rebuild it from the fields the server takes, so
-//!   nothing else leaves the machine whatever it prints: no prompt, path, session or account.
+//!   nothing else leaves the machine whatever it prints: no prompt, path, session's id or account.
 //! - **A repository is named only where the memory already knows the person works in it** ([`Repos`]): it answers with
 //!   the names their own sessions gave it, and use anywhere else is sent as naming none. So no project of theirs is
 //!   named that a session of theirs hasn't.
+//!
+//! - **Another person's sessions are left out.** The logs hold those of everyone who signed in here, so it asks which the
+//!   memory has as someone else's ([`Whose`]), by a digest of each id: the one thing said of a session.
 //!
 //! It holds the logs it reads in memory, so a long stretch is read [`WINDOW`] days at a time, the newest first, each in a
 //! process of its own and sent before the next is read. Days that can't be read together are read one by one, and one
@@ -28,7 +31,7 @@
 //! A day already sent as it is isn't sent again. `AMPUP_MEMORY_USAGE=off` turns it off here, whatever the org says, as
 //! do `AMPUP_MEMORY_CAPTURE=off` and personal mode.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
@@ -191,6 +194,7 @@ pub async fn run() -> Result<()> {
     let mut state = State::of(&client).await;
     let mut repos = Repos::default();
     let mut by_agent = false;
+    let mut whose = false;
     let mut told_of_failures = false;
     // Asked first: where the org doesn't take it (or its server is from before this), nothing is fetched or read.
     let asked = client.post("/usage/local", &json!({"check": true})).await;
@@ -203,6 +207,7 @@ pub async fn run() -> Result<()> {
         Ok(v) => {
             repos = Repos::of(&v["repos"]);
             by_agent = v["by_agent"] == true;
+            whose = v["whose"] == true;
             told_of_failures = v["failures"] == true;
             v["local_usage"] == true
         }
@@ -225,13 +230,28 @@ pub async fn run() -> Result<()> {
         // So are those sent before the memory kept which agent each kind of work and skill was in.
         || (by_agent && state.v["by_agent"] != true)
     {
-        for k in ["last_day", "todo", "unread"] {
+        for k in ["last_day", "todo", "unread", "sent_to"] {
             state.v[k] = Value::Null;
         }
     }
+    // Days sent before the memory said whose a session is may hold another person's: they are read again, and sent only
+    // where they do and their logs are still all there, as an agent deletes its old ones.
+    if whose
+        && state.v["whose"] != true
+        && let Some(d) = state.v["last_day"].as_i64()
+    {
+        state.v["sent_to"] = json!(d - 3);
+        state.v["last_day"] = Value::Null;
+    }
     state.v["repos"] = json!(repos.0);
     state.v["by_agent"] = json!(by_agent);
-    let failed = match collect_and_send(&client, &mut state, &repos, by_agent).await {
+    state.v["whose"] = json!(whose);
+    let takes = Takes {
+        repos,
+        by_agent,
+        whose,
+    };
+    let failed = match collect_and_send(&client, &mut state, &takes).await {
         Ok(()) => return Ok(()),
         Err(e) => e,
     };
@@ -259,12 +279,7 @@ pub async fn run() -> Result<()> {
 /// cut off goes on where it stopped. Days that can't be read together are read one by one, and one that can't be read
 /// alone is left out (`unread`) and the rest read: it is tried again after [`AFTER_FAILURE`], or by another version
 /// of this client. Fails by the first of those, once all is done.
-async fn collect_and_send(
-    client: &Client,
-    state: &mut State,
-    repos: &Repos,
-    by_agent: bool,
-) -> Result<()> {
+async fn collect_and_send(client: &Client, state: &mut State, takes: &Takes) -> Result<()> {
     let today = (now() / 86_400) as i64;
     let oldest = today - FIRST_DAYS + 1;
     let listed = |v: &Value| -> BTreeSet<i64> {
@@ -309,7 +324,7 @@ async fn collect_and_send(
                     // As they stand now: the newest days' scan said so.
                     found["plans"] = Value::Null;
                 }
-                if !send(client, state, &found, repos, by_agent).await? {
+                if !send(client, state, &found, takes).await? {
                     return Ok(());
                 }
                 todo.retain(|d| *d < from);
@@ -349,6 +364,9 @@ async fn collect_and_send(
     let _ = std::fs::remove_dir_all(dir().join("cache-older"));
     if todo.is_empty() {
         state.v["one_by_one"] = Value::Null;
+        if unread.is_empty() {
+            state.v["sent_to"] = Value::Null;
+        }
     }
     // A day no longer collected needs no hash.
     let before = date(oldest - 1);
@@ -520,20 +538,128 @@ fn lowest_priority(node: &Path) -> Command {
     Command::new(node)
 }
 
-/// Sends the days of `found` that changed since they were last sent, and its plans; whether the org still takes them.
-async fn send(
-    client: &Client,
-    state: &mut State,
-    found: &Value,
-    repos: &Repos,
+/// What the org's memory takes, as it answered.
+struct Takes {
+    repos: Repos,
+    /// A kind of work and a skill may name their agent.
     by_agent: bool,
-) -> Result<bool> {
+    /// It says whose a session is ([`Whose`]).
+    whose: bool,
+}
+
+/// The sessions asked of in one request.
+const ASKED: usize = 5000;
+
+/// Whose the sessions in the logs are, as the memory has them, each by the digest the collector gives it.
+#[derive(Default)]
+struct Whose {
+    /// By day and session: who last took one up may not be who began it.
+    mine: BTreeSet<(String, String)>,
+    theirs: BTreeSet<(String, String)>,
+    /// The days of which another person's totals from this machine already hold what was recorded as nobody's.
+    counted: BTreeSet<String>,
+    /// The tokens this machine last sent of each day.
+    sent: BTreeMap<String, u64>,
+}
+
+/// The day and the session of each row of a day's, where it says one as the collector does.
+fn sessions(day: &Value) -> Vec<(String, String)> {
+    let Some(d) = name(&day["day"], 10, "-") else {
+        return vec![];
+    };
+    (["use", "work", "skills"].iter())
+        .flat_map(|k| day[k].as_array().into_iter().flatten())
+        .filter_map(|r| r["session"].as_str())
+        .filter(|s| s.len() == 32 && s.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')))
+        .map(|s| (d.clone(), s.to_string()))
+        .collect()
+}
+
+impl Whose {
+    async fn of(client: &Client, machine: &str, found: &[Value]) -> Result<Self> {
+        let asked: BTreeSet<(String, String)> = found.iter().flat_map(sessions).collect();
+        let asked: Vec<(String, String)> = asked.into_iter().collect();
+        let mut all = Self::default();
+        for some in asked.chunks(ASKED) {
+            let mut by: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+            for (day, s) in some {
+                by.entry(day).or_default().push(s);
+            }
+            let ask = json!({"machine": machine, "whose": by});
+            let v = client.post("/usage/local", &ask).await?;
+            let said = |k: &str| -> Vec<(String, String)> {
+                (v[k].as_object().into_iter().flatten())
+                    .flat_map(|(d, ids)| {
+                        (ids.as_array().into_iter().flatten())
+                            .filter_map(|s| Some((d.clone(), s.as_str()?.to_string())))
+                    })
+                    .collect()
+            };
+            all.mine.extend(said("mine"));
+            all.theirs.extend(said("theirs"));
+            let counted = v["counted"].as_array().into_iter().flatten();
+            all.counted
+                .extend(counted.filter_map(|d| d.as_str().map(String::from)));
+            let sent = v["sent"].as_object().into_iter().flatten();
+            all.sent
+                .extend(sent.filter_map(|(d, n)| Some((d.clone(), n.as_u64()?))));
+        }
+        Ok(all)
+    }
+
+    /// Takes out of a day's rows what another person's totals count; whether there was any.
+    fn leave_out(&self, day: &mut Value) -> bool {
+        let d = day["day"].as_str().unwrap_or_default().to_string();
+        let counted = self.counted.contains(&d);
+        let mut any = false;
+        for k in ["use", "work", "skills"] {
+            let Some(rows) = day[k].as_array_mut() else {
+                continue;
+            };
+            let all = rows.len();
+            rows.retain(|r| {
+                let of = (d.clone(), r["session"].as_str().unwrap_or_default().into());
+                !self.theirs.contains(&of) && (!counted || self.mine.contains(&of))
+            });
+            any |= rows.len() < all;
+        }
+        any
+    }
+}
+
+/// Sends the days of `found` that changed since they were last sent, and its plans; whether the org still takes them.
+async fn send(client: &Client, state: &mut State, found: &Value, takes: &Takes) -> Result<bool> {
     let id = machine()?;
     let mut days: Vec<(String, Value, String)> = vec![];
-    for v in found["days"].as_array().into_iter().flatten() {
-        let Some((name, body)) = day(v, repos, by_agent) else {
+    let mut read = found["days"].as_array().cloned().unwrap_or_default();
+    let whose = match takes.whose && !read.is_empty() {
+        true => Whose::of(client, &id, &read).await?,
+        false => Whose::default(),
+    };
+    let sent_to = state.v["sent_to"].as_i64().map(date);
+    for v in &mut read {
+        let all: u64 = (v["use"].as_array().into_iter().flatten())
+            .flat_map(|u| ["input", "cache_write", "cache_read", "output"].map(|k| count(&u[k])))
+            .sum();
+        let left_out = whose.leave_out(v);
+        let Some((name, mut body)) = day(v, &takes.repos, takes.by_agent) else {
             continue;
         };
+        let sent = state.v["days"][&name].is_string();
+        let gone = || whose.sent.get(&name).is_some_and(|n| all < *n);
+        if sent && sent_to.as_ref().is_some_and(|d| name <= *d) && (!left_out || gone()) {
+            continue;
+        }
+        // All of it another's: said only in place of a day sent before.
+        let empty = ["use", "work", "skills"]
+            .iter()
+            .all(|k| body[k] == json!([]));
+        if empty && left_out && !sent {
+            continue;
+        }
+        if whose.counted.contains(&name) {
+            body["shared"] = json!(true);
+        }
         let hash = hex(&sha2::Sha256::digest(body.to_string().as_bytes()))[..16].to_string();
         if state.v["days"][&name] != hash {
             days.push((name, body, hash));
@@ -648,7 +774,7 @@ fn uses(v: &Value, repos: &Repos) -> Vec<Value> {
         "calls",
     ];
     type Key = (String, String, Option<String>);
-    let mut by: std::collections::BTreeMap<Key, [u64; 6]> = Default::default();
+    let mut by: BTreeMap<Key, [u64; 6]> = Default::default();
     for u in v.as_array().into_iter().flatten() {
         let Some(agent) = name(&u["agent"], 40, "-_") else {
             continue;
@@ -701,7 +827,7 @@ fn named_rows<const N: usize>(
     counts: [&str; N],
     by_agent: bool,
 ) -> Vec<Value> {
-    let mut by: std::collections::BTreeMap<(Option<String>, String), [u64; N]> = Default::default();
+    let mut by: BTreeMap<(Option<String>, String), [u64; N]> = Default::default();
     for r in v[list].as_array().into_iter().flatten() {
         let Some(n) = name(&r[key], max, more) else {
             continue;

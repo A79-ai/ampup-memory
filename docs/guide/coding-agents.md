@@ -231,7 +231,10 @@ fetches once from nodejs.org (a 50 to 90 MB download, checked against a pinned c
 runs with no network access and can write only to its own cache.
 
 The first send covers the last 60 days, some of which may be from before the org turned it on; later ones cover what is
-new. It counts every session of those agents on the machine, whichever project or org it was for. It names a git repository
+new. It counts every session of those agents on the machine, whichever project or org it was for, but for those the org
+has as another member's. Where two people, or one person with two accounts, sign in on one machine, a session is counted for
+the one it was recorded as that day, and what was recorded as nobody's for the first to send that day. To tell them apart,
+the client asks with a digest of each session's id, which is kept nowhere. It names a git repository
 only where one of the person's own remembered sessions already named it to the memory: use anywhere else, a project of
 their own among it, is counted as in no known repository. Repositories are told apart by name alone, so two of one
 name are one. Once no remembered session names a repository, its name is shown on no use either.

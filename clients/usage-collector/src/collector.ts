@@ -1,8 +1,9 @@
 // What a person's coding agents used, by day, as `POST /usage/local` takes it (crates/memstore/src/local_usage.rs).
 // CodeBurn's parser (https://github.com/getagentseal/codeburn, MIT) reads each agent's own logs on this machine; this
-// adds its calls up into totals and prints them. No prompt, path or session is printed; of a project, the name of its
+// adds its calls up into totals and prints them. No prompt, path or session id is printed; of a project, the name of its
 // git repository where it has an origin, which the client passes on only for those its server already knows of the
-// person (crates/memstore-client/src/usage.rs).
+// person (crates/memstore-client/src/usage.rs). Each row says which session it is of by a digest of its id, which the
+// client adds up over once it has left out those recorded as another person's.
 //
 // The client runs it (crates/memstore-client/src/usage.rs) under Node's permission model with no `--allow-net`, no
 // child processes and one folder it may write: it can't send anything itself.
@@ -13,6 +14,7 @@
 // time, each in a process of its own, and a run reads only the logs that overlap its days: not one last written to
 // before them, nor one that begins after them (begins.ts).
 import "./sandbox.js";
+import { createHash } from "node:crypto";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -22,6 +24,7 @@ import { billableOutputTokens } from "codeburn/src/models.js";
 import { FIRST_PAINT_MTIME_MARGIN_MS, parseAllSessions, withColdFirstPaintFloor } from "codeburn/src/parser.js";
 
 type Use = {
+  session: string;
   agent: string;
   model: string;
   repo?: string;
@@ -32,8 +35,8 @@ type Use = {
   output: number;
   calls: number;
 };
-type Work = { agent: string; kind: string; turns: number; tokens: number };
-type Skill = { agent: string; name: string; turns: number };
+type Work = { session: string; agent: string; kind: string; turns: number; tokens: number };
+type Skill = { session: string; agent: string; name: string; turns: number };
 type Day = { use: Map<string, Use>; work: Map<string, Work>; skills: Map<string, Skill> };
 
 /** The agents the client's hooks name otherwise (`Harness::session_name`, crates/memstore-client/src/hook.rs). */
@@ -50,17 +53,27 @@ function repoOf(path: string): string | undefined {
   return origin ? originRepoName(origin) : undefined;
 }
 
-function work(d: Day, agent: string, kind: string) {
-  const key = `${agent}\n${kind}`;
+/** A session by a digest of the id its agent's hooks give it (`fingerprint`, crates/memstore/src/local_usage.rs): a
+ * subagent's use is the session's that started it. None where the parser's only name for it is a path. */
+function fingerprint(s: { sessionId: string; isSidechain?: boolean; parentSessionId?: string }): string {
+  const named = (s.isSidechain && s.parentSessionId) || s.sessionId;
+  if (/[\\/]/.test(named)) return "";
+  // An older Codex log is named by its file alone, which ends with the id.
+  const id = /^rollout-.+?-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/.exec(named)?.[1] ?? named;
+  return createHash("sha256").update(id).digest("hex").slice(0, 32);
+}
+
+function work(d: Day, session: string, agent: string, kind: string) {
+  const key = `${session}\n${agent}\n${kind}`;
   let w = d.work.get(key);
-  if (!w) d.work.set(key, (w = { agent, kind, turns: 0, tokens: 0 }));
+  if (!w) d.work.set(key, (w = { session, agent, kind, turns: 0, tokens: 0 }));
   return w;
 }
 
-function skill(d: Day, agent: string, name: string) {
-  const key = `${agent}\n${name}`;
+function skill(d: Day, session: string, agent: string, name: string) {
+  const key = `${session}\n${agent}\n${name}`;
   let s = d.skills.get(key);
-  if (!s) d.skills.set(key, (s = { agent, name, turns: 0 }));
+  if (!s) d.skills.set(key, (s = { session, agent, name, turns: 0 }));
   return s;
 }
 
@@ -88,6 +101,7 @@ async function days(first: string, last?: string) {
   for (const project of result) {
     const repo = repoOf(project.projectPath);
     for (const session of project.sessions) {
+      const of = fingerprint(session);
       for (const turn of session.turns) {
         const skills = new Set<string>();
         // A turn is one agent's: its session's.
@@ -98,10 +112,10 @@ async function days(first: string, last?: string) {
           // Claude Code's own stand-ins for a reply name no model.
           if (!d || c.model === "<synthetic>") continue;
           const agent = AGENTS[c.provider] ?? c.provider;
-          const key = `${agent}\n${c.model}\n${repo ?? ""}`;
+          const key = `${of}\n${agent}\n${c.model}\n${repo ?? ""}`;
           let u = d.use.get(key);
           if (!u) {
-            u = { agent, model: c.model, ...(repo ? { repo } : {}), input: 0, cache_write: 0, cache_write_1h: 0, cache_read: 0, output: 0, calls: 0 };
+            u = { session: of, agent, model: c.model, ...(repo ? { repo } : {}), input: 0, cache_write: 0, cache_write_1h: 0, cache_read: 0, output: 0, calls: 0 };
             d.use.set(key, u);
           }
           const one = {
@@ -119,14 +133,14 @@ async function days(first: string, last?: string) {
           // A record of tokens beside a call already counted is no call of its own.
           u.calls += c.supplementaryAccounting ? 0 : (c.requestCount ?? 1);
           // Its tokens on its own day, as `use` has them; the turn itself on the day it began.
-          work(d, agent, turn.category).tokens += one.input + one.cache_write + one.cache_read + one.output;
+          work(d, of, agent, turn.category).tokens += one.input + one.cache_write + one.cache_read + one.output;
           for (const s of c.skills) skills.add(s);
         }
         const d = turn.assistantCalls.length ? day(turn.timestamp) : undefined;
         if (!d) continue;
         // The part of a turn that went on in another project is not a turn of its own.
-        work(d, whose, turn.category).turns += turn.projectContinuation ? 0 : 1;
-        for (const s of skills) skill(d, whose, s).turns += 1;
+        work(d, of, whose, turn.category).turns += turn.projectContinuation ? 0 : 1;
+        for (const s of skills) skill(d, of, whose, s).turns += 1;
       }
     }
   }
@@ -134,9 +148,9 @@ async function days(first: string, last?: string) {
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([key, d]) => ({
       day: key,
-      use: [...d.use.values()].sort((a, b) => a.agent.localeCompare(b.agent) || a.model.localeCompare(b.model) || (a.repo ?? "").localeCompare(b.repo ?? "")),
-      work: [...d.work.values()].sort((a, b) => a.agent.localeCompare(b.agent) || a.kind.localeCompare(b.kind)),
-      skills: [...d.skills.values()].sort((a, b) => a.agent.localeCompare(b.agent) || a.name.localeCompare(b.name)),
+      use: [...d.use.values()].sort((a, b) => a.agent.localeCompare(b.agent) || a.model.localeCompare(b.model) || (a.repo ?? "").localeCompare(b.repo ?? "") || a.session.localeCompare(b.session)),
+      work: [...d.work.values()].sort((a, b) => a.agent.localeCompare(b.agent) || a.kind.localeCompare(b.kind) || a.session.localeCompare(b.session)),
+      skills: [...d.skills.values()].sort((a, b) => a.agent.localeCompare(b.agent) || a.name.localeCompare(b.name) || a.session.localeCompare(b.session)),
     }));
 }
 

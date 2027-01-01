@@ -9,6 +9,10 @@
 //! has. A machine names a repository only where the person's own sessions already did ([`Repos`]), and one they
 //! didn't is kept as none.
 //!
+//! A machine counts every session its agents logged, and more than one person may have signed in on it. So it first asks
+//! which are recorded as another's, by a digest of each id ([`whose`]), and leaves those out; what no session was
+//! recorded of is in the totals of one person alone ([`Day::shared`]).
+//!
 //! A machine that couldn't work them out says at which step instead ([`failed`]): that is logged and counted, and kept
 //! nowhere.
 
@@ -19,6 +23,7 @@ use anyhow::{Result, anyhow};
 use prometheus::IntCounterVec;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::Digest;
 
 use crate::auth::acl::norm_id;
 use crate::session_usage::ModelUsage;
@@ -101,6 +106,10 @@ struct Day {
     work: Vec<Work>,
     #[serde(default)]
     skills: Vec<Skill>,
+    /// Only what the person's own recorded sessions used: the rest of that day on the machine is in the totals of
+    /// another who sends from it ([`whose`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    shared: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -369,6 +378,143 @@ pub async fn keep(store: &Store, scope: &Scope, who: &Principal, args: &Value) -
         store.forget_usage_days(&scope.namespace(), &me).await?;
     }
     Ok(days)
+}
+
+/// The most sessions one request may ask of.
+const WHOSE_MAX: usize = 5000;
+
+/// A `POST /usage/local` that asks whose the sessions a machine logged are.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Whose {
+    machine: String,
+    /// The sessions used on each day ([`Day::day`]), each as its [`fingerprint`].
+    whose: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// One person's record of a session: an agent's session is several where it went on under another sign-in.
+struct Record {
+    began: i64,
+    person: String,
+    /// Its use is known without a machine's word.
+    known: bool,
+}
+
+/// A session as a machine names it in asking whose it is: a digest of the id its agent gave it, which tells nothing of
+/// one the memory doesn't already hold.
+fn fingerprint(id: &str) -> String {
+    let mut hex = crate::auth::hex(&sha2::Sha256::digest(id.as_bytes()));
+    hex.truncate(32);
+    hex
+}
+
+/// Whose the sessions are that `who`'s machine logged (`args`), day by day, so that none is counted for two people who
+/// signed in on it: `mine`, recorded as theirs; `theirs`, recorded as another's whose use is known without this
+/// machine's word, or who sends from it too; and `counted`, the days of which another person's totals from this machine
+/// already hold what was recorded as nobody's (up to their last send: what is used after it on that day, and recorded as
+/// nobody's, is in neither's). `sent` is the tokens the machine last sent of each day as `who`'s. Names no one, and
+/// keeps nothing.
+pub async fn whose(store: &Store, scope: &Scope, who: &Principal, args: &Value) -> Result<Value> {
+    let asked: Whose =
+        serde_json::from_value(args.clone()).map_err(|e| refuse(format!("usage: {e}")))?;
+    named("machine", &asked.machine, 64, "-")?;
+    let sessions: BTreeSet<&String> = asked.whose.values().flatten().collect();
+    if asked.whose.values().map(BTreeSet::len).sum::<usize>() > WHOSE_MAX
+        || asked.whose.len() > DAYS_MAX
+    {
+        return Err(refuse(format!(
+            "at most {WHOSE_MAX} sessions and {DAYS_MAX} days at once"
+        )));
+    }
+    let me = norm_id(who.user().trim());
+    let org = scope.org_name().unwrap_or(crate::DEFAULT_ORG);
+    let made = since(&store.directory().await?.dir, org);
+    let mut here = store.usage_days(scope, made).await?;
+    here.retain(|r| r.machine == asked.machine);
+    let mut records: HashMap<String, Vec<Record>> = HashMap::new();
+    for l in crate::sessions::list(store, scope).await?.iter() {
+        let Some((s, id)) = (l.session.as_ref()).and_then(|s| Some((s, s.thread.as_deref()?)))
+        else {
+            continue;
+        };
+        let person = norm_id(&l.asker);
+        let late = crate::sessions::backfilled(l);
+        // Another's the page leaves out (a program's, one read from old logs later) is nobody's here.
+        if !crate::agent_sessions::shown(l, None)
+            || (person != me && (late || crate::sessions::automated(l)))
+        {
+            continue;
+        }
+        let id = fingerprint(id);
+        if sessions.contains(&id) {
+            records.entry(id).or_default().push(Record {
+                // One read from an old log gives way to any kept as it ran.
+                began: if late { i64::MIN } else { l.asked_at },
+                person,
+                known: s.usage.as_ref().is_some_and(|u| u.tokens() > 0),
+            });
+        }
+    }
+    let (mut mine, mut theirs) = (BTreeMap::new(), BTreeMap::new());
+    for (day, ids) in &asked.whose {
+        let end = chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d")
+            .ok()
+            .and_then(|d| d.succ_opt())
+            .and_then(|d| d.and_hms_opt(0, 0, 0))
+            .ok_or_else(|| refuse("day is a date, YYYY-MM-DD"))?
+            .and_utc()
+            .timestamp_micros();
+        for id in ids {
+            let Some(all) = records.get(id) else {
+                continue;
+            };
+            // That day it was the one's who last took it up by then, or whose it was first.
+            let of = (all.iter().filter(|r| r.began < end))
+                .max_by_key(|r| r.began)
+                .or_else(|| all.iter().min_by_key(|r| r.began));
+            let Some(of) = of else {
+                continue;
+            };
+            let known = || all.iter().any(|r| r.person == of.person && r.known);
+            let list = match of.person == me {
+                true => &mut mine,
+                false if known() || here.iter().any(|r| r.person == of.person) => &mut theirs,
+                false => continue,
+            };
+            list.entry(day).or_insert_with(Vec::new).push(id);
+        }
+    }
+    let (mut counted, mut sent) = (vec![], BTreeMap::new());
+    for day in asked.whose.keys() {
+        // Who holds what was recorded as nobody's: of those whose totals aren't marked as without it, the first by
+        // name, as two clients from before the mark each sent it.
+        let mut holds: Option<&str> = None;
+        for r in here.iter().filter(|r| r.day == *day) {
+            let body: Value = serde_json::from_str(&r.body).unwrap_or_default();
+            if r.person == me {
+                let n = |u: &Value, k: &str| u[k].as_u64().unwrap_or_default();
+                let used = body["use"].as_array().into_iter().flatten();
+                let tokens: u64 = used
+                    .map(|u| {
+                        ["input", "cache_write", "cache_read", "output"]
+                            .iter()
+                            .map(|k| n(u, k))
+                            .sum::<u64>()
+                    })
+                    .sum();
+                sent.insert(day, tokens);
+            }
+            if body["shared"] != true {
+                holds = Some(holds.map_or(&r.person, |h| h.min(&r.person)));
+            }
+        }
+        if holds.is_some_and(|p| p != me) {
+            counted.push(day);
+        }
+    }
+    Ok(
+        json!({"local_usage": true, "mine": mine, "theirs": theirs, "counted": counted, "sent": sent}),
+    )
 }
 
 /// The agents whose use every client that sends totals counts.
