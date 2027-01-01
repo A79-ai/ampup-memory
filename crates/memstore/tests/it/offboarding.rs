@@ -79,6 +79,7 @@ const ALICE_FILE_KEY: &str = "msk_plain_file_key_in_alices_name";
 /// was compacted and that org committed enough for the table to show it no more.
 /// And, while `fails` holds a table, no load of it is answered; once `unheard` does, its next update is made, and answered
 /// as if it had failed.
+/// And, once `marks` holds a namespace, the next removal of a sweep mark there waits.
 /// And, once `before` holds a table and some work, does the work before each of its next updates of that table, or once
 /// the ledger's update that lists a commit of a scope is made.
 struct DemoteMidForget {
@@ -109,6 +110,9 @@ struct DemoteMidForget {
     before: std::sync::Mutex<Option<Before>>,
     fails: std::sync::Mutex<Option<TableIdent>>,
     unheard: std::sync::Mutex<Option<TableIdent>>,
+    /// Refuses a snapshot with nothing new in it.
+    no_empty: AtomicBool,
+    marks: std::sync::Mutex<Option<Held>>,
 }
 
 type After = Box<dyn FnOnce() + Send>;
@@ -202,6 +206,8 @@ impl DemoteMidForget {
             before: Default::default(),
             fails: Default::default(),
             unheard: Default::default(),
+            no_empty: Default::default(),
+            marks: Default::default(),
             holds: Default::default(),
             stalls: Default::default(),
             dropped: Default::default(),
@@ -452,6 +458,24 @@ impl Catalog for DemoteMidForget {
         self.inner.register_table(table, location).await
     }
     async fn update_table(&self, commit: TableCommit) -> iceberg::Result<Table> {
+        // The library shows what a commit holds only as it prints.
+        let said = match self.no_empty.load(Ordering::SeqCst) {
+            true => format!("{commit:?}"),
+            false => String::new(),
+        };
+        if said.contains("memstore.passes-ended") || said.contains("memstore.mark-changed") {
+            let kind = iceberg::ErrorKind::DataInvalid;
+            return Err(iceberg::Error::new(kind, "nothing new in it"));
+        }
+        // A swap sets the mark, in the commit of its snapshot.
+        if said.contains("memstore.sweep-from") && !said.contains("AddSnapshot") {
+            let ns = commit.identifier().namespace().clone();
+            let held = self.marks.lock().unwrap().take_if(|h| h.ns == ns);
+            if let Some(held) = held {
+                let _ = held.reached.send(());
+                let _ = held.go.await;
+            }
+        }
         let work = {
             let mut before = self.before.lock().unwrap();
             let of = |b: &&mut Before| b.table == *commit.identifier() && b.lists.is_none();
@@ -1149,6 +1173,8 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         before: Default::default(),
         fails: Default::default(),
         unheard: Default::default(),
+        no_empty: Default::default(),
+        marks: Default::default(),
     });
     // The operator's admin key, and a plain file key the keys file gives alice's name.
     let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
@@ -5436,6 +5462,8 @@ async fn a_delete_another_server_compacts_under_finishes_and_leaves_nothing() {
         before: Default::default(),
         fails: Default::default(),
         unheard: Default::default(),
+        no_empty: Default::default(),
+        marks: Default::default(),
     });
     let store = Store::new(served.clone());
     let acme = Scope::org("acme").unwrap();
@@ -7279,6 +7307,8 @@ async fn a_review_under_way_shows_no_model_what_was_forgotten() {
         before: Default::default(),
         fails: Default::default(),
         unheard: Default::default(),
+        no_empty: Default::default(),
+        marks: Default::default(),
     });
     let now = || Store::new(catalog.clone());
     now().ensure_scope(&Scope::Org).await.unwrap();
@@ -9006,6 +9036,8 @@ async fn a_forget_cut_short_is_made_again_by_the_next_flush() {
         before: Default::default(),
         fails: Default::default(),
         unheard: Default::default(),
+        no_empty: Default::default(),
+        marks: Default::default(),
     });
     let store = Store::new(served.clone());
     let carol = "carol@acme.com";
@@ -10035,6 +10067,8 @@ async fn an_import_empties_a_purged_name_before_it_makes_the_team() {
         before: Default::default(),
         fails: Default::default(),
         unheard: Default::default(),
+        no_empty: Default::default(),
+        marks: Default::default(),
     });
     let url = servers(&store, &issuer, vec![served.clone()])
         .await
@@ -10383,6 +10417,8 @@ async fn a_team_made_again_during_its_purge_keeps_what_is_written_in_it() {
             before: Default::default(),
             fails: Default::default(),
             unheard: Default::default(),
+            no_empty: Default::default(),
+            marks: Default::default(),
         })
     };
     let (served, other) = (through(), through());
@@ -10717,6 +10753,8 @@ async fn a_delete_by_source_leaves_no_record_without_its_text() {
                 before: Default::default(),
                 fails: Default::default(),
                 unheard: Default::default(),
+                no_empty: Default::default(),
+                marks: Default::default(),
             })
         };
         let held = |ns: &str| {
@@ -10855,6 +10893,8 @@ fn sends_again(catalog: &Arc<dyn Catalog>, store: &Store) -> Arc<DemoteMidForget
         before: Default::default(),
         fails: Default::default(),
         unheard: Default::default(),
+        no_empty: Default::default(),
+        marks: Default::default(),
     })
 }
 
@@ -11408,6 +11448,8 @@ async fn a_purge_that_ends_a_stopped_rewrite_keeps_every_other_fact() {
         before: Default::default(),
         fails: Default::default(),
         unheard: Default::default(),
+        no_empty: Default::default(),
+        marks: Default::default(),
     });
     let acme = Scope::org("acme").unwrap();
     for tag in ["xqstays", "xqstaystoo"] {
@@ -11541,6 +11583,8 @@ async fn a_team_purge_ends_only_once_its_folder_is_empty() {
         before: Default::default(),
         fails: Default::default(),
         unheard: Default::default(),
+        no_empty: Default::default(),
+        marks: Default::default(),
     });
     let urls = servers(&store, &issuer, vec![served.clone(), catalog.clone()]).await;
     let (a, b) = (urls[0].as_str(), urls[1].as_str());
@@ -11863,6 +11907,8 @@ async fn a_save_held_while_a_local_table_is_swept_leaves_it_readable() {
             before: Default::default(),
             fails: Default::default(),
             unheard: Default::default(),
+            no_empty: Default::default(),
+            marks: Default::default(),
         });
         plain.ensure_scope(&acme).await.unwrap();
         for tag in ["one", "two"] {
@@ -11962,6 +12008,8 @@ async fn a_failed_saves_other_append_leaves_no_text_behind() {
         before: Default::default(),
         fails: Default::default(),
         unheard: Default::default(),
+        no_empty: Default::default(),
+        marks: Default::default(),
     });
     let store = Store::new(served.clone());
     store.ensure_scope(&acme).await.unwrap();
@@ -12119,6 +12167,51 @@ async fn a_save_waiting_for_the_ledger_is_refused_once_its_person_is_forgotten()
     let why = theirs.await.unwrap().unwrap_err().to_string();
     assert!(why.contains("nothing was saved"), "{why}");
     assert_eq!(files_with(dir.path(), "xqwaits"), Vec::<PathBuf>::new());
+}
+
+/// An update that gets no answer is given up on, but not the removal of a rewrite's sweep mark on a catalog where that
+/// carries no condition: landing later, it could take off the mark of a later rewrite.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sweep_marks_removal_is_waited_for() {
+    if !crate::own_process("offboarding::a_sweep_marks_removal_is_waited_for") {
+        return;
+    }
+    // SAFETY: this test runs in a process of its own (`own_process`), before any store.
+    unsafe { std::env::set_var("AMPUP_MEMORY_TEST", "update_within_ms=1500") };
+    let dir = tempfile::tempdir().unwrap();
+    let plain = crate::local_store(dir.path()).await;
+    let acme = Scope::org("acme").unwrap();
+    plain.ensure_scope(&acme).await.unwrap();
+    let record = Episode::new("note:xqmark", b"xqmark text", &["*"]);
+    let one = std::slice::from_ref(&record);
+    plain.commit(&acme, "test", one, &[]).await.unwrap();
+    let target = AclTarget::Episode(record.episode_id.clone());
+    plain
+        .retract_episodes(&acme, "test", &target)
+        .await
+        .unwrap();
+
+    let served = DemoteMidForget::on(plain.catalog());
+    served.no_empty.store(true, Ordering::SeqCst);
+    let (reached, at) = tokio::sync::oneshot::channel();
+    let (go, told) = tokio::sync::oneshot::channel();
+    let ns = NamespaceIdent::new(acme.namespace());
+    *served.marks.lock().unwrap() = Some(Held {
+        ns,
+        reached,
+        go: told,
+    });
+    let store = Store::new(served.clone());
+    let purge = tokio::spawn(async move { store.purge_retracted_in(&acme.namespace()).await });
+    at.await.unwrap();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(
+        !purge.is_finished(),
+        "it went on while the removal may still land"
+    );
+    go.send(()).unwrap();
+    purge.await.unwrap().unwrap();
+    assert_eq!(files_with(dir.path(), "xqmark text"), Vec::<PathBuf>::new());
 }
 
 /// A server stops while it takes a save refused for a forgotten person out of storage, before either table's rows went:
@@ -12479,6 +12572,8 @@ async fn what_no_table_names_is_deleted_and_nothing_a_save_or_a_table_needs() {
         before: Default::default(),
         fails: Default::default(),
         unheard: Default::default(),
+        no_empty: Default::default(),
+        marks: Default::default(),
     });
     let acme = Scope::org("acme").unwrap();
     let mut said: Vec<String> = (0..16).map(|n| format!("xqkept{n}")).collect();
@@ -12723,6 +12818,8 @@ async fn a_checked_commit_whose_answer_was_lost_keeps_its_text() {
         before: Default::default(),
         fails: Default::default(),
         unheard: Default::default(),
+        no_empty: Default::default(),
+        marks: Default::default(),
     });
     let store = Store::new(loses.clone());
     let e = Episode::new("note:kept", b"xqkeptbody", &["*"]).version_of("notes/xqkept");
@@ -13783,6 +13880,8 @@ async fn writes_under_way_read_the_directory_once_after_a_forget_or_are_not_save
         before: Default::default(),
         fails: Default::default(),
         unheard: Default::default(),
+        no_empty: Default::default(),
+        marks: Default::default(),
         armed: Default::default(),
         rewrite: Default::default(),
         leaves: Default::default(),

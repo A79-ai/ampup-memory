@@ -21213,6 +21213,9 @@ impl std::fmt::Display for MayHaveLanded {
 /// so one try more would tell; the rest are for a catalog that shows a commit late.
 const FILES_GONE_TRIES: u32 = 5;
 
+/// Tries of an append that got no answer in time, before it is given up on: each takes as long as the catalog is given.
+const UNANSWERED_TRIES: u32 = 2;
+
 /// When the ledger is read for a commit whose answer was lost, each after the one before ([`Store::append_to_ledger`]):
 /// a catalog that failed is often back within seconds.
 const LOOK_AGAIN: [Duration; 4] = [
@@ -21261,6 +21264,7 @@ async fn commit_tries(
     let mut refused_tries: Vec<Refused> = vec![];
     // Tries in a row that found files the table names gone, and the table as it was.
     let mut files_gone = 0;
+    let mut unanswered = 0;
     let load = || async { Ok(catalog.load_table(table.identifier()).await?) };
     let mut table = match on_conflict {
         // `table` may be a cached copy: as the catalog has it now.
@@ -21432,6 +21436,14 @@ async fn commit_tries(
                 true => retry::OUTCOME_UNKNOWN,
                 false => retry::FILES_GONE,
             });
+        }
+        unanswered += u32::from(loads::no_answer(&e));
+        if unanswered >= UNANSWERED_TRIES {
+            // The ledger's caller looks for it itself ([`Store::append_to_ledger`]).
+            match on_conflict {
+                OnConflict::Recommit => anyhow::bail!("{}: {e:#}", retry::MAY_BE_SAVED),
+                OnConflict::Fail => return Err(e),
+            }
         }
         if attempt >= 400 {
             return Err(e);
