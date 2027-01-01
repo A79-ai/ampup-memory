@@ -323,6 +323,7 @@ write inline so deletion and replay can find their records immediately.
 |---|---|
 | `AMPUP_MEMORY_GITHUB_API`, `AMPUP_MEMORY_GITHUB_RAW` | GitHub's API (`https://api.github.com`) and its raw files (`https://raw.githubusercontent.com`), for a GitHub Enterprise server. |
 | `AMPUP_MEMORY_GITHUB_REVIEW_BOT` | How a review bot that posts from a person's account opens its reviews, so they are read as a bot's. |
+| `AMPUP_MEMORY_GITLAB_URL` (`https://gitlab.com`) | A self-hosted GitLab's address where `GITLAB_URL` is unset ([cli.md](cli.md)). |
 | `AMPUP_MEMORY_SLACK_API` (`https://slack.com`) | Slack's address, for a proxy. |
 | `AMPUP_MEMORY_SENTRY_URL`, `AMPUP_MEMORY_SENTRY_TOKEN_FILE` | Sentry's address where `SENTRY_URL` is unset, and a file that holds the token where `SENTRY_AUTH_TOKEN` is ([cli.md](cli.md)). |
 

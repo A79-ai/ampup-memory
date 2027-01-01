@@ -436,6 +436,7 @@ or no model. More in the [quickstart](https://docs.ampup.ai/ampup-memory/quickst
 | Local git history | `ampup-memory sources add git ~/code/my-repo` | None; no network | Commits: message, author, files touched |
 | GitHub issues and PRs | `ampup-memory sources add github OWNER/REPO` | `GITHUB_TOKEN`, `GH_TOKEN` or `gh auth token`; none for a public repo | Issues and pull requests |
 | Merged pull requests | `ampup-memory sources add github-prs OWNER/REPO` | A GitHub token, even for a public repo | Description, files, reviews and review threads; bots left out |
+| GitLab issues and MRs | `ampup-memory sources add gitlab GROUP/PROJECT` | `GITLAB_TOKEN`; none for a public project | Issues and merge requests |
 | A repository's skills | `ampup-memory sources add skills OWNER/REPO` | As for GitHub issues and PRs | Every `SKILL.md` on the default branch |
 | A Linear team | `ampup-memory sources add linear acme/ENG` | `LINEAR_API_KEY` in the server's environment | Issues, comments and linked PRs |
 | A Sentry project | `ampup-memory sources add sentry ORG/PROJECT` | `SENTRY_AUTH_TOKEN` or `sentry-cli login` | Issues: error, stack and activity |

@@ -74,6 +74,13 @@ instead, with the `git` on this machine and no network: each commit's message, a
 (lines added and removed, not the diff), on the checked-out branch, merges left out. `sources remove git PATH` stops
 reading it.
 
+`ampup-memory sources add gitlab GROUP/PROJECT [--since DATE]` reads a GitLab project's issues and merge requests
+(nested groups too, `group/subgroup/project`) every 10 minutes, with `GITLAB_TOKEN` (scope `read_api`) where the
+server runs; a public project needs none. `GITLAB_URL` points it at a self-hosted GitLab (default
+`https://gitlab.com`). The token is never stored, and the service doesn't get it, so for a private project run
+`serve --local` with it set. Confidential issues and comments aren't read. `sources remove gitlab GROUP/PROJECT`
+stops reading one.
+
 `ampup-memory sources add linear WORKSPACE/TEAM [--since DATE]` reads a Linear team's issues, with their comments
 and linked pull requests, every 10 minutes, with a personal API key in the server's environment, `LINEAR_API_KEY`.
 `WORKSPACE` is the workspace's URL key and `TEAM` the team's key (`acme/ENG`). The key is never stored; the service

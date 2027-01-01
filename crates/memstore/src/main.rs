@@ -1024,7 +1024,7 @@ enum SourcesCmd {
         /// What kind of source
         #[arg(value_parser = clap::builder::PossibleValuesParser::new(memstore::sources::KINDS))]
         kind: String,
-        /// What to read: OWNER/REPO for github
+        /// What to read: OWNER/REPO for github, GROUP/PROJECT for gitlab
         target: String,
         /// Read what changed since this date (YYYY-MM-DD or RFC 3339; default 30 days back)
         #[arg(long)]
