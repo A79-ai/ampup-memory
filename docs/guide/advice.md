@@ -189,6 +189,13 @@ Rules that matter:
   "hold_advice", "org", "keys"}`), when its situation is the conversation itself (going on with or steering work
   under way: the team writes those no note), or, where the scope curates, when its served runs scored worse.
   A note written in a broken form is refused, and the one before it stays.
+- **What one person votes against.** A vote against a note (`feedback_memory` on `advice:<key>`, or 👎 on its Studio
+  page) hides it from the person who gave it, at once, and from no one else; a question of its kind of task is still
+  routed to it, so they get no neighbouring note in its place (their own `mine:` note for that task, if they have
+  one, still is). `because` says for how long: `not_for_me` (or nothing) until they take the vote back
+  (`signal: "none"`), `wrong` and `outdated` until the note is next written. A vote that says why puts a team note in
+  front of the org's admins (Review, To decide; `/admin {"op": "disputed_advice"}` lists how many people and what they
+  said, never who), who keep it as it is (`keep_advice`, `keys`), edit it or hold it. Votes are no outcome: curation counts a run whose person had voted against the note on neither side.
 - **Personal notes.** A person with at least `AMPUP_MEMORY_ADVICE_MIN_NEW` (10) rewarded runs or sessions of their own
   also gets notes learned from those alone, served to them first, with no evidence bar.
 - **On its own.** Where an org's or team's admins set `advice: true`, `serve` learns every `AMPUP_MEMORY_ADVICE_SECS`

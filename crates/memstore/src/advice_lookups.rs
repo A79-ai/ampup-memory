@@ -58,6 +58,11 @@ pub struct Lookup {
     /// re-reads both ([`crate::sessions::revisit`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub beside: Option<String>,
+    /// The note the lookup was routed to that the person voted against, so it wasn't served to them
+    /// ([`crate::feedback::muted`]): their session is no evidence of how work goes without it, whatever else the lookup
+    /// served ([`muted_in`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub muted: Option<String>,
     /// Why it failed, for an `error`; else what went wrong on the way (the decisions model failed and the chat
     /// router routed, a fit check wasn't answered).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -199,6 +204,8 @@ struct Trace {
     trouble: Option<String>,
     /// The request routed or judged, newest ([`judged`]).
     judged: Option<Judged>,
+    /// The note routed to that the person voted against ([`muted`]).
+    muted: Option<String>,
 }
 
 tokio::task_local! {
@@ -228,6 +235,7 @@ fn fresh(moment: String, started: Instant, at: i64) -> RefCell<Trace> {
         items: None,
         trouble: None,
         judged: None,
+        muted: None,
     })
 }
 
@@ -262,7 +270,7 @@ pub async fn apart<F: std::future::Future>(f: F) -> F::Output {
     }) else {
         return f.await;
     };
-    let (out, (steps, trouble, judged)) = TRACE
+    let (out, (steps, trouble, judged, muted)) = TRACE
         .scope(fresh(moment, started, at), async move {
             let out = f.await;
             let noted = TRACE.with(|t| {
@@ -271,6 +279,7 @@ pub async fn apart<F: std::future::Future>(f: F) -> F::Output {
                     std::mem::take(&mut t.steps),
                     t.trouble.take(),
                     t.judged.take(),
+                    t.muted.take(),
                 )
             });
             (out, noted)
@@ -284,6 +293,9 @@ pub async fn apart<F: std::future::Future>(f: F) -> F::Output {
         }
         if t.judged.is_none() {
             t.judged = judged;
+        }
+        if t.muted.is_none() {
+            t.muted = muted;
         }
     });
     out
@@ -342,6 +354,17 @@ pub fn judged(request: &str, asked: Option<&str>) {
             asked,
         });
     });
+}
+
+/// The lookup under way was routed to note `key`, which the person voted against: kept with it ([`Lookup::muted`]).
+pub fn muted(key: String) {
+    let _ = TRACE.try_with(|t| t.borrow_mut().muted = Some(key));
+}
+
+/// The notes the lookups of session `s` were routed to and didn't serve, as its person voted against them
+/// ([`Lookup::muted`]), each once.
+pub fn muted_in(s: &crate::qa_log::SessionPart) -> std::collections::BTreeSet<String> {
+    s.lookups.iter().filter_map(|l| l.muted.clone()).collect()
 }
 
 /// Something went wrong on the way that the outcome alone doesn't say: kept with the lookup.
@@ -420,6 +443,7 @@ pub fn finish(outcome: &str, key: Option<&str>) -> Option<Lookup> {
                 items: step.and_then(|s| s.items).or(t.items),
                 own: own.filter(|o| o != ROUTED),
                 beside: None,
+                muted: t.muted.clone(),
                 error: t.trouble.clone(),
                 shared: None,
                 judged: t.judged.clone().map(Box::new),
@@ -438,7 +462,6 @@ pub fn failed(e: &anyhow::Error) -> Option<Lookup> {
     Some(l)
 }
 
-/// Adds `l` to a session's lookups, keeping the newest [`MAX`].
 /// The notes (`mine:` keys) session `s` was handed the learned preferences of ([`outcome::RECALLED`]), each once.
 pub fn recalled(s: &crate::qa_log::SessionPart) -> std::collections::BTreeSet<&str> {
     s.lookups
@@ -498,11 +521,19 @@ pub fn keep_shared(lookups: &mut Vec<std::sync::Arc<Lookup>>, l: Lookup) {
     }
 }
 
+/// Adds `l` to a session's lookups, keeping the newest [`MAX`]. One that alone says a note was muted in the session stays
+/// while any other can go: without it the session would count as one that went without the note ([`Lookup::muted`]).
 pub fn keep(lookups: &mut Vec<std::sync::Arc<Lookup>>, l: Lookup) {
     lookups.push(std::sync::Arc::new(l));
-    if lookups.len() > MAX {
-        let extra = lookups.len() - MAX;
-        lookups.drain(..extra);
+    while lookups.len() > MAX {
+        let said_again = |i: usize| {
+            let m = &lookups[i].muted;
+            m.is_none() || lookups[i + 1..].iter().any(|l| l.muted == *m)
+        };
+        let out = (0..lookups.len() - 1)
+            .find(|&i| said_again(i))
+            .unwrap_or_default();
+        lookups.remove(out);
     }
 }
 

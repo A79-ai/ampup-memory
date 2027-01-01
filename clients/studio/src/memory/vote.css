@@ -32,3 +32,72 @@
   color: var(--muted);
   font-size: 12px;
 }
+/* What a vote against an advice note did, and the question why, under the vote. */
+.ap-vote-wrap {
+  position: relative;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+}
+.ap-vote-said {
+  max-width: 250px;
+  text-align: right;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.ap-vote-why {
+  position: absolute;
+  z-index: 5;
+  top: calc(100% + 6px);
+  right: 0;
+  display: grid;
+  gap: 10px;
+  width: min(340px, 80vw);
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface, var(--bg, #fff));
+  box-shadow: 0 8px 24px rgb(0 0 0 / 14%);
+  font-size: 13px;
+  font-weight: 400;
+  text-align: left;
+}
+.ap-vote-picks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.ap-vote-picks button {
+  padding: 5px 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.ap-vote-picks button[aria-pressed="true"] {
+  border-color: currentColor;
+  background: color-mix(in srgb, var(--error) 12%, transparent);
+}
+.ap-vote-why input {
+  padding: 7px 9px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+}
+.ap-vote-acts {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+}
+@media (max-width: 760px) {
+  .ap-vote-why {
+    position: static;
+    width: 100%;
+  }
+}

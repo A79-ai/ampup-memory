@@ -8819,7 +8819,7 @@ async fn handle(
     if feedback_route && req.method() != hyper::Method::POST {
         return Ok(reply(
             StatusCode::METHOD_NOT_ALLOWED,
-            json!({"error": "POST {fact_id, signal: positive|negative|very_negative, reason?} to /feedback"}),
+            json!({"error": "POST {fact_id, signal: positive|negative|very_negative|none, reason?, because?} to /feedback"}),
         ));
     }
     // Feedback on applications' traces (`crate::trace_feedback`): a reader's, or an application's own ingest key's.
@@ -14932,6 +14932,8 @@ const LOCAL_ADMIN_OPS: &[&str] = &[
     "topic_sessions",
     "hold_advice",
     "ratify_advice",
+    "disputed_advice",
+    "keep_advice",
     "write_advice",
     "edit_own_advice",
     "atlas_edit",
@@ -16864,6 +16866,52 @@ async fn directory_change(
             out["model_cost_usd"] = json!(usd);
         }
         return Ok(out);
+    }
+    if req["op"] == "disputed_advice" || req["op"] == "keep_advice" {
+        // Team notes people voted against and said why (`disputed_advice`: how many and what they said, never who), and
+        // an admin's answer that a note stays as it is (`keep_advice`; `hold_advice` and an edit answer them too):
+        // `crate::feedback::disputed`. The org's admins (or the operator) alone.
+        let org = req["org"].as_str().unwrap_or_default();
+        crate::check_name("org", org).map_err(|e| Invalid(e.to_string()))?;
+        let dir = Directory::load(&store).await?;
+        if !superuser && !dir.is_admin(who.user(), via, org) {
+            return Err(Refused(format!(
+                "{} may not decide disputed advice in org {org} (only its admins may)",
+                who.user()
+            ))
+            .into());
+        }
+        let scope = match req["team"].as_str().filter(|t| !t.is_empty()) {
+            Some(t) if superuser => Scope::team(org, t).map_err(|e| Invalid(e.to_string()))?,
+            Some(t) => dir
+                .resolve(who.user(), via, Some(org), Some(t))
+                .map_err(|e| Refused(format!("{e:#}")))?,
+            None => Scope::org(org).map_err(|e| Invalid(e.to_string()))?,
+        };
+        if !cell::mine(&scope) {
+            return Err(Refused(format!(
+                "{org} is served by its own cell: select it (?org={org} or x-memstore-org) to decide its advice"
+            ))
+            .into());
+        }
+        if req["op"] == "disputed_advice" {
+            let session = store.pin(&scope, crate::MAIN).await?;
+            let answered = crate::advice::answered(&session, &store, who).await?;
+            let disputed = crate::feedback::disputed(&store, &scope, who, &answered).await?;
+            return Ok(json!({"org": org, "scope": scope.to_string(), "disputed": disputed}));
+        }
+        let keys: std::collections::BTreeSet<String> = serde_json::from_value(req["keys"].clone())
+            .ok()
+            .filter(|k: &std::collections::BTreeSet<String>| !k.is_empty())
+            .ok_or_else(|| Invalid("keys is a list of note keys (category/situation)".into()))?;
+        crate::feedback::keep(&store, &scope, who, &keys)
+            .await
+            .map_err(|e| match e.downcast_ref::<crate::feedback::Refused>() {
+                Some(r) => Refused(r.to_string()).into(),
+                None => e,
+            })?;
+        eprintln!("keep_advice: {} kept {keys:?} in {scope}", who.user());
+        return Ok(json!({"org": org, "scope": scope.to_string(), "kept": keys}));
     }
     if req["op"] == "hold_advice" || req["op"] == "ratify_advice" {
         // Team notes held back from everyone (`hold_advice`, `hold: true` the default) or served again
@@ -26028,11 +26076,11 @@ fn feedback_tool() -> Value {
         "description": "Say whether a fact, or a skill you loaded or advice handed you (its `Skill:` line), helped: \
             positive, or negative / \
             very_negative when it was wrong, stale or misled you, with a short reason. One vote per person per fact \
-            or skill (a later one replaces yours). Search shows each fact's tally, never who gave it; the reasons go \
+            or skill (a later one replaces yours, none takes it back). Search shows each fact's tally, never who gave it; the reasons go \
             to the memory's owners, and a skill's to the review that proposes its next revision.",
         "inputSchema": {"type": "object", "properties": {
             "fact_id": {"type": "string", "description": "The fact's id, or skill:<name> for a skill"},
-            "signal": {"type": "string", "enum": ["positive", "negative", "very_negative"]},
+            "signal": {"type": "string", "enum": ["positive", "negative", "very_negative", "none"]},
             "reason": {"type": "string", "description": "Why, in a sentence"},
         }, "required": ["fact_id", "signal"]},
     })

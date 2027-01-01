@@ -7750,21 +7750,24 @@ pub async fn keep(
     })
 }
 
-/// The note of situation `k`, as the caller may read it.
+/// The note of situation `k`, as the caller may read it: none once they voted against it
+/// ([`crate::feedback::muted`]), so a session under way hands on no more of it.
 async fn served_note(
     store: &Store,
     scope: &Scope,
     who: &Principal,
     k: &str,
 ) -> Result<Option<String>> {
+    let doc = crate::advice::Space::served(who.user(), k);
+    if crate::feedback::muted(store, scope, who)
+        .await
+        .contains(&doc)
+    {
+        return Ok(None);
+    }
     let pinned = store.pin(scope, MAIN).await?;
     Ok(pinned
-        .document(
-            store,
-            who,
-            &crate::advice::Space::served(who.user(), k),
-            None,
-        )
+        .document(store, who, &doc, None)
         .await?
         .map(|(_, _, b)| String::from_utf8_lossy(&b).into_owned()))
 }

@@ -54,8 +54,8 @@ export function retryable(e: unknown): boolean {
  *             (memstore's `/agent/run`, `max_tool_calls`), and its trace. Streamed (`Transport.stream`), the same
  *             run is told as it goes.
  * - `admin`   `{op, …}`: an org admin's reads and changes (memstore's `/admin`): `activity` (with `sinceDays`),
- *             `conversation`, `user_facts`, `advice_trail`, `ratify_advice`, `branch_diff`, `merge_branch`,
- *             and `set_activity {on}` (memstore's `set_settings`).
+ *             `conversation`, `user_facts`, `advice_trail`, `ratify_advice`, `disputed_advice`, `keep_advice`,
+ *             `branch_diff`, `merge_branch`, and `set_activity {on}` (memstore's `set_settings`).
  * - `review`  `{op, …}`: owner review and the entity graph (memstore's `/admin` governance ops), for any member.
  * - `learn`   `{op: "add", items, for?}`: add files, pasted text or an answer to the memory (memstore's `/learn`);
  *             `{op: "status", episode_ids}`: what it learned from them so far (memstore's `/learn/status`).
