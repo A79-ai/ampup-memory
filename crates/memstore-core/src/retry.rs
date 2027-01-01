@@ -109,6 +109,15 @@ pub(crate) fn unnamed(e: anyhow::Error) -> anyhow::Error {
     }
 }
 
+/// `e`, which failed a commit before its row was sent to the ledger: [`NOT_SAVED`] where the storage failed.
+/// Throttled, it stays as it is, with the wait it names.
+pub(crate) fn unread(e: anyhow::Error) -> anyhow::Error {
+    match is_transient(&e) && !is_throttled(&e) && send_again(&e).is_none() {
+        true => heard(anyhow::anyhow!("{NOT_SAVED}: {e:#}")),
+        false => e,
+    }
+}
+
 /// Whether `e` is [`MAY_BE_SAVED`].
 pub(crate) fn may_be_saved(e: &anyhow::Error) -> bool {
     format!("{e:#}").contains(MAY_BE_SAVED)
