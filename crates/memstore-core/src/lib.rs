@@ -7520,6 +7520,8 @@ enum Out {
     Changed,
     /// A person's forget refuses it, for this reason ([`forgets`]).
     Refused(&'static str),
+    /// Its store may no longer write ([`Fenced`]), and its ledger row wasn't sent: its rows stay, read by no one.
+    Fenced,
     /// What its batch did for its memory alone failed, with this error: its rows, or a check of them. All of that memory's
     /// commits of the batch are left out with it, and no other's.
     Failed(Arc<str>),
@@ -7720,6 +7722,8 @@ impl RowsAt {
 struct Ready {
     /// Of each of its commits.
     rows_at: Vec<RowsAt>,
+    /// Of those that have one.
+    fences: Vec<Fence>,
     /// The ledger they were planned on.
     snap: Snapshot,
     columns: Vec<(&'static str, ArrayRef)>,
@@ -8088,8 +8092,8 @@ impl Store {
 
     /// This store, writing only while `fence` says it may: each commit ([`Store::commit`] and the like) and
     /// each side-table write ([`Store::write_target`]) checks it first, and a commit queued for a group commit
-    /// checks it again just before its batch is written. A write it refuses fails with [`Fenced`]. For a
-    /// server's background work, which only the writer lease's holder does.
+    /// checks it again just before its batch is written and before each try at its ledger row. A write it refuses fails
+    /// with [`Fenced`]. For a server's background work, which only the writer lease's holder does.
     pub fn fenced(mut self, fence: Fence) -> Self {
         self.fence = Some(fence);
         self
@@ -11434,6 +11438,7 @@ impl Store {
                 Some(Out::NotChecked) => Err(NotChecked.to_string()),
                 Some(Out::Changed) => Err(ChangedSince.to_string()),
                 Some(Out::Refused(why)) => Err(why.to_string()),
+                Some(Out::Fenced) => Err(Fenced.to_string()),
                 Some(Out::Failed(why)) => Err(own_words(why, &p.scope, std::slice::from_ref(p))),
                 // Not of a memory alone in its batch, and the others are set apart below.
                 Some(Out::Slow) => Err(retry::NOT_SAVED.to_string()),
@@ -11462,6 +11467,7 @@ impl Store {
                 .zip(&ids)
                 .map(|(p, id)| match (out.get(id), &result) {
                     (Some(Out::Slow), _) => None,
+                    (Some(Out::Fenced), _) => Some(hear(p, id, &out)),
                     (Some(Out::Failed(e)), _) => {
                         let of = failed_in[&p.scope.namespace()];
                         (!again(e, of)).then(|| hear(p, id, &out))
@@ -11533,13 +11539,15 @@ impl Store {
                 }
                 // A commit refused for its own content (it needs owner approval: extraction then holds it for the
                 // owners), or because its source was deleted since it arrived, it couldn't be checked or what it changes was
-                // changed first, isn't the store failing to commit: it isn't counted as a failure.
+                // changed first, isn't the store failing to commit: it isn't counted as a failure. Nor is one whose store may
+                // no longer write.
                 if result.as_ref().is_err_and(|e| {
                     !governance::OwnerApprovalRequired::is_message(e)
                         && *e != DeletedSince.to_string()
                         && !forgets::is_refusal(e)
                         && *e != NotChecked.to_string()
                         && *e != ChangedSince.to_string()
+                        && *e != Fenced.to_string()
                 }) {
                     crate::metrics::STORE_COMMIT_FAILURES.inc();
                 }
@@ -11864,10 +11872,14 @@ impl Store {
         let rows_at = rows_at
             .zip(batch.iter().filter_map(|p| p.rows_at))
             .collect();
+        let fences = ids.iter().zip(batch);
+        let fences = fences
+            .filter_map(|(id, p)| Some((id.as_str(), p.fence.clone()?)))
+            .collect();
         let r = match entries.iter().all(|e| Out::with_its_memory(out.get(e.0))) {
             true => Ok(()),
             false => {
-                self.append_ledger_rows(&entries, &named, &arrived, &rows_at, checks, out)
+                self.append_ledger_rows(&entries, &named, &arrived, &rows_at, &fences, checks, out)
                     .await
             }
         };
@@ -11924,13 +11936,15 @@ impl Store {
     /// episodes on the ledger appended to, or can't be asked, and one that a forget since it began refuses, by what it
     /// holds of people (`named`, beside `entries`: [`forgets`]). Those join the ones `out` already. So do a scope's whose
     /// reads or checks fail, or take too long for the others, which are appended without it; an owner's refusal fails them
-    /// all, to be made again.
+    /// all, to be made again. Each of `fences` is looked at before every try, and its commit left out where it is gone.
+    #[allow(clippy::too_many_arguments)]
     async fn append_ledger_rows(
         &self,
         entries: &[(&str, String, &str, &str, &Scope)],
         named: &[(Option<i64>, forgets::Names<'_>)],
         arrived: &[Arrived<'_>],
         rows_at: &HashMap<&str, RowsAt>,
+        fences: &HashMap<&str, Fence>,
         checks: &mut Checks<'_>,
         out: &mut HashMap<String, Out>,
     ) -> Result<()> {
@@ -12288,6 +12302,18 @@ impl Store {
                 out.extend(late.into_iter().map(|id| (id.to_string(), why())));
                 continue 'tries;
             }
+            // No try before this one may have landed: one that may has returned by now.
+            let gone =
+                |e: &&(&str, String, &str, &str, &Scope)| fences.get(e.0).is_some_and(|f| !f());
+            let gone: Vec<&str> = entries.iter().filter(gone).map(|e| e.0).collect();
+            if !gone.is_empty() {
+                eprintln!(
+                    "group commit: {} commits refused before their ledger row was sent: {Fenced}",
+                    gone.len()
+                );
+                out.extend(gone.into_iter().map(|id| (id.to_string(), Out::Fenced)));
+                continue 'tries;
+            }
             let s = |v: Vec<String>| -> ArrayRef { Arc::new(StringArray::from(v)) };
             let columns = vec![
                 ("commit_id", s(ids)),
@@ -12312,7 +12338,9 @@ impl Store {
                 // What was read of the ledger before is let go of: the next read of it then adds to that, not to a copy.
                 drop(ledgers);
                 let rows_at = entries.iter().map(|e| rows_at[e.0]).collect();
-                self.carried_to_ledger(snap, columns, on, to_main, rows_at)
+                let fences = entries.iter().filter_map(|e| fences.get(e.0).cloned());
+                let fences = fences.collect();
+                self.carried_to_ledger(snap, columns, on, to_main, rows_at, fences)
                     .await
             };
             let (appended, timed) = phases::timed(Box::pin(append)).await;
@@ -13529,7 +13557,8 @@ impl Store {
 
     /// [`Store::append_to_ledger`] for a group, in the ledger's next update, which carries every group ready by then whose
     /// plan still stands on the ledger as it is once the update rate has room. One whose plan doesn't is told so at
-    /// once and plans again, which holds none of the others up. Other servers may still move the ledger first: a lost race
+    /// once and plans again, which holds none of the others up. So is one with a commit that is too late by now or whose
+    /// fence is gone: planned again, it leaves that one out. Other servers may still move the ledger first: a lost race
     /// is one for all that were in it.
     async fn carried_to_ledger(
         &self,
@@ -13538,6 +13567,7 @@ impl Store {
         on: Vec<PlannedOn>,
         to_main: Vec<(String, String)>,
         rows_at: Vec<RowsAt>,
+        fences: Vec<Fence>,
     ) -> Result<()> {
         let said = |c: Option<Carried>| match c {
             Some(Carried::Landed) => Ok(()),
@@ -13557,6 +13587,7 @@ impl Store {
             on,
             to_main,
             rows_at,
+            fences,
             heard,
         });
         let (_turn, waited) = match self.ledger_line.turn.try_lock() {
@@ -13596,7 +13627,9 @@ impl Store {
             let there = |ns: &str| goes.iter().any(|g| g.on.iter().any(|o| o.ns == ns));
             let twice = r.on.iter().any(|o| there(&o.ns));
             let late = r.rows_at.iter().any(RowsAt::too_late);
-            match !twice && !late && self.still_stands(&r, &now).await {
+            // The fences last: nothing of its own is waited for after them.
+            let goes_on = !twice && !late && self.still_stands(&r, &now).await;
+            match goes_on && r.fences.iter().all(|f| f()) {
                 true => goes.push(r),
                 false => _ = r.heard.send(Carried::Again),
             }
