@@ -3306,6 +3306,15 @@ fn not_answering(e: &anyhow::Error, call: Option<&[u8]>) -> Option<Response<Full
     Some(send_later(not_answering_secs(e), call))
 }
 
+/// The answer to a delete that failed because the storage did, or None: 503 with when to send it again. Deleting again is
+/// safe, so it says so whether any of it was made or not; what a failed save says of itself stays as it says it.
+fn delete_again(e: &anyhow::Error) -> Option<Response<Full<Bytes>>> {
+    match crate::retry::send_again(e) {
+        Some(why) => Some(send_again_reply(why)),
+        None => not_answering(e, None),
+    }
+}
+
 /// [`not_answering`]'s answer, to be sent again in `secs`.
 fn send_later(secs: u64, call: Option<&[u8]>) -> Response<Full<Bytes>> {
     let call = call
@@ -7360,23 +7369,25 @@ async fn retract_scope(
 }
 
 /// What `/retract` (and `/acl`'s scope) answers for an outcome.
-fn retract_reply(done: Result<Value>) -> (StatusCode, Value) {
+fn retract_reply(done: Result<Value>) -> Reply {
     match done {
-        Ok(v) => (StatusCode::OK, v),
+        Ok(v) => json_reply(StatusCode::OK, v),
         Err(e) => {
             if let Some(b) = e.downcast_ref::<BadRequest>() {
-                return (StatusCode::BAD_REQUEST, json!({"error": b.0}));
+                return json_reply(StatusCode::BAD_REQUEST, json!({"error": b.0}));
             }
             if let Some(f) = e.downcast_ref::<Forbidden>() {
-                return (StatusCode::FORBIDDEN, json!({"error": f.0}));
+                return json_reply(StatusCode::FORBIDDEN, json!({"error": f.0}));
             }
             // Details stay in the log; the connector retries a 5xx.
             eprintln!("retract failed: {e:#}");
             crate::report::failure("retract", &e);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                json!({"error": "retract failed"}),
-            )
+            delete_again(&e).unwrap_or_else(|| {
+                json_reply(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({"error": "retract failed"}),
+                )
+            })
         }
     }
 }
@@ -9169,8 +9180,7 @@ async fn handle(
             Ok(scope) => Box::pin(retract(&state, &scope, &actor, &body, None)).await,
             Err(e) => Err(e),
         };
-        let (status, v) = retract_reply(done);
-        return Ok(reply(status, v));
+        return Ok(retract_reply(done));
     }
     // `/acl` with the operator's admin key: in the org or team it selects, else the served scope. Any other credential
     // is authenticated like every caller, and answered once its scope is resolved (below), as `/retract` is.
@@ -9181,10 +9191,7 @@ async fn handle(
         .await
         {
             Ok(s) => s,
-            Err(e) => {
-                let (status, v) = retract_reply(Err(e));
-                return Ok(reply(status, v));
-            }
+            Err(e) => return Ok(retract_reply(Err(e))),
         };
         return Ok(match change_acl(&state, &scope, &body, None).await {
             Ok(v) => reply(StatusCode::OK, v),
@@ -10266,8 +10273,7 @@ async fn handle(
         record_use(&state, person.as_ref(), &via, &scope, "/retract", true).await;
         let limited = via.key.as_ref().filter(|_| ingest_key);
         let done = Box::pin(retract(&state, &scope, &who, &body, limited)).await;
-        let (status, v) = retract_reply(done);
-        return Ok(reply(status, v));
+        return Ok(retract_reply(done));
     }
     // `/ingest` with an org's key (the operator's was answered above): an `ingest` key writes into its own
     // org's memory, or its team's, as the directory resolved it for the selection; a key that selected another
@@ -10906,10 +10912,12 @@ async fn handle(
                         None => {
                             eprintln!("forget failed: {e:#}");
                             crate::report::failure("forget", &e);
-                            reply(
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                json!({"error": "forget failed"}),
-                            )
+                            delete_again(&e).unwrap_or_else(|| {
+                                reply(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    json!({"error": "forget failed"}),
+                                )
+                            })
                         }
                     },
                 },
