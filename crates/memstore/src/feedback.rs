@@ -446,6 +446,7 @@ impl StoreFeedback for Store {
         #[cfg(debug_assertions)]
         crate::pause_here("pause_before_bodies").await?;
         let table = self.write_target(&ns, FEEDBACK).await?;
+        let rows_at = crate::RowsAt::now();
         let one = |v: &str| -> ArrayRef { Arc::new(StringArray::from(vec![v.to_string()])) };
         append(
             &*self.catalog(),
@@ -471,7 +472,7 @@ impl StoreFeedback for Store {
             scope,
             MAIN,
             &format!("feedback:{giver}"),
-            &|l: &Ledger| Ok(l.heads(MAIN)),
+            &|l: &Ledger| rows_at.in_time().map(|()| l.heads(MAIN)),
         )
         .await?;
         Ok(())

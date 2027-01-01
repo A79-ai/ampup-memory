@@ -2793,6 +2793,7 @@ impl StoreQaLog for Store {
         #[cfg(debug_assertions)]
         crate::pause_here("pause_before_bodies").await?;
         let table = self.write_target(&ns, QA_LOG).await?;
+        let rows_at = crate::RowsAt::now();
         let at = now_micros();
         let col = |f: &dyn Fn(&Logged) -> String| -> ArrayRef {
             Arc::new(StringArray::from(rows.iter().map(f).collect::<Vec<_>>()))
@@ -3024,7 +3025,7 @@ impl StoreQaLog for Store {
             &format!("log_answer:{actor}"),
             &askers,
             &[],
-            &|l: &Ledger| Ok(l.heads(MAIN)),
+            &|l: &Ledger| rows_at.in_time().map(|()| l.heads(MAIN)),
         )
         .await?;
         Ok(())
