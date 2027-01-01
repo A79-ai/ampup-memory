@@ -163,6 +163,25 @@ impl<'a> Text<'a> {
     }
 }
 
+/// What `f` says of a row's value of `t`, by the row: asked once for each distinct value of a coded column, however many
+/// rows hold it, and once a row of one held as stored. `f` must answer the same each time for the same value.
+pub(crate) fn by_value<'a>(
+    t: Text<'a>,
+    mut f: impl FnMut(&'a str) -> bool,
+) -> impl FnMut(usize) -> bool {
+    let mut said: Vec<Option<bool>> = match t {
+        Text::Plain(_) => vec![],
+        Text::Coded(_, v) => vec![None; v.len()],
+    };
+    move |i| match t {
+        Text::Coded(d, v) if !d.is_null(i) => {
+            let key = d.keys().value(i) as usize;
+            *said[key].get_or_insert_with(|| f(v.value(key)))
+        }
+        _ => f(t.value(i)),
+    }
+}
+
 /// Column `col` of `b` as text; None if it has no such column, or it holds no text.
 pub fn text<'a>(b: &'a RecordBatch, col: &str) -> Option<Text<'a>> {
     b.column_by_name(col).and_then(|c| Text::of(c.as_ref()))
