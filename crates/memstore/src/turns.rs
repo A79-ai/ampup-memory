@@ -691,6 +691,9 @@ pub struct Resume {
     pub not_app: Option<String>,
     /// Only a session in this repository, as the hooks name it.
     pub repo: Option<String>,
+    /// Where the asker's checkout of `repo` comes from (its origin, as a session's checkout names its own): a
+    /// session whose checkout names another origin is in another repository of the same name.
+    pub remote: Option<String>,
     /// Not this session: the one asking.
     pub not_session: Option<String>,
     pub bytes: Option<usize>,
@@ -723,6 +726,26 @@ fn repo_key(repo: &str) -> String {
             c => c,
         })
         .collect()
+}
+
+/// An origin as two checkouts of one repository name it alike, however each was cloned: no scheme or sign-in, the
+/// host in lower case without a port, no `.git` or closing `/`.
+fn origin_key(remote: &str) -> String {
+    let r = remote.trim();
+    let r = r.split_once("://").map_or(r, |(_, rest)| rest);
+    let (host, path) = r.split_once('/').unwrap_or((r, ""));
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    // An scp-style `host:path` names a path after its colon, a URL a port.
+    let (host, path) = match host.split_once(':') {
+        Some((h, p)) if !p.is_empty() && !p.bytes().all(|b| b.is_ascii_digit()) => {
+            (h, format!("{p}/{path}"))
+        }
+        Some((h, _)) => (h, path.to_string()),
+        None => (host, path.to_string()),
+    };
+    let path = path.trim_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    format!("{}/{}", host.to_lowercase(), path.trim_end_matches('/'))
 }
 
 /// A turn as a handoff shows it: who said it, then its text indented, cut to what a handoff keeps of one.
@@ -766,9 +789,9 @@ static ABOUTS: LazyLock<Mutex<HashMap<String, Option<Value>>>> = LazyLock::new(D
 const ABOUTS_MAX: usize = 20_000;
 
 /// What each of the parts `ids` says of its session, for those that say anything.
-async fn abouts(
+pub(crate) async fn abouts(
     store: &Store,
-    pinned: &Session,
+    scope: &Scope,
     ids: Vec<String>,
 ) -> Result<HashMap<String, Value>> {
     let mut out: HashMap<String, Value> = HashMap::new();
@@ -789,11 +812,7 @@ async fn abouts(
         return Ok(out);
     }
     let mut read: Vec<(String, Option<Value>)> = vec![];
-    let mut bodies = Box::pin(
-        store
-            .episode_body_stream(pinned.scope(), unread, READS)
-            .await?,
-    );
+    let mut bodies = Box::pin(store.episode_body_stream(scope, unread, READS).await?);
     while let Some((id, body)) = bodies.next().await {
         // A body that couldn't be read is asked for again next time.
         if let Some(b) = body {
@@ -914,6 +933,7 @@ pub async fn resume(
         fits && (ask.session.is_some() || !(other_app || asking))
     };
     let want = ask.repo.as_deref().map(repo_key).filter(|r| !r.is_empty());
+    let from = ask.remote.as_deref().map(origin_key).filter(|r| r != "/");
     // The newest that is theirs, and in the repo asked for.
     let mut found: Option<(Vec<&Part>, String)> = None;
     for parts in all.iter().filter(|p| asked_for(p[0])).take(CANDIDATES) {
@@ -922,6 +942,20 @@ pub async fn resume(
         };
         if ask.session.is_none() && want.as_deref().is_some_and(|w| w != repo) {
             continue;
+        }
+        // Two repositories can share a name: one whose checkout names another origin than the asker's isn't theirs.
+        // A session that names none is told by its name alone.
+        if let (None, Some(_), Some(from)) = (&ask.session, &want, &from) {
+            let newest = parts.iter().rev().find(|p| !p.appended());
+            let ids = newest.iter().map(|p| p.id.to_string()).collect();
+            let says = abouts(store, pinned.scope(), ids).await?;
+            let theirs = newest
+                .and_then(|p| says.get(p.id))
+                .and_then(|a| a["checkout"]["remote"].as_str())
+                .map(origin_key);
+            if theirs.is_some_and(|t| &t != from) {
+                continue;
+            }
         }
         found = Some((parts, repo));
         break;
@@ -981,7 +1015,7 @@ pub async fn resume(
             .filter_map(|(parts, _)| parts.iter().rev().find(|p| !p.appended()))
             .map(|p| p.id.to_string())
             .collect();
-        let says = abouts(store, pinned, newest).await?;
+        let says = abouts(store, pinned.scope(), newest).await?;
         for (parts, repo) in theirs {
             let about = parts
                 .iter()

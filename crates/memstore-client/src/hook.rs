@@ -6996,6 +6996,14 @@ fn carried_on(input: &Value) -> Option<String> {
     ))
 }
 
+/// The origin of the checkout at `cwd`, as a session's checkout names its own ([`remote_name`]): None where it has
+/// none.
+fn origin_of(cwd: &str) -> Option<String> {
+    git_in(cwd, &["remote", "get-url", "origin"])
+        .map(|r| remote_name(&r))
+        .filter(|r| !r.is_empty())
+}
+
 /// Where a session's checkout stands, for the next agent to find its work: the origin ([`remote_name`]), the
 /// branch, the commit, and how many files are uncommitted and commits unpushed. Names and counts only. The count of
 /// uncommitted files is left out where the checkout's own settings name a filter program, which counting would run.
@@ -7009,8 +7017,8 @@ fn checkout_of(cwd: &str) -> Option<Value> {
     if let Some(b) = git(&["rev-parse", "--abbrev-ref", "HEAD"]).filter(|b| b != "HEAD") {
         out["branch"] = json!(redact(&b));
     }
-    if let Some(r) = git(&["remote", "get-url", "origin"]) {
-        out["remote"] = json!(remote_name(&r));
+    if let Some(r) = origin_of(cwd) {
+        out["remote"] = json!(r);
     }
     if let Some(n) = dirty_count(cwd) {
         out["dirty"] = json!(n);
@@ -7213,6 +7221,9 @@ pub async fn resume(ask: Resume<'_>) -> Result<()> {
         Some(s) => req["session_id"] = json!(s),
         None => {
             req["repo"] = json!(repo_name(&here));
+            if let Some(r) = origin_of(&cwd) {
+                req["remote"] = json!(r);
+            }
             match word(ask.from) {
                 Some(app) => {
                     req["app"] = json!(Harness::parse(&app).map_or(app, |h| h.name().into()))
@@ -7348,14 +7359,27 @@ fn resume_here(msg: &mut Value, codex: bool) {
     if said(&args["session_id"]) {
         return;
     }
+    let cwd = match args["cwd"].as_str().filter(|c| !c.trim().is_empty()) {
+        Some(cwd) => cwd.to_string(),
+        None => ".".to_string(),
+    };
+    let here = git_repo(&json!({"cwd": cwd}));
     if !said(&args["repo"]) {
-        let repo = match args["cwd"].as_str().filter(|c| !c.trim().is_empty()) {
-            Some(cwd) => Some(repo_name(&json!({"cwd": cwd}))),
-            None => git_repo(&json!({"cwd": "."})),
+        let repo = match cwd.as_str() {
+            "." => here.clone(),
+            _ => Some(repo_name(&json!({"cwd": cwd}))),
         };
         if let Some(repo) = repo {
             args["repo"] = json!(repo);
         }
+    }
+    // Which repository of that name: this checkout's origin, where the repository asked for is this checkout's.
+    if !said(&args["remote"])
+        && here.is_some()
+        && args["repo"].as_str() == here.as_deref()
+        && let Some(r) = origin_of(&cwd)
+    {
+        args["remote"] = json!(r);
     }
     if codex && !said(&args["not_app"]) && !said(&args["app"]) {
         args["not_app"] = json!(Harness::Codex.name());
