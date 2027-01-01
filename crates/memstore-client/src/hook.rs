@@ -500,6 +500,31 @@ enum Auth {
     SignedIn(Box<tokio::sync::Mutex<crate::client::Credentials>>),
 }
 
+/// Who `auth` signs requests as ([`Client::who`]). A token is named by a fingerprint, never itself.
+fn who_of(auth: &Auth) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let print = |secret: &str| {
+        let hex: String = Sha256::digest(secret.as_bytes())[..8]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        format!("token:{hex}")
+    };
+    match auth {
+        Auth::Fixed(t) => t.as_deref().map(print),
+        // Just made, so nothing else holds it.
+        Auth::SignedIn(c) => {
+            c.try_lock()
+                .ok()
+                .and_then(|c| match (c.user.trim().is_empty(), c.api_key.as_deref()) {
+                    (false, _) => Some(c.user.clone()),
+                    (true, Some(k)) => Some(print(k)),
+                    (true, None) => None,
+                })
+        }
+    }
+}
+
 /// A memstore server over HTTP.
 pub struct Client {
     pub(crate) url: String,
@@ -519,6 +544,11 @@ pub struct Client {
     /// which a hook with nothing to send (most tool calls, most Stops) never pays.
     http: std::sync::OnceLock<reqwest::Client>,
     timeout: Duration,
+    /// Who it sends as, as far as this machine knows without asking the server: the signed-in user, or a
+    /// fingerprint of the token given. None where nothing signs its requests (a server on this machine, or nobody
+    /// signed in). What waits in the outbox goes only as who queued it, and a session's hooks send only as who
+    /// began it.
+    who: Option<String>,
     /// The `User-Agent` it sends: [`HOOK_AGENT`], or the MCP bridge's [`BRIDGE_AGENT`].
     agent: &'static str,
 }
@@ -643,6 +673,7 @@ impl Client {
         };
         Client {
             url,
+            who: who_of(&auth),
             auth,
             org,
             team,
@@ -1086,6 +1117,7 @@ impl Client {
         };
         Client {
             url,
+            who: who_of(&auth),
             auth,
             org,
             team: field("team"),
@@ -1129,6 +1161,8 @@ impl Client {
             ("org", json!(self.org)),
             ("team", json!(self.team)),
             ("scope", json!(self.scope)),
+            ("as", json!(self.who)),
+            ("capture", json!(settings::CAPTURE.get())),
             ("at", json!(unix_now())),
             ("since", json!(next.since)),
             ("attempts", json!(next.attempts)),
@@ -1373,6 +1407,20 @@ fn read_item(file: &Path) -> Option<Value> {
     serde_json::from_str(&std::fs::read_to_string(file).ok()?).ok()
 }
 
+/// Whether the waiting write `item` stays on this machine because sessions aren't remembered here now: all but a
+/// rating (the person's own word), and what a session that wasn't remembered left (its end, which carries nothing).
+fn unkept_now(item: &Value) -> bool {
+    !settings::CAPTURE.get() && item["kind"] != "rate" && item["capture"] != false
+}
+
+/// Whether the waiting write `item` was left by a sign-in other than the one it would go with now. One from a
+/// client that didn't say who left it goes as before.
+fn queued_by_another(item: &Value) -> bool {
+    item["as"]
+        .as_str()
+        .is_some_and(|by| Client::pinned(item, Duration::ZERO).who.as_deref() != Some(by))
+}
+
 /// Where writes the memory couldn't take wait: the config directory's `outbox/`.
 fn outbox_dir() -> std::path::PathBuf {
     crate::client::config_dir().join("outbox")
@@ -1512,6 +1560,9 @@ async fn send_outbox(budget: Duration) -> Vec<(Value, Value)> {
     let mut signed_out_of: Vec<(Value, Value)> = vec![];
     let mut waiting_for_sign_in = 0;
     let mut sign_in_refused = None;
+    // What someone else queued here (another sign-in to the same server and org, or a token since changed): it goes
+    // as who queued it or not at all.
+    let mut waiting_for_another = 0;
     for (_, _, p) in items {
         if started.elapsed() > budget {
             break;
@@ -1548,6 +1599,21 @@ async fn send_outbox(budget: Duration) -> Vec<(Value, Value)> {
             waiting_for_sign_in += 1;
             continue;
         }
+        // Sessions aren't remembered here now: what one left waiting (its transcript's parts, its end) stays on this
+        // machine until they are again, or it has waited too long. A rating is the person's own word, and goes.
+        if queued
+            .as_ref()
+            .is_some_and(|q| unkept_now(q) && !too_old(q))
+        {
+            continue;
+        }
+        if queued
+            .as_ref()
+            .is_some_and(|q| !too_old(q) && queued_by_another(q))
+        {
+            waiting_for_another += 1;
+            continue;
+        }
         // A transcript's part goes in its session's turn, and not where a later send carried it already.
         let mut turn = None;
         if let Some(q) = queued.as_ref().filter(|q| q["kind"] == "transcript") {
@@ -1576,6 +1642,13 @@ async fn send_outbox(budget: Duration) -> Vec<(Value, Value)> {
         if too_old(&item) {
             warn(format!("outbox: {what} waited {OUTBOX_DAYS} days, dropped"));
             let _ = std::fs::remove_file(&claimed);
+            continue;
+        }
+        // Read again now that it is claimed: a newer one may have replaced the one looked at above.
+        if unkept_now(&item) || queued_by_another(&item) {
+            if p.exists() || std::fs::rename(&claimed, &p).is_err() {
+                let _ = std::fs::remove_file(&claimed);
+            }
             continue;
         }
         // As it waited, to put back as it was when the sign-in is refused.
@@ -1687,6 +1760,11 @@ async fn send_outbox(budget: Duration) -> Vec<(Value, Value)> {
             "outbox: {waiting_for_sign_in} waiting until you sign in again: {e}"
         ));
     }
+    if waiting_for_another > 0 {
+        warn(format!(
+            "outbox: {waiting_for_another} waiting for the sign-in that left them: another is signed in here now"
+        ));
+    }
     signed_out_of
 }
 
@@ -1701,6 +1779,8 @@ fn outbox_due(refused: &[(Value, Value)]) -> Option<u64> {
         .filter(|p| p.extension().is_some_and(|x| x == "json"))
         .filter_map(|p| read_item(&p))
         .filter(|q| q["down"] == true && !refused.contains(&(q["url"].clone(), q["org"].clone())))
+        // Nor what waits for its own sign-in, or for sessions to be remembered again: no server's return sends it.
+        .filter(|q| !unkept_now(q) && !queued_by_another(q))
         .map(|q| {
             let held = q["url"].as_str().and_then(hold_of);
             of(&q)
@@ -2679,9 +2759,21 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
     }
     // In Claude Code's names from here on, whatever the agent called them; a copy is handed the same.
     let input = claude_input(input, harness);
+    // A session is kept in one memory, as one person: where its first hook sent it. Under another server, org or
+    // sign-in its hooks send nothing, and what it says meanwhile is never sent, as with sessions not remembered.
+    let away = kept_elsewhere(&Client::from_env(Duration::ZERO), session_of(&input), true);
     if matches!(event, "session-start" | "prompt" | "stop") && std::env::var_os(DETACHED).is_none()
     {
-        keep_where(&input, harness);
+        keep_where(&input, harness, away.is_none());
+    }
+    if let Some(there) = away {
+        if event == "prompt" {
+            warn(format!(
+                "this session began in {there}: it stays there, and nothing of it is sent from here. A new session \
+                 is kept where you are signed in now"
+            ));
+        }
+        return Ok(());
     }
     let raw = input.to_string();
     // Claude Code gives all SessionEnd hooks 1.5 s together and Codex 1 to 3 s, then cancels them.
@@ -3036,6 +3128,7 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             let opening = detached.then(|| keep_opening(&input)).flatten();
             if detached || harness.start_waits() {
                 prune_markers();
+                prune_kept();
             }
             if harness == Harness::Codex {
                 let _ = crate::hook_install::mark_codex_mcp_hooked();
@@ -5714,12 +5807,15 @@ fn capped(text: &str) -> String {
     cut
 }
 
-/// The harness transcript's entries (none when there is no transcript yet).
+/// The harness transcript's entries (none when there is no transcript yet), those written while the session wasn't
+/// kept blanked ([`leave_out_unkept`]).
 fn transcript_entries(input: &Value, harness: Harness) -> Vec<Value> {
-    transcript_of(input)
+    let mut entries = transcript_of(input)
         .and_then(|p| std::fs::read_to_string(p).ok())
         .map(|t| entries_of(&t, harness))
-        .unwrap_or_default()
+        .unwrap_or_default();
+    leave_out_unkept(&mut entries, session_of(input));
+    entries
 }
 
 /// The stretch of the transcript since this harness session's memstore session started (`open_session` keeps
@@ -6406,6 +6502,12 @@ pub async fn outcome(session: Option<&str>, args: &[String]) -> Result<()> {
         });
     let id = session_here(named.as_deref())?;
     let client = Client::from_env(Duration::from_secs(30));
+    if let Some(there) = named
+        .as_deref()
+        .and_then(|s| kept_elsewhere(&client, s.trim(), false))
+    {
+        bail!("this session is kept in {there}, where it began: nothing of it is sent from here");
+    }
     let line = rate_session(&client, named.as_deref(), &id, reward, &why.join(" ")).await?;
     println!("{line} ({id})");
     Ok(())
@@ -6413,21 +6515,242 @@ pub async fn outcome(session: Option<&str>, args: &[String]) -> Result<()> {
 
 /// What a hook saw of its harness session (its transcript's path, where it runs and in which agent), kept for the
 /// commands that get no hook input ([`checkpoint`]).
-fn keep_where(input: &Value, harness: Harness) {
-    let Some(m) = marker("where", session_of(input)) else {
+fn keep_where(input: &Value, harness: Harness, here: bool) {
+    let session = session_of(input);
+    let Some(m) = marker("where", session) else {
         return;
     };
-    // A session that isn't remembered leaves nothing a later command would send from.
-    if !crate::settings::CAPTURE.get() {
+    // A session that isn't remembered (or is kept elsewhere) leaves nothing a later command would send from, and
+    // what its transcript gains from where the last hook that kept it left it is never sent.
+    if !here || !crate::settings::CAPTURE.get() {
+        // Its transcript on disk still holds that stretch: an index of past sessions passes it over whole.
+        index::mark_unsaved(session);
+        not_kept_from(
+            input,
+            harness,
+            marked("where", session).and_then(|w| w["len"].as_u64()),
+        );
         let _ = std::fs::remove_file(m);
         return;
     }
+    kept_again(input, harness);
     let Some(t) = transcript_of(input) else {
         return;
     };
-    let v = json!({"session_id": session_of(input), "transcript_path": t, "cwd": cwd_of(input),
-                   "harness": harness.name()});
+    let len = std::fs::metadata(t).map_or(0, |m| m.len());
+    let v = json!({"session_id": session, "transcript_path": t, "cwd": cwd_of(input),
+                   "harness": harness.name(), "len": len});
     let _ = std::fs::write(m, v.to_string());
+}
+
+/// Where what must outlast a restart about harness session `session` is kept: the memory its hooks first sent it
+/// to (`to`: server, org and who), and the stretches of its transcript written while it wasn't kept (`off`). Under
+/// the config directory, not with the hooks' markers: the system empties the temp directory, and either lost would
+/// send what was never to leave this machine.
+fn kept_file(session: &str) -> Option<std::path::PathBuf> {
+    use sha2::{Digest, Sha256};
+    if session.is_empty() {
+        return None;
+    }
+    let plain = !session.starts_with('.')
+        && session.len() <= 96
+        && session
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    // An id that is no file name on every system is kept under its digest.
+    let name = match plain {
+        true => session.to_string(),
+        false => Sha256::digest(session.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    };
+    Some(kept_dir().join(format!("{name}.json")))
+}
+
+/// How long a session's [`kept_file`] stays once nothing writes it: one that says what the session doesn't keep
+/// stays for good (there are few, and losing one would send what it leaves out).
+const KEPT_DAYS: u64 = 90;
+
+/// Drops the [`kept_file`]s of sessions long over.
+fn prune_kept() {
+    let old = |e: &std::fs::DirEntry| {
+        e.metadata().and_then(|m| m.modified()).is_ok_and(|t| {
+            t.elapsed()
+                .is_ok_and(|a| a > Duration::from_secs(KEPT_DAYS * 86_400))
+        })
+    };
+    for e in std::fs::read_dir(kept_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        if old(&e) && kept_of(&e.path()).get("off").is_none() {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+fn kept_dir() -> std::path::PathBuf {
+    crate::client::config_dir().join("sessions")
+}
+
+fn kept_of(file: &Path) -> Value {
+    read_item(file)
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}))
+}
+
+/// The memory (org at server) harness session `session` is kept in, when that isn't `client`'s (its server, org,
+/// team, scope and who it signs as): its first hook's. With `begin`, the first hook of a session that goes somewhere
+/// says where; a command only looks. A client nothing signs for at a remote server sends nothing, and says nothing
+/// here.
+fn kept_elsewhere(client: &Client, session: &str, begin: bool) -> Option<String> {
+    if !client.has_server() || client.unsigned_remote() {
+        return None;
+    }
+    let file = kept_file(session)?;
+    let mut kept = kept_of(&file);
+    let here = json!({"url": client.url, "org": client.org, "team": client.team, "scope": client.scope,
+                      "as": client.who});
+    match kept.get("to") {
+        Some(to) if *to == here => None,
+        Some(to) => Some(format!(
+            "{} at {}",
+            to["org"].as_str().unwrap_or("its memory"),
+            host_of(to["url"].as_str().unwrap_or_default())
+        )),
+        None if begin => {
+            kept["to"] = here;
+            if let Err(e) = write_private(&kept_dir(), &file, &kept.to_string()) {
+                warn(format!("where this session is kept wasn't written: {e:#}"));
+            }
+            None
+        }
+        None => None,
+    }
+}
+
+/// A hook saw the session not kept: its transcript from where the last hook that kept it left it (`len` bytes, as
+/// [`keep_where`] wrote; none is its start) is left out of everything sent, until [`kept_again`].
+fn not_kept_from(input: &Value, harness: Harness, len: Option<u64>) {
+    let Some(file) = kept_file(session_of(input)) else {
+        return;
+    };
+    let mut kept = kept_of(&file);
+    if kept["off"]["open"].is_u64() {
+        return;
+    }
+    let text = transcript_of(input)
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .unwrap_or_default();
+    // Its entries are its lines, so a length in bytes is a count of them. One document isn't read that way: all
+    // of it is left out.
+    let from = match (len, whole_document(&text, harness)) {
+        (Some(len), None) => {
+            let upto = (len as usize).min(text.len());
+            text.as_bytes()[..upto]
+                .iter()
+                .filter(|b| **b == b'\n')
+                .count()
+        }
+        _ => 0,
+    };
+    kept["off"]["open"] = json!(from);
+    if let Err(e) = write_private(&kept_dir(), &file, &kept.to_string()) {
+        warn(format!(
+            "what this session doesn't keep wasn't written: {e:#}"
+        ));
+    }
+}
+
+/// A hook saw the session kept again: what its transcript holds by now is the end of the stretch left out.
+fn kept_again(input: &Value, harness: Harness) {
+    let Some(file) = kept_file(session_of(input)) else {
+        return;
+    };
+    let mut kept = kept_of(&file);
+    let Some(from) = kept["off"]["open"].as_u64() else {
+        return;
+    };
+    // Unread, the stretch stays open: nothing after its start is sent until a hook can say where it ends.
+    let Some(to) = transcript_of(input)
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|t| entries_of(&t, harness).len() as u64)
+    else {
+        return;
+    };
+    let off = kept["off"].as_object_mut().expect("read as an object");
+    off.remove("open");
+    if to > from {
+        let ranges = off.entry("ranges").or_insert_with(|| json!([]));
+        if let Some(r) = ranges.as_array_mut() {
+            r.push(json!([from, to]));
+        }
+    }
+    if let Err(e) = write_private(&kept_dir(), &file, &kept.to_string()) {
+        warn(format!(
+            "what this session doesn't keep wasn't written: {e:#}"
+        ));
+    }
+}
+
+/// Blanks the entries of `session`'s transcript written while it wasn't kept ([`not_kept_from`]), each still in its
+/// place, so counts of entries stay true. A Codex rollout's first line stays: it says what kind of session it is.
+fn leave_out_unkept(entries: &mut [Value], session: &str) {
+    let n = entries.len();
+    for (a, b) in unkept(session) {
+        for v in &mut entries[a.min(n)..b.min(n)] {
+            if v["type"] != "session_meta" {
+                *v = Value::Null;
+            }
+        }
+    }
+}
+
+/// The stretches of `session`'s transcript written while it wasn't kept, as entries from and up to (not included):
+/// the last runs on while it still isn't.
+fn unkept(session: &str) -> Vec<(usize, usize)> {
+    let Some(kept) = kept_file(session).map(|f| kept_of(&f)) else {
+        return vec![];
+    };
+    let off = &kept["off"];
+    off["ranges"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| Some((r[0].as_u64()? as usize, r[1].as_u64()? as usize)))
+        .chain(off["open"].as_u64().map(|a| (a as usize, usize::MAX)))
+        .collect()
+}
+
+/// [`leave_out_unkept`] of a transcript's text, for what reads it as text: the lines left out are gone from it.
+fn kept_text(transcript: String, session: &str, harness: Harness) -> String {
+    let off = unkept(session);
+    if off.is_empty() {
+        return transcript;
+    }
+    let out = |i: usize| off.iter().any(|(a, b)| (*a..*b).contains(&i));
+    match whole_document(&transcript, harness) {
+        Some(messages) => Value::Array(
+            messages
+                .into_iter()
+                .enumerate()
+                .filter(|(i, _)| !out(*i))
+                .map(|(_, m)| m)
+                .collect(),
+        )
+        .to_string(),
+        None => transcript
+            .split_inclusive('\n')
+            .enumerate()
+            .filter(|(i, l)| {
+                !out(*i)
+                    || serde_json::from_str::<Value>(l).is_ok_and(|v| v["type"] == "session_meta")
+            })
+            .map(|(_, l)| l)
+            .collect(),
+    }
 }
 
 /// A marker's JSON, if it is there and reads.
@@ -6822,6 +7145,21 @@ pub async fn checkpoint(session: Option<&str>) -> Result<()> {
             newest.map(|(_, v)| v)
         }
     };
+    let client = Client::from_env(Duration::from_secs(30));
+    // One kept elsewhere has no marker here: its hooks leave none while it is.
+    let asked = saw
+        .as_ref()
+        .map(|s| session_of(s).to_string())
+        .or_else(|| named.as_deref().map(|s| s.trim().to_string()));
+    if let Some((session, there)) =
+        asked.and_then(|s| kept_elsewhere(&client, &s, false).map(|there| (s, there)))
+    {
+        println!(
+            "AmpUp Memory: nothing checkpointed here: session {session} is kept in {there}, where it began. A new \
+             session is kept where you are signed in now."
+        );
+        return Ok(());
+    }
     let Some(saw) = saw else {
         println!(
             "AmpUp Memory: no session to checkpoint here yet: its hooks haven't run in {} (is the plugin on in it?).",
@@ -6830,7 +7168,6 @@ pub async fn checkpoint(session: Option<&str>) -> Result<()> {
         return Ok(());
     };
     let harness = Harness::parse(saw["harness"].as_str().unwrap_or_default())?;
-    let client = Client::from_env(Duration::from_secs(30));
     println!("{}", transcripts::checkpoint(&client, &saw, harness).await);
     Ok(())
 }
@@ -8584,6 +8921,7 @@ async fn remember_session(
         return Ok(());
     }
     let transcript = std::fs::read_to_string(path).with_context(|| format!("read {path}"))?;
+    let transcript = kept_text(transcript, session, harness);
     let repo = repo_name(input);
     let Some((body, prompts)) = condense_in(&transcript, &repo, session, harness) else {
         return Ok(()); // nothing was asked
