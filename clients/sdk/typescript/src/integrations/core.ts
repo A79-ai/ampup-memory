@@ -283,9 +283,14 @@ export class Conversation {
         parts.push(...notes(opening));
       }
       const advice = await mem.callTool("get_advice", { session_id: this.sessionId, question: prompt });
-      if (advice.trim() && !advice.startsWith("No new advice") && !advice.startsWith("No advice")) {
+      const text = advice.trim();
+      if (text.startsWith("No new advice") || text.startsWith("No advice")) {
+        const sep = text.indexOf("\n\n");
+        const rest = sep >= 0 ? text.slice(sep + 2).trim() : "";
+        if (rest) parts.push(rest);
+      } else if (text) {
         parts.push(
-          `Advice for this task (what worked here before; where the data disagrees, the data wins):\n${advice.trim()}`,
+          `Advice for this task (what worked here before; where the data disagrees, the data wins):\n${text}`,
         );
       }
     } catch (e) {
