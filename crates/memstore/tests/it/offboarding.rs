@@ -16701,3 +16701,167 @@ async fn a_lesson_under_way_as_someone_is_forgotten_is_not_saved() {
     );
     assert!(!said.contains("xqlessonc"), "{said}");
 }
+
+/// Whether the model is to wait before it says what people said alike, and how often it was asked.
+static SHARE_WAITS: AtomicBool = AtomicBool::new(false);
+static SHARES_ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const SHARED_NOTE: &str = "Get approval before you push to production.";
+const SHARED_FACT: &str = "Run `make test-all` to run the tests.";
+const MERGED_RULE: &str = "Get approval first before you push to production.";
+
+/// The model's answer to each pass over what people said: that all of it says the same.
+fn share_said(prompt: &str) -> String {
+    let all: Vec<usize> = prompt
+        .lines()
+        .filter_map(|l| l.strip_prefix('[')?.split_once(']')?.0.parse().ok())
+        .collect();
+    let said = if prompt.starts_with("Below are notes people asked an AI assistant to remember") {
+        json!({"shared": [{"text": SHARED_NOTE, "notes": all, "for": "team"}]})
+    } else if prompt.starts_with("Below are facts about the organization's own things") {
+        json!({"shared": [{"text": SHARED_FACT, "notes": all}]})
+    } else if prompt.starts_with("Below are the rules a team's AI agents are handed") {
+        json!({"rules": [{"text": MERGED_RULE, "replaces": ["S1", "S2"], "notes": all}]})
+    } else {
+        return "{}".into();
+    };
+    SHARES_ASKED.fetch_add(1, Ordering::SeqCst);
+    tokio::task::block_in_place(|| {
+        let began = Instant::now();
+        while SHARE_WAITS.load(Ordering::SeqCst) {
+            assert!(began.elapsed() < Duration::from_secs(60), "never let go");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    said.to_string()
+}
+
+/// What enough people said is not written for their team where one of them is forgotten while the model reads it: a
+/// note, a fact of their own memories, a rule said in other words. Once another says it too, the next pass writes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_being_shared_as_someone_is_forgotten_is_not() {
+    if !crate::own_process("offboarding::what_is_being_shared_as_someone_is_forgotten_is_not") {
+        return;
+    }
+    let url = crate::isolation::chat_stand_in(share_said).await;
+    // SAFETY: this test runs in a process of its own (`own_process`), before any store.
+    unsafe {
+        for (k, v) in [
+            ("AMPUP_MEMORY_DECIDE", "off"),
+            ("AMPUP_MEMORY_MODEL_CACHE", "off"),
+            ("AMPUP_MEMORY_LLM", "openai"),
+            ("AMPUP_MEMORY_LLM_URL", &*url),
+            ("AMPUP_MEMORY_LLM_MODEL", "stand-in"),
+            ("AMPUP_MEMORY_TEST", "hard_staleness_ms=1000"),
+        ] {
+            std::env::set_var(k, v);
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = platform::local_dir(dir.path()).await.unwrap();
+    // The server that shares, and the one that takes the forget.
+    let (store, other) = (Store::new(catalog.clone()), Store::new(catalog));
+    let op = Actor {
+        user: "op".into(),
+        superuser: true,
+        ..Default::default()
+    };
+    let change = async |c: Value| {
+        memstore::people::directory::apply(&other, &op, &serde_json::from_value(c).unwrap())
+            .await
+            .unwrap()
+    };
+    let ex = memstore::extract::Extractor::from_env().unwrap().unwrap();
+    for (what, sentence) in [
+        ("notes", SHARED_NOTE),
+        ("facts", SHARED_FACT),
+        ("rules", MERGED_RULE),
+    ] {
+        let people = ["ana", "ben", "cy"].map(|u| format!("{u}@{what}.com"));
+        change(json!({"op": "create_org", "org": what, "admin": people[0]})).await;
+        change(json!({"op": "invite", "org": what,
+                      "members": [{"user": people[1]}, {"user": people[2]}]}))
+        .await;
+        change(json!({"op": "set_settings", "org": what, "settings": {"share_facts": true, "share_people": 2}})).await;
+        let scope = Scope::org(what).unwrap();
+        other.ensure_scope(&scope).await.unwrap();
+        let schema = json!({"name": "eng", "types": {"repo": {"org_knowledge": true,
+            "predicates": {"command": {"type": "text", "card": "many", "share": true}}}}});
+        let schema = serde_json::from_value(schema).unwrap();
+        let set = other.set_schema(&scope, "main", "test", &schema, false);
+        set.await.unwrap();
+        if what == "rules" {
+            for rule in [
+                SHARED_NOTE,
+                "Before you push to production get approval first.",
+            ] {
+                let shared = "mcp:remember_memory:memstore:shared";
+                let e = Episode::sourced(shared, rule.as_bytes(), &["*"]);
+                other.commit(&scope, "server", &[e], &[]).await.unwrap();
+            }
+        }
+        let say = async |user: &str| {
+            let theirs = [format!("user:{user}")];
+            let theirs = [theirs[0].as_str()];
+            let (ep, facts) = match what {
+                "facts" => {
+                    let source = format!("mcp:remember_memory:{user}:memstore:session:s-{user}");
+                    let said = "`make test-all` runs the tests";
+                    let ep = Episode::sourced(&source, said.as_bytes(), &theirs)
+                        .with_about(&["repo:acme/api"]);
+                    let fact = Fact::new("repo:acme/api", "command", said).from_episodes(&[&ep]);
+                    (ep, vec![fact])
+                }
+                _ => {
+                    let source = format!("mcp:remember_memory:{user}:{}", memstore::keep::SOURCE);
+                    let said = "First get approval before you push to production";
+                    (Episode::sourced(&source, said.as_bytes(), &theirs), vec![])
+                }
+            };
+            other.commit(&scope, "server", &[ep], &facts).await.unwrap();
+        };
+        let pass = async || match what {
+            "notes" => {
+                let share = memstore::keep::share(&store, &scope, &ex);
+                store.drawing(&scope, share).await.map(|_| ())
+            }
+            "facts" => {
+                let share = memstore::facts_share::share(&store, &scope, &ex);
+                store.drawing(&scope, share).await.map(|_| ())
+            }
+            _ => {
+                let now = memstore::now_micros();
+                let step = memstore::dream_rules::step(&store, &scope, &ex, now, None);
+                store.drawing(&scope, step).await.map(|_| ())
+            }
+        };
+        say(&people[0]).await;
+        say(&people[1]).await;
+        // The sharing server reads all of it.
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        let asked = SHARES_ASKED.load(Ordering::SeqCst);
+        SHARE_WAITS.store(true, Ordering::SeqCst);
+        let forgotten = async {
+            let began = Instant::now();
+            while SHARES_ASKED.load(Ordering::SeqCst) == asked {
+                assert!(
+                    began.elapsed() < Duration::from_secs(60),
+                    "{what}: never asked"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            memstore::offboard::forget_user(&other, &op, &people[1], Some(what))
+                .await
+                .unwrap();
+            SHARE_WAITS.store(false, Ordering::SeqCst);
+        };
+        let (_, ()) = tokio::join!(pass(), forgotten);
+        let kept = files_with(dir.path(), sentence);
+        assert!(kept.is_empty(), "{what}: written all the same: {kept:?}");
+
+        say(&people[2]).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        pass().await.unwrap();
+        let kept = files_with(dir.path(), sentence);
+        assert!(!kept.is_empty(), "{what}: never written again");
+    }
+}

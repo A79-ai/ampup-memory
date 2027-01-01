@@ -1377,7 +1377,7 @@ pub async fn serve_with(
                                 crate::rounds::tried(
                                     "aggregate",
                                     &scope,
-                                    crate::keep::share(store, &scope, agg),
+                                    store.drawing(&scope, crate::keep::share(store, &scope, agg)),
                                 ),
                             )
                             .await
@@ -1392,7 +1392,8 @@ pub async fn serve_with(
                             crate::rounds::tried(
                                 "aggregate",
                                 &scope,
-                                crate::facts_share::share(store, &scope, agg),
+                                store
+                                    .drawing(&scope, crate::facts_share::share(store, &scope, agg)),
                             ),
                         )
                         .await

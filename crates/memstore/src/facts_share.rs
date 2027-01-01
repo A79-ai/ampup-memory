@@ -878,6 +878,8 @@ async fn pass(
             "facts_share: share in {scope}: {left} batches of subjects left for the next passes ({CALLS_MAX} a pass)"
         );
     }
+    // Once one of them is forgotten, nothing drawn from these facts is shared.
+    let read: Vec<String> = all_people.iter().map(|p| p.to_string()).collect();
     let mut wrote = 0;
     for ((subject, predicate), values) in passed {
         // Written on the spelling of the entity most of its backers' facts use (the first, alphabetically, of a tie).
@@ -940,11 +942,12 @@ async fn pass(
             fact.valid_from = from;
             fact.quote = Some(text.as_str().into());
             store
-                .commit(
+                .commit_drawn_from(
                     scope,
                     crate::keep::SHARER,
                     std::slice::from_ref(&ep),
                     std::slice::from_ref(&fact),
+                    &read,
                 )
                 .await?;
             // Why, for the Review page: how many people's memories showed it, a count only.

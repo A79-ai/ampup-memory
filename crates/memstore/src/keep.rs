@@ -1282,6 +1282,8 @@ pub async fn share(store: &crate::Store, scope: &crate::Scope, model: &Extractor
         by_line.push((author.as_str(), checked_forms(&t)));
         line_ids.push(id.as_str());
     }
+    // Once one of them is forgotten, nothing drawn from these notes is shared.
+    let read: Vec<String> = people.keys().map(|p| p.to_string()).collect();
     let joined = lines.join("\n");
     let fence = crate::extract::fence(&[&joined]);
     let listed = match reads.is_empty() {
@@ -1434,7 +1436,7 @@ pub async fn share(store: &crate::Store, scope: &crate::Scope, model: &Extractor
         }
         let facts = crate::note_facts::facts_for(store, scope, std::slice::from_ref(&ep)).await;
         store
-            .commit(scope, SHARER, std::slice::from_ref(&ep), &facts)
+            .commit_drawn_from(scope, SHARER, std::slice::from_ref(&ep), &facts, &read)
             .await?;
         // Why it was shared, for the Review page's "done automatically": how many people said it, a count only, and
         // the ids of the notes it cites (never their text or who wrote them).

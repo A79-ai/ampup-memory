@@ -545,6 +545,9 @@ async fn merge(
     let standing = &rules.standing;
     // The notes that back the rules: for each rule, those using most of its words, one person's after another's.
     let kept = kept_notes(store, scope).await?;
+    // Whose notes the rules rest on: once one of them is forgotten, none is written again in other words.
+    let people: BTreeSet<&String> = kept.iter().map(|(_, author)| author).collect();
+    let people: Vec<String> = people.into_iter().cloned().collect();
     let mut bodies = HashMap::new();
     let ids: Vec<String> = kept.iter().map(|(id, _)| id.clone()).collect();
     for chunk in ids.chunks(64) {
@@ -838,7 +841,7 @@ async fn merge(
                     let facts =
                         crate::note_facts::facts_for(store, scope, std::slice::from_ref(&ep)).await;
                     store
-                        .commit(scope, ACTOR, std::slice::from_ref(&ep), &facts)
+                        .commit_drawn_from(scope, ACTOR, std::slice::from_ref(&ep), &facts, &people)
                         .await?;
                     // What backs it: n people's notes, or (fewer cite it) the shared rules it replaces, in their words.
                     let (said, why_kept) = match who.len() >= n {
