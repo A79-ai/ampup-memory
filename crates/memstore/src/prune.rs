@@ -25,6 +25,11 @@
 //!   back from its own episode ([`crate::search::passages::restore_rows`]); a chunk whose own episode is gone never
 //!   comes back.
 //!
+//!   A record names a chunk by its number and its text's key, and says how episodes were cut then. Cut another way, the
+//!   chunk of that number is another text, which the record doesn't stand for: an update indexes it, and the next
+//!   pass takes it out of the record, writing it first where an update had left it out ([`check_cut`]). One of an
+//!   episode no one may read stays named, and out, until someone may.
+//!
 //! - `repeated_passage`: the same, within one source: a passage the source holds word for word in another of its
 //!   episodes, or twice in one, for exactly the same readers, source kind and subjects. A note sent again and again
 //!   (a session note a newer version holds, kept because a fact cites it), or a document re-sent whole each time it
@@ -54,7 +59,7 @@
 //!   sizes only, read by no reader: [`crate::dream::WEIGHED_ACL`]), listed with the dream's other decisions for the
 //!   org's admins, who can undo it within the window. A version an undone decision named is never pruned again.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -101,6 +106,14 @@ pub const PLANNED: &str = "dream/prune-planned";
 const PER_RECORD: usize = 500;
 /// Copied passages one record names at most.
 const COPIES_PER_RECORD: usize = 5_000;
+/// Prune records written again in one commit ([`restore_copies`]), each at most a few hundred kB.
+const RECORDS_AT_ONCE: usize = 16;
+/// Passages written back at a time: whole notes' texts, and their vectors, are held meanwhile.
+const BACK_AT_ONCE: usize = 256;
+/// How long writing passages back keeps the scope's index turn before it lets others have it, and for how long it then
+/// does: one who waits looks every [`crate::server::writer::BEAT`].
+const HOLD: Duration = Duration::from_secs(20);
+const GIVE_WAY: Duration = Duration::from_secs(12);
 /// The class of a passage another source holds word for word for the same readers ([`copies`]).
 pub const COPIED: &str = crate::search::passages::COPIES;
 /// The class of a passage its own source holds word for word again (in another of its episodes, or twice in one),
@@ -167,6 +180,11 @@ pub struct Plan {
     pub copies: Vec<Copy>,
     /// Pruned passages to write back: no current row holds their text for their readers any more.
     pub restore: Vec<Restore>,
+    /// Passages to write that an update left out for a record that names their chunk with another text: it was cut
+    /// another way when it was pruned ([`Checked`]).
+    pub left_out: Vec<Restore>,
+    /// The records to write again as this chunking has them.
+    pub recut: BTreeMap<String, Recut>,
     /// Passages a standing prune names that the index still holds (an apply stopped between its record and its
     /// drop): dropped again, under the record that names them.
     pub redrop: Vec<(String, i32)>,
@@ -248,7 +266,8 @@ impl Plan {
             .collect();
         json!({"scope": self.scope, "notes": self.notes, "versioned": self.versioned, "prune": classes,
                "kept": self.kept, "copies_kept": self.copies_kept, "restore": self.restore.len(),
-               "redrop": self.redrop.len(),
+               "redrop": self.redrop.len(), "left_out": self.left_out.len(), "recut": self.recut.len(),
+               "recut_rows": self.recut.values().map(|r| r.gone.len()).sum::<usize>(),
                "samples": samples, "copy_samples": copy_samples, "elapsed_ms": self.elapsed_ms})
     }
 }
@@ -542,10 +561,11 @@ async fn copies(
         })
         .collect();
     // Chunks standing prunes took out (still held, when an apply stopped before its drop).
-    let standing = standing_copies(store, scope, vis).await?;
+    let mut standing = standing_copies(store, scope, vis).await?;
+    check_cut(store, scope, vis, retiring, &t, &mut standing, plan).await?;
     let named: HashSet<(&str, i32)> = standing
         .iter()
-        .flat_map(|(_, _, rows)| rows.iter().map(|(e, c, _)| (e.as_str(), *c)))
+        .flat_map(|s| s.rows.iter().map(|(e, c, _)| (e.as_str(), *c)))
         .collect();
     let mut groups: HashMap<([u8; 16], u32), Vec<usize>> = HashMap::new();
     let mut held_named: Vec<(String, i32)> = vec![];
@@ -562,12 +582,18 @@ async fn copies(
     // Chunks standing prunes took out whose text no current row holds for their readers: one back per text.
     let wanted: HashSet<&str> = standing
         .iter()
-        .flat_map(|(_, _, rows)| rows.iter().map(|(e, _, _)| e.as_str()))
+        .flat_map(|s| s.rows.iter().map(|(e, _, _)| e.as_str()))
         .collect();
     let meta = passages::episode_meta(store, scope, &wanted).await?;
     let versions = Versions::new(vis, retiring);
     let mut back: HashSet<([u8; 16], u32)> = HashSet::new();
-    for (record, class, rows) in &standing {
+    for Standing {
+        record,
+        class,
+        rows,
+        ..
+    } in &standing
+    {
         for (e, c, k) in rows {
             if blocked.contains(&(e.clone(), *c)) || retiring.contains(e) {
                 continue;
@@ -761,13 +787,128 @@ fn unhex(s: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
-/// Each standing passage prune record (the newest version of its document, applying to someone): its id, its class
-/// and the rows it names.
-async fn standing_copies(
+/// A standing passage prune record (the newest version of its document, applying to someone).
+struct Standing {
+    record: String,
+    class: String,
+    /// The rows it names: (episode, chunk, key).
+    rows: Vec<(String, i32, String)>,
+    /// How the episodes were cut when it was written ([`crate::search::passages::chunking_of`]).
+    chunking: Option<(usize, usize)>,
+    /// Episodes whose rows weren't looked at then ([`Recut::unchecked`]).
+    unchecked: BTreeSet<String>,
+}
+
+/// A record to write again, as this chunking has it: the rows it no longer names, and the episodes whose rows it still
+/// names without their text looked at. Those no one may read (they stay out of the index) or whose text couldn't be
+/// read: looked at once they can be.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Recut {
+    pub gone: HashSet<(String, i32)>,
+    pub unchecked: BTreeSet<String>,
+}
+
+/// Takes out of `standing` the rows that name another text than the chunk of that number has now, and plans what follows.
+/// A row names its chunk by number, which says the same text only as long as episodes are cut the same way: cut whole,
+/// chunk 0 is the whole note. Such a row stands for nothing. Where the index has no row of the chunk, an update left
+/// it out for that name, and it is to be written (`left_out`) whoever holds the text the record meant. Only records
+/// that don't say this chunking are looked at, and each is written again saying it (`recut`), so once; of the others,
+/// only what was left unchecked.
+async fn check_cut(
     store: &Store,
     scope: &Scope,
     vis: &crate::Vis,
-) -> Result<Vec<(String, String, Vec<(String, i32, String)>)>> {
+    retiring: &HashSet<String>,
+    t: &crate::search::passages::TextRows,
+    standing: &mut [Standing],
+    plan: &mut Plan,
+) -> Result<()> {
+    use crate::search::passages;
+    let now = store.chunking();
+    let other = |s: &Standing| s.chunking != Some(now);
+    let to_check = |s: &Standing, e: &str| other(s) || s.unchecked.contains(e);
+    let named: HashSet<(&str, i32)> = (standing.iter())
+        .flat_map(|s| (s.rows.iter()).filter(|(e, _, _)| to_check(s, e)))
+        .filter(|(e, _, _)| !passages::unreadable(vis, e))
+        .map(|(e, c, _)| (e.as_str(), *c))
+        .collect();
+    // The chunks the index has say their key themselves; the others' episodes are read, a few at a time.
+    let mut has: HashMap<(String, i32), Option<[u8; 16]>> = HashMap::new();
+    for r in &t.rows {
+        let e = t.episodes[r.episode as usize].id.as_str();
+        if named.contains(&(e, r.chunk)) {
+            has.insert((e.to_string(), r.chunk), Some(r.key));
+        }
+    }
+    let indexed: HashSet<(String, i32)> = has.keys().cloned().collect();
+    let mut to_read: BTreeMap<String, Vec<i32>> = BTreeMap::new();
+    for (e, c) in &named {
+        // None: cut whole there is no such chunk, or there is no such episode any more.
+        if (passages::is_whole(now) && *c != 0) || !vis.acls.contains_key(*e) {
+            has.insert((e.to_string(), *c), None);
+        } else if !indexed.contains(&(e.to_string(), *c)) {
+            to_read.entry(e.to_string()).or_default().push(*c);
+        }
+    }
+    let ids = to_read.keys().cloned().collect();
+    let mut bodies = store.episode_body_stream(scope, ids, READS).await?;
+    while let Some((e, body)) = bodies.next().await {
+        // One that can't be read says nothing: it is looked at again next time.
+        let Some(body) = body else { continue };
+        let chunks = &to_read[&e];
+        let keys = passages::chunk_keys(
+            store,
+            &String::from_utf8_lossy(&body),
+            chunks.iter().copied(),
+        );
+        for (c, k) in chunks.iter().zip(keys) {
+            has.insert((e.clone(), *c), k);
+        }
+    }
+    let mut left_out: HashSet<(String, i32)> = HashSet::new();
+    for s in standing.iter_mut() {
+        let (other, before) = (other(s), std::mem::take(&mut s.unchecked));
+        if !other && before.is_empty() {
+            continue;
+        }
+        let mut next = Recut::default();
+        s.rows.retain(|(e, c, k)| {
+            if !other && !before.contains(e) {
+                return true;
+            }
+            let at = (e.clone(), *c);
+            let Some(key) = has.get(&at) else {
+                next.unchecked.insert(e.clone());
+                return true;
+            };
+            if key.is_some() && *key == unhex(k) {
+                return true;
+            }
+            // Never one forgotten, deleted, retired or read by no one: not planned, and asked again at the write
+            // ([`crate::search::passages::restore_rows`]), as it may have become one since.
+            let live = vis.acls.contains_key(e)
+                && !passages::unreadable(vis, e)
+                && !vis.superseded().contains_key(e)
+                && !retiring.contains(e);
+            if key.is_some() && !indexed.contains(&at) && live && left_out.insert(at.clone()) {
+                plan.left_out.push(Restore {
+                    episode: e.clone(),
+                    chunk: *c,
+                    record: s.record.clone(),
+                });
+            }
+            next.gone.insert(at);
+            false
+        });
+        if other || !next.gone.is_empty() || next.unchecked != before {
+            plan.recut.insert(s.record.clone(), next);
+        }
+    }
+    Ok(())
+}
+
+/// Each standing passage prune record.
+async fn standing_copies(store: &Store, scope: &Scope, vis: &crate::Vis) -> Result<Vec<Standing>> {
     let mut out = vec![];
     for e in newest_records(store, scope, vis).await? {
         if e.acl.is_empty() || e.acl.iter().all(|a| a == FORGOTTEN) {
@@ -785,7 +926,13 @@ async fn standing_copies(
         let rows = crate::search::passages::copy_rows(&v);
         if !rows.is_empty() {
             let class = v["class"].as_str().unwrap_or_default().to_string();
-            out.push((e.episode_id.clone(), class, rows));
+            out.push(Standing {
+                record: e.document.clone().unwrap_or_default(),
+                class,
+                rows,
+                chunking: crate::search::passages::chunking_of(&v),
+                unchecked: serde_json::from_value(v["unchecked"].clone()).unwrap_or_default(),
+            });
         }
     }
     Ok(out)
@@ -898,6 +1045,9 @@ pub struct Applied {
     pub by_class: BTreeMap<&'static str, (usize, usize, usize)>,
     /// Pruned passages written back: no current row held their text for their readers any more.
     pub restored: usize,
+    /// Passages written that a record naming another text had kept out, and the records written again.
+    pub left_out: usize,
+    pub recut: usize,
 }
 
 /// Prune what `plan` found in `scope`, under the scope's index turn: each candidate still current, read by the same
@@ -909,22 +1059,29 @@ pub async fn apply(store: &Store, scope: &Scope, plan: &Plan) -> Result<Applied>
         && plan.copies.is_empty()
         && plan.restore.is_empty()
         && plan.redrop.is_empty()
+        && plan.recut.is_empty()
     {
         return Ok(Applied::default());
     }
-    let turn = crate::server::writer::Turn::acquire(
-        store,
-        &format!("index:{scope}"),
-        chrono::Utc::now() + chrono::Duration::seconds(90),
-    )
-    .await?;
+    let mut out = Applied::default();
+    restore_copies(store, scope, plan, &mut out).await?;
+    if plan.candidates.is_empty() && plan.copies.is_empty() && plan.redrop.is_empty() {
+        return Ok(out);
+    }
+    let turn = index_turn(store, scope).await?;
     let writing = turn.store(store);
-    let done = apply_held(&writing, scope, plan).await;
+    let done = apply_held(&writing, scope, plan, &mut out).await;
     turn.finish().await;
-    done
+    done.map(|()| out)
 }
 
-async fn apply_held(store: &Store, scope: &Scope, plan: &Plan) -> Result<Applied> {
+/// The turn of `scope`'s index, waited for a minute and a half.
+async fn index_turn(store: &Store, scope: &Scope) -> Result<crate::server::writer::Turn> {
+    let deadline = chrono::Utc::now() + chrono::Duration::seconds(90);
+    crate::server::writer::Turn::acquire(store, &format!("index:{scope}"), deadline).await
+}
+
+async fn apply_held(store: &Store, scope: &Scope, plan: &Plan, out: &mut Applied) -> Result<()> {
     let ns = scope.namespace();
     // The calls and spans are read from the catalog each time ([`Store::trace_cites`]).
     for t in [
@@ -964,7 +1121,6 @@ async fn apply_held(store: &Store, scope: &Scope, plan: &Plan) -> Result<Applied
         }
         groups.entry(readers).or_default().push(c);
     }
-    let mut out = Applied::default();
     for (readers, all) in groups {
         for part in all.chunks(PER_RECORD) {
             let at = crate::now_micros();
@@ -994,14 +1150,13 @@ async fn apply_held(store: &Store, scope: &Scope, plan: &Plan) -> Result<Applied
             out.episodes += ids.len();
         }
     }
-    restore_copies(store, scope, plan, &mut out).await?;
     if !plan.redrop.is_empty() {
         // Still named by a standing record (read under the turn): an undo since gave them back.
         let vis = store.fresh_visibility(scope, MAIN).await?;
         let standing: HashSet<(String, i32)> = standing_copies(store, scope, &vis)
             .await?
             .into_iter()
-            .flat_map(|(_, _, rows)| rows.into_iter().map(|(e, c, _)| (e, c)))
+            .flat_map(|s| s.rows.into_iter().map(|(e, c, _)| (e, c)))
             .collect();
         let again: Vec<(String, i32)> = plan
             .redrop
@@ -1011,73 +1166,159 @@ async fn apply_held(store: &Store, scope: &Scope, plan: &Plan) -> Result<Applied
             .collect();
         out.copy_rows += crate::search::passages::drop_rows(store, scope, &again).await?;
     }
-    apply_copies(store, scope, plan, &blocked_rows, &mut out).await?;
+    apply_copies(store, scope, plan, &blocked_rows, out).await?;
     if out.episodes > 0 || out.copies > 0 {
         // What was kept of them goes too (a newer version, or another source, read by the same people, holds it all).
         crate::count_lost(&ns);
         crate::kept_answers::changed(&ns, "a prune");
     }
-    Ok(out)
+    Ok(())
 }
 
-/// Write back the pruned passages `plan` found no current row holding for their readers, then take them out of the
-/// records that pruned them (a record's next version names the rest), so an update writes them as any other.
+/// Write back the pruned passages `plan` found no current row holding for their readers, and those a record naming another
+/// text kept out, and take them out of the records (a record's next version names the rest), so an update writes them
+/// as any other. In turns of the scope's index of [`HOLD`] each, let go in between for [`GIVE_WAY`]: what else waits
+/// for it (an update, a delete) goes first. Each turn ends with the records saying what it wrote, so a pass that
+/// stops is gone on from by the next.
 async fn restore_copies(
     store: &Store,
     scope: &Scope,
     plan: &Plan,
     out: &mut Applied,
 ) -> Result<()> {
-    if plan.restore.is_empty() {
-        return Ok(());
-    }
-    let rows: Vec<(String, i32)> = plan
-        .restore
-        .iter()
-        .map(|r| (r.episode.clone(), r.chunk))
+    let mut left: BTreeMap<&str, Vec<&Restore>> = (plan.recut.keys())
+        .map(|record| (record.as_str(), vec![]))
         .collect();
-    out.restored += crate::search::passages::restore_rows(store, scope, &rows).await?;
-    let mut by_record: HashMap<&str, HashSet<(&str, i32)>> = HashMap::new();
-    for r in &plan.restore {
-        by_record
-            .entry(r.record.as_str())
-            .or_default()
-            .insert((r.episode.as_str(), r.chunk));
+    for r in plan.restore.iter().chain(&plan.left_out) {
+        left.entry(&r.record).or_default().push(r);
     }
-    let vis = store.fresh_visibility(scope, MAIN).await?;
-    for e in newest_records(store, scope, &vis).await? {
-        // One undone since stands for nothing: it is left as it is.
-        let Some(back) = by_record.get(e.episode_id.as_str()) else {
-            continue;
-        };
-        if e.acl.is_empty() || e.acl.iter().all(|a| a == FORGOTTEN) {
-            continue;
+    while !left.is_empty() {
+        let turn = index_turn(store, scope).await?;
+        let writing = turn.store(store);
+        let done = restore_some(&writing, scope, plan, &mut left, out).await;
+        turn.finish().await;
+        done?;
+        if !left.is_empty() {
+            let passages = left.values().map(Vec::len).sum::<usize>();
+            eprintln!(
+                "prune {scope}: {} passages written again, {passages} to go",
+                out.restored + out.left_out
+            );
+            crate::loops::moved();
+            tokio::time::sleep(GIVE_WAY).await;
         }
-        let bodies = store
-            .episode_bodies(scope, vec![e.episode_id.clone()])
-            .await?;
-        let Some(mut body) = bodies
-            .get(&e.episode_id)
-            .and_then(|b| serde_json::from_slice::<Value>(b).ok())
-        else {
-            continue;
-        };
-        let rows: Vec<String> = crate::search::passages::copy_rows(&body)
-            .into_iter()
-            .filter(|(ep, c, _)| !back.contains(&(ep.as_str(), *c)))
-            .map(|(ep, c, k)| format!("{ep}:{c}:{k}"))
-            .collect();
-        body["restored"] = json!(body["restored"].as_u64().unwrap_or(0) + back.len() as u64);
-        body["rows"] = json!(rows);
-        let now = crate::now_micros();
-        let acl: Vec<&str> = e.acl.iter().map(String::as_str).collect();
-        let mut again = Episode::sourced(RECORD_SOURCE, body.to_string().as_bytes(), &acl)
-            .without_text_index()
-            .version_of(e.document.as_deref().unwrap_or_default());
-        again.occurred_at = now.max(e.occurred_at + 1);
-        store
-            .commit_derived(scope, RECORD_SOURCE, &[again], &[], &[], &[])
-            .await?;
+    }
+    Ok(())
+}
+
+/// One turn of [`restore_copies`]: what it does of `left` is taken out of it. The caller holds the scope's index turn,
+/// asked for again before each write.
+async fn restore_some(
+    store: &Store,
+    scope: &Scope,
+    plan: &Plan,
+    left: &mut BTreeMap<&str, Vec<&Restore>>,
+    out: &mut Applied,
+) -> Result<()> {
+    let began = Instant::now();
+    let missed: HashSet<(&str, i32)> = (plan.left_out.iter())
+        .map(|r| (r.episode.as_str(), r.chunk))
+        .collect();
+    let vis = store.fresh_visibility(scope, MAIN).await?;
+    // One undone since stands for nothing: it is left as it is.
+    let records: HashMap<String, Episode> = (newest_records(store, scope, &vis).await?)
+        .into_iter()
+        .filter(|e| !e.acl.is_empty() && !e.acl.iter().all(|a| a == FORGOTTEN))
+        .map(|e| (e.document.clone().unwrap_or_default(), e))
+        .collect();
+    left.retain(|record, _| records.contains_key(*record));
+    while !left.is_empty() && began.elapsed() < HOLD {
+        // Records to write again together, and the rows written back of each.
+        let mut part: BTreeMap<&str, HashSet<(&str, i32)>> = BTreeMap::new();
+        while began.elapsed() < HOLD {
+            let Some(mut next) = left.first_entry() else {
+                break;
+            };
+            if part.len() >= RECORDS_AT_ONCE && !part.contains_key(next.key()) {
+                break;
+            }
+            let rows: Vec<&Restore> = {
+                let n = next.get().len().min(BACK_AT_ONCE);
+                next.get_mut().drain(..n).collect()
+            };
+            let wrote = part.entry(*next.key()).or_default();
+            wrote.extend(rows.iter().map(|r| (r.episode.as_str(), r.chunk)));
+            if next.get().is_empty() {
+                next.remove();
+            }
+            let (kept_out, pruned): (Vec<_>, Vec<_>) = (rows.iter())
+                .map(|r| (r.episode.clone(), r.chunk))
+                .partition(|(e, c)| missed.contains(&(e.as_str(), *c)));
+            for (rows, written) in [(pruned, &mut out.restored), (kept_out, &mut out.left_out)] {
+                if !rows.is_empty() {
+                    store.check_fence()?;
+                    *written += crate::search::passages::restore_rows(store, scope, &rows).await?;
+                }
+            }
+        }
+        let ids = part.keys().map(|d| records[*d].episode_id.clone());
+        let bodies = store.episode_bodies(scope, ids.collect()).await?;
+        let vis = store.fresh_visibility(scope, MAIN).await?;
+        let mut again = vec![];
+        for (record, wrote) in &part {
+            let e = &records[*record];
+            let Some(mut body) = bodies
+                .get(&e.episode_id)
+                .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+            else {
+                continue;
+            };
+            // One forgotten since the plan stays named, and so out.
+            let stays = |e: &str| crate::search::passages::unreadable(&vis, e);
+            let recut = plan.recut.get(*record);
+            let to_write: HashSet<(&str, i32)> = (left.get(record).into_iter().flatten())
+                .map(|r| (r.episode.as_str(), r.chunk))
+                .collect();
+            let goes = |e: &str, c: i32| {
+                !stays(e)
+                    && (wrote.contains(&(e, c))
+                        || !to_write.contains(&(e, c))
+                            && recut.is_some_and(|r| r.gone.contains(&(e.to_string(), c))))
+            };
+            let rows: Vec<String> = crate::search::passages::copy_rows(&body)
+                .into_iter()
+                .filter(|(ep, c, _)| !goes(ep, *c))
+                .map(|(ep, c, k)| format!("{ep}:{c}:{k}"))
+                .collect();
+            let before = body["restored"].as_u64().unwrap_or(0);
+            body["restored"] = json!(before + wrote.len() as u64);
+            body["rows"] = json!(rows);
+            // An episode is known by its body: two records with nothing left to name are still two.
+            body["record"] = json!(record);
+            if let Some(r) = recut.filter(|_| to_write.is_empty()) {
+                let since = (r.gone.iter()).map(|(e, _)| e).filter(|e| stays(e));
+                let unchecked: BTreeSet<&String> = r.unchecked.iter().chain(since).collect();
+                body["chunking"] = json!(store.chunking());
+                body["unchecked"] = json!(unchecked);
+                out.recut += 1;
+            }
+            let acl: Vec<&str> = e.acl.iter().map(String::as_str).collect();
+            let mut next = Episode::sourced(RECORD_SOURCE, body.to_string().as_bytes(), &acl)
+                .without_text_index()
+                .version_of(record);
+            next.occurred_at = crate::now_micros().max(e.occurred_at + 1);
+            again.push(next);
+        }
+        if !again.is_empty() {
+            store.check_fence()?;
+            store
+                .commit_derived(scope, RECORD_SOURCE, &again, &[], &[], &[])
+                .await?;
+        }
+        // A record not finished is written again from its next version, which the next turn reads.
+        if left.keys().next().is_some_and(|r| part.contains_key(r)) {
+            return Ok(());
+        }
     }
     Ok(())
 }
@@ -1133,6 +1374,7 @@ async fn apply_copies(
                 "bytes": part.iter().map(|c| c.bytes).sum::<usize>(),
                 "passages": part.len(),
                 "at": at, "until": at + undo_window().as_micros() as i64,
+                "chunking": store.chunking(),
             });
             let mut record = Episode::sourced(
                 RECORD_SOURCE,
@@ -1516,6 +1758,7 @@ pub fn sweep(store: &Store, scope: &Scope) {
                 || !p.copies.is_empty()
                 || !p.restore.is_empty()
                 || !p.redrop.is_empty()
+                || !p.recut.is_empty()
             {
                 let what = if on { "plan" } else { "dry run" };
                 eprintln!("prune {what} {scope}: {}", p.summary());
@@ -1532,6 +1775,13 @@ pub fn sweep(store: &Store, scope: &Scope) {
                     eprintln!(
                         "prune {scope}: {class}: took out {passages} passages in {records} records, {rows} index rows \
                          dropped"
+                    );
+                }
+                if a.recut > 0 {
+                    eprintln!(
+                        "prune {scope}: {} records written again as the index is cut now; {} passages they had kept \
+                         out written",
+                        a.recut, a.left_out
                     );
                 }
                 if a.copies > 0 || a.restored > 0 {
