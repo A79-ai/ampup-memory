@@ -1103,7 +1103,19 @@ pub(super) async fn send(client: &Client, input: &Value, harness: Harness, due: 
                     .iter()
                     .any(|k| limits[*k].as_str().is_some_and(|t| !t.is_empty()))
             {
-                super::limit_reached(input, harness);
+                // The windows it is at the end of say when they open again; the last of those is when it can go on.
+                let window = |k: &str| {
+                    let w = &limits[k];
+                    (w["used_percent"].as_f64().unwrap_or(0.0) >= 99.5)
+                        .then(|| w["resets_at"].as_i64())
+                        .flatten()
+                };
+                let clears = [window("primary"), window("secondary")]
+                    .into_iter()
+                    .flatten()
+                    .max()
+                    .or(limits["primary"]["resets_at"].as_i64());
+                super::limit_reached(input, harness, clears);
             }
             fitted(left_out(turns), ENTRY_MAX)
         })
@@ -1194,7 +1206,7 @@ pub(super) async fn send(client: &Client, input: &Value, harness: Harness, due: 
     let body = |p: &Part| {
         let mut v = json!({"harness": harness.name(), "repo": repo, "session_id": session, "from": from + p.start,
                "to": from + p.end, "text": p.text});
-        for k in ["resumes", "checkout", "stopped"] {
+        for k in ["resumes", "checkout", "stopped", "stopped_until"] {
             if !about[k].is_null() {
                 v[k] = about[k].clone();
             }

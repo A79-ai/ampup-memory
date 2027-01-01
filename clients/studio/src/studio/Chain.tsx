@@ -21,6 +21,8 @@ export interface Member extends Named {
   resumed_at?: string;
   from?: Named;
   stopped?: string;
+  /** When its agent said the usage limit that stopped it clears, in seconds since 1970. */
+  stopped_until?: number;
   checkout?: { remote?: string; branch?: string; head?: string; dirty?: number; ahead?: number };
   parts: { from: number; sent_at: string }[];
   /** Its logged sessions, by the id a trace page opens. */
@@ -34,6 +36,8 @@ export interface Chain extends Named {
 const us = (t?: string | null) => (t ? Date.parse(t) * 1000 : null);
 const same = (a: Named, b: Named) => a.app === b.app && a.session_id === b.session_id;
 const STOPPED: Record<string, string> = { usage_limit: "Stopped at a usage limit" };
+/** Whether the limit that stopped `m` is over, by what its agent said. */
+const cleared = (m: Member) => m.stopped_until != null && m.stopped_until * 1000 <= Date.now();
 
 /** The chain logged session `id` is of, once read: null where it is of none, or its reader may not read it. */
 export function useChain(sel: Selection, id: string, ask: boolean): Chain | null {
@@ -109,7 +113,12 @@ export function ChainCard({
               </div>
               {m.checkout && <div className="tr-muted tr-small">{checkoutLine(m.checkout)}</div>}
               <div className="tr-chain-foot">
-                {m.stopped && <span className="tr-pill tr-pill-bad">{STOPPED[m.stopped] ?? `Stopped: ${m.stopped}`}</span>}
+                {m.stopped && (
+                  <span className={`tr-pill ${cleared(m) ? "" : "tr-pill-bad"}`}>
+                    {STOPPED[m.stopped] ?? `Stopped: ${m.stopped}`}
+                    {m.stopped_until != null && (cleared(m) ? " · cleared since" : ` · clears ${when(m.stopped_until * 1e6)}`)}
+                  </span>
+                )}
                 {m.holds && <span className="tr-pill tr-pill-ok">Holds it now</span>}
                 {here ? (
                   <span className="tr-muted tr-small">this session</span>
