@@ -44,6 +44,7 @@
 //! Only `AMPUP_MEMORY_WRITER_LEASE=off` makes a server write without it: for a catalog no other server shares.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -74,6 +75,9 @@ struct Beat {
     at: i64,
     #[serde(default)]
     released: bool,
+    /// What a task lease is held for ([`Lease::job`]), for people too. A server that doesn't know it reads past it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    job: Option<String>,
 }
 
 /// Where the lease lives, and how it is reached now.
@@ -108,6 +112,8 @@ pub struct Lease {
     /// The last failure to beat or take the lease, until one succeeds.
     failing: Mutex<Option<String>>,
     holder: String,
+    /// Where in the code a task lease was asked for ([`asked_at`]).
+    job: Option<String>,
     /// The epoch this server holds.
     mine: tokio::sync::Mutex<Option<u64>>,
     /// The newest epoch's heartbeat as this server last read it, and when it first read it so: a heartbeat
@@ -183,6 +189,7 @@ impl Lease {
                 std::process::id(),
                 uuid::Uuid::new_v4().simple()
             ),
+            job: None,
             mine: Default::default(),
             seen: Mutex::new(None),
         })
@@ -198,10 +205,28 @@ impl Lease {
         Lease::new(false, false)
     }
 
-    fn named(directory: String) -> Arc<Lease> {
+    fn named(directory: String, job: Option<String>) -> Arc<Lease> {
         let mut lease = Self::new(false, false);
-        Arc::get_mut(&mut lease).unwrap().directory = Some(directory);
+        let new = Arc::get_mut(&mut lease).unwrap();
+        (new.directory, new.job) = (Some(directory), job);
         lease
+    }
+
+    /// Who holds it, as last read here: its host and process, how long it had it at its last heartbeat (both times are
+    /// the holder's clock's), and what for where it says so. None where that isn't known, or can't be read now.
+    async fn held_by(&self) -> Option<String> {
+        let (n, body, _) = self.seen.lock().unwrap().clone()?;
+        let last: Beat = serde_json::from_slice(&body).ok()?;
+        let taken = self.op().ok()?.read(&epoch(n)).await.ok()?.to_vec();
+        crate::loads::read_as("writer leases", taken.len());
+        let taken: Beat = serde_json::from_slice(&taken).ok()?;
+        let secs = (last.at - taken.at).max(0) / 1_000_000;
+        let holder = last
+            .holder
+            .rsplit_once(':')
+            .map_or("", |(process, _)| process);
+        let job = last.job.map(|j| format!(", for {j}")).unwrap_or_default();
+        Some(format!("{holder} has had it for {secs} s{job}"))
     }
 
     fn directory(&self) -> String {
@@ -508,6 +533,7 @@ impl Lease {
             holder: self.holder.clone(),
             at: crate::now_micros(),
             released: false,
+            job: self.job.clone(),
         })?;
         let began = mono();
         match op.write_with(&epoch(next), body).if_not_exists(true).await {
@@ -581,6 +607,7 @@ impl Lease {
             holder: self.holder.clone(),
             at: crate::now_micros(),
             released,
+            job: self.job.clone(),
         })?;
         put(op, &beat(n), body)
             .await
@@ -631,7 +658,7 @@ fn numbered(listed: &[opendal::Entry], prefix: &str) -> Vec<u64> {
 /// asks, a holder that stopped without letting go counts until its heartbeat was seen unchanged for [`TTL`]. False where
 /// no lease can be kept ([`Unavailable`]).
 pub(crate) async fn is_held(store: &Store, key: &str) -> Result<bool> {
-    let lease = task_lease(key);
+    let lease = task_lease(key, None);
     let Located::At(place) = locate(store, &lease.directory()).await? else {
         return Ok(false);
     };
@@ -753,12 +780,22 @@ static TASK_SEEN: std::sync::LazyLock<Mutex<HashMap<String, (u64, Vec<u8>, Insta
 /// Most task leases [`TASK_SEEN`] remembers; past it, it starts again.
 const TASK_SEEN_MAX: usize = 10_000;
 
-/// The lease of task `key`, with what was last read of its holder ([`TASK_SEEN`]).
-fn task_lease(key: &str) -> Arc<Lease> {
+/// How long a waiter whose time is up may take to read who has the lease ([`Lease::held_by`]).
+const TELL: Duration = Duration::from_secs(2);
+
+/// A place in this code as `prune.rs:915`, from the crate's `src` on.
+fn asked_at(at: &std::panic::Location<'_>) -> String {
+    let file = at.file();
+    let file = file.rsplit_once("src/").map_or(file, |(_, f)| f);
+    format!("{file}:{}", at.line())
+}
+
+/// The lease of task `key`, asked for by `job`, with what was last read of its holder ([`TASK_SEEN`]).
+fn task_lease(key: &str, job: Option<String>) -> Arc<Lease> {
     use sha2::Digest;
     let hash = crate::auth::hex(&sha2::Sha256::digest(key.as_bytes()));
     let directory = format!("_task-{hash}");
-    let lease = Lease::named(directory.clone());
+    let lease = Lease::named(directory.clone(), job);
     *lease.seen.lock().unwrap() = TASK_SEEN.lock().unwrap().get(&directory).cloned();
     lease
 }
@@ -783,9 +820,14 @@ fn keep(lease: &Lease) {
 impl Turn {
     /// The turn of `key` if no one has it now, asked for once: None while another does. What was read of a holder
     /// that stopped without letting go counts at the next attempt, as it does for [`Turn::acquire`].
-    pub async fn at_once(store: &Store, key: &str) -> Result<Option<Self>> {
+    #[track_caller]
+    pub fn at_once(store: &Store, key: &str) -> impl Future<Output = Result<Option<Self>>> {
+        Self::at_once_for(store, key, asked_at(std::panic::Location::caller()))
+    }
+
+    async fn at_once_for(store: &Store, key: &str, job: String) -> Result<Option<Self>> {
         store.check_fence()?;
-        let lease = task_lease(key);
+        let lease = task_lease(key, Some(job));
         let place = match tokio::time::timeout(BEAT, locate(store, &lease.directory())).await {
             Ok(Ok(Located::At(place))) => place,
             Ok(Ok(Located::Never(why))) => return Err(Unavailable(why).into()),
@@ -811,12 +853,28 @@ impl Turn {
         Ok(Some(turn.watched()))
     }
 
-    pub async fn acquire(
+    /// The turn of `key`, waited for until `deadline`. Past it, the log says who has it.
+    #[track_caller]
+    pub fn acquire(
         store: &Store,
         key: &str,
         deadline: chrono::DateTime<chrono::Utc>,
+    ) -> impl Future<Output = Result<Self>> {
+        Self::acquire_for(
+            store,
+            key,
+            deadline,
+            asked_at(std::panic::Location::caller()),
+        )
+    }
+
+    async fn acquire_for(
+        store: &Store,
+        key: &str,
+        deadline: chrono::DateTime<chrono::Utc>,
+        job: String,
     ) -> Result<Self> {
-        let lease = task_lease(key);
+        let lease = task_lease(key, Some(job.clone()));
         let source = store.clone();
         let heartbeat = tokio::spawn(lease.clone().run(move || source.clone()));
         let turn = Self {
@@ -835,6 +893,15 @@ impl Turn {
             }
             if chrono::Utc::now() >= deadline {
                 keep(&turn.lease);
+                // For the log alone: a caller may answer a person with the error.
+                let who = tokio::time::timeout(TELL, turn.lease.held_by()).await;
+                eprintln!(
+                    "task lease {key}: not had in time by {job}: {}",
+                    who.ok()
+                        .flatten()
+                        .as_deref()
+                        .unwrap_or("who has it isn't known")
+                );
                 anyhow::bail!("timed out waiting for task lease");
             }
             // It ends at its deadline: a night's may be hours away.
