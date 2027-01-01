@@ -724,7 +724,6 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
             replaced,
             &fresh_keys,
             super::carry_targets(&fresh, &keep, retired),
-            Arc::default(),
         )
         .await?;
         record_carry(&mut progress, &parts, &clear, c.written).await?;

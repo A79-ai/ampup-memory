@@ -5,6 +5,7 @@
 //! And a version retired from main's last visibility state rather than a full build is served to no one either
 //! (`retired_states`).
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -2821,4 +2822,115 @@ async fn a_text_left_beside_a_shared_table_goes_with_its_notes_purge() {
     crate::put_long_ago(&files);
     store.purge_retracted_in(&acme.namespace()).await.unwrap();
     assert_eq!(files_with(&files, "zqsa"), Vec::<PathBuf>::new());
+}
+
+/// The passages a prune took out are named by number. When the index is cut another way a number is another text, so the
+/// notes named by it are written again: each for those who read it now, and never one forgotten, deleted or retired,
+/// whether before the prune planned it or between its plan and its write.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_note_left_out_by_an_old_cut_comes_back_only_to_its_readers() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = crate::local_store(dir.path()).await;
+    let acme = Scope::org("acme").unwrap();
+    base.ensure_scope(&acme).await.unwrap();
+    let (chunked, whole) = (
+        base.clone().with_chunking(1500, 150),
+        base.clone().with_chunking(0, 0),
+    );
+    // Long notes that open with the same words and end with their own.
+    let opening = "the same opening words in every one of them ".repeat(60);
+    let notes: Vec<Episode> = (0..7)
+        .map(|i| {
+            let mut e = Episode::new(
+                &format!("doc:{i}"),
+                format!(
+                    "{opening}{} xqtail{i}",
+                    format!("note {i} goes on ").repeat(150)
+                )
+                .as_bytes(),
+                &["user:alice@acme.com", "user:bob@acme.com"],
+            );
+            e.occurred_at -= i as i64 * 1_000_000;
+            e
+        })
+        .collect();
+    let id = |i: usize| notes[i].episode_id.clone();
+    base.commit(&acme, "test", &notes, &[]).await.unwrap();
+    passages::update(&chunked, &acme).await.unwrap();
+    let plan = memstore::prune::plan(&chunked, &acme).await.unwrap();
+    let pruned: HashSet<String> = plan.copies.iter().map(|c| c.episode.clone()).collect();
+    assert!((1..7).all(|i| pruned.contains(&id(i))), "{pruned:?}");
+    memstore::prune::apply(&chunked, &acme, &plan)
+        .await
+        .unwrap();
+
+    // 6 is forgotten before anything is cut whole.
+    let forget = async |i: usize| {
+        let gone = whole.forget(&acme, "alice@acme.com", &notes[i].episode_id, |_| true);
+        assert!(gone.await.unwrap());
+    };
+    forget(6).await;
+    passages::update(&whole, &acme).await.unwrap();
+    for i in 0..6 {
+        assert_eq!(indexed(&whole, &acme, &id(i)).await, [0], "note {i}");
+    }
+    assert!(indexed(&whole, &acme, &id(6)).await.is_empty());
+
+    // An index that lacks them all, as one written by the number alone does.
+    let lacking: Vec<(String, i32)> = (1..6).map(|i| (id(i), 0)).collect();
+    passages::drop_rows(&whole, &acme, &lacking).await.unwrap();
+    let plan = memstore::prune::plan(&whole, &acme).await.unwrap();
+    assert_eq!(plan.left_out.len(), 5);
+    // Between the plan and its write: 1 forgotten, 2 deleted, 3 read by bob alone, 4 retired.
+    forget(1).await;
+    whole
+        .retract_episodes(&acme, "test", &AclTarget::Episode(id(2)))
+        .await
+        .unwrap();
+    let bob_only = ["user:bob@acme.com".to_string()];
+    whole
+        .change_acl(&acme, "test", &AclTarget::Episode(id(3)), &bob_only)
+        .await
+        .unwrap();
+    whole
+        .supersede(&acme, "test", &[AclTarget::Episode(id(4))])
+        .await
+        .unwrap();
+    let done = memstore::prune::apply(&whole, &acme, &plan).await.unwrap();
+    assert_eq!(done.left_out, 2, "{done:?}");
+
+    let (alice, bob) = (
+        Principal::new("alice@acme.com", &[]),
+        Principal::new("bob@acme.com", &[]),
+    );
+    // And so it stays, whatever files are written again since.
+    for pass in 0..3 {
+        for i in [1, 2, 4, 6] {
+            let rows = indexed(&whole, &acme, &id(i)).await;
+            assert!(rows.is_empty(), "pass {pass}: note {i} is indexed again");
+        }
+        for i in 0..7 {
+            let text = format!("xqtail{i}");
+            for (who, reads) in [
+                (&alice, [0, 5].contains(&i)),
+                (&bob, [0, 3, 5].contains(&i)),
+            ] {
+                let found = found(&whole, &acme, who, &text).await.contains(&id(i));
+                assert_eq!(found, reads, "pass {pass}: note {i}, {}", who.user());
+            }
+        }
+        whole
+            .rewrite_in(
+                Some(&acme),
+                "episodes",
+                true,
+                None,
+                &memstore::offboard::quiet,
+            )
+            .await
+            .unwrap();
+        passages::update(&whole, &acme).await.unwrap();
+        let plan = memstore::prune::plan(&whole, &acme).await.unwrap();
+        memstore::prune::apply(&whole, &acme, &plan).await.unwrap();
+    }
 }

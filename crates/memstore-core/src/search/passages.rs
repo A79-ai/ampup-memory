@@ -754,8 +754,9 @@ pub(super) async fn record_carry(
 /// An index row is carried only for a row of `targets` ([`carry_targets`]): a row of a new file (the same episode
 /// and commit, so the same body and passages) that an update would write passages from now. A row the rewrite left
 /// out (an erasure's), a retired version, or a row of an episode the new files no longer hold in that version is in
-/// no target, so its index rows keep their replaced file's key and are cleared with it, as before; and chunks
-/// `dropped` names (a prune's copies) stay out.
+/// no target, so its index rows keep their replaced file's key and are cleared with it, as before. A chunk a prune
+/// took out has no row to carry. One whose row is still there is carried: the prune stopped before it took the row out
+/// and the next does, or its record means another text of that number ([`pruned_copies`]).
 ///
 /// Rows already under a new file's key (an earlier carry's that stopped before it was recorded, or a chunk's not
 /// recorded) are not cleared before a carry, as they were: each is carried where it is if it is a row the carry
@@ -778,7 +779,6 @@ pub(super) async fn carry(
     stale: &[String],
     fresh: &[&String],
     targets: HashMap<[u8; 16], usize>,
-    dropped: Arc<HashMap<String, HashSet<i32>>>,
 ) -> Result<Carried> {
     if stale.is_empty() {
         return Ok(Carried::default());
@@ -792,12 +792,7 @@ pub(super) async fn carry(
     // lost left its rows under their new keys, which the next carries where they are; one whose commit lost to
     // another writer's (a conflict) left them as they were.
     let carried = search::retrying(&format!("carry rows into {live}"), || {
-        let (targets, fresh, dropped, state) = (
-            targets.clone(),
-            fresh.clone(),
-            dropped.clone(),
-            state.clone(),
-        );
+        let (targets, fresh, state) = (targets.clone(), fresh.clone(), state.clone());
         async move {
             let ds = match search::open_ds(live).await {
                 Ok(d) => d,
@@ -805,7 +800,7 @@ pub(super) async fn carry(
                 Err(e) => return Err(anyhow::Error::from(e).context(format!("open {live}"))),
             };
             *state.lock().unwrap() = Carried::default();
-            Ok(rekey_in_place(ds, stale, &targets, &fresh, &dropped, &state).await?)
+            Ok(rekey_in_place(ds, stale, &targets, &fresh, &state).await?)
         }
     })
     .await;
@@ -830,7 +825,6 @@ async fn rekey_in_place(
     stale: &[String],
     targets: &HashMap<[u8; 16], usize>,
     fresh: &[String],
-    dropped: &HashMap<String, HashSet<i32>>,
     state: &Mutex<Carried>,
 ) -> lance::Result<()> {
     // Where the live rows to carry are: fragment, then offset in it.
@@ -880,7 +874,7 @@ async fn rekey_in_place(
                 let live: Vec<bool> = (first..start)
                     .map(|i| offsets.binary_search(&i).is_ok())
                     .collect();
-                let keys = rekey(&b, &live, stale, targets, fresh, dropped, state)
+                let keys = rekey(&b, &live, stale, targets, fresh, state)
                     .map_err(|e| lance::Error::invalid_input(format!("{e:#}")))?;
                 RecordBatch::try_new(key_schema.clone(), vec![Arc::new(keys)])
                     .map_err(lance::Error::from)
@@ -917,7 +911,6 @@ fn rekey(
     stale: &[String],
     targets: &HashMap<[u8; 16], usize>,
     fresh: &[String],
-    dropped: &HashMap<String, HashSet<i32>>,
     state: &Mutex<Carried>,
 ) -> Result<StringArray> {
     let (file, commit, id) = (
@@ -941,9 +934,6 @@ fn rekey(
             .flatten();
         let carried = target.filter(|&f| {
             at.is_none_or(|g| g == f)
-                && !dropped
-                    .get(&id[i])
-                    .is_some_and(|c| c.contains(&chunk.value(i)))
                 && st.seen.insert(search::text_hash(&format!(
                     "{}\n{}\n{}",
                     fresh[f],
@@ -1389,7 +1379,7 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
     let retired = vis.superseded();
     // Chunks a prune took out as copies of what another row holds for the same readers ([`pruned_copies`]: another
     // source's, or another of the same source's) stay out of any file written again, as long as the prune stands.
-    let copies = Arc::new(pruned_copies(store, scope, &vis).await?);
+    let copies = pruned_copies(store, scope, &vis).await?;
     let fresh_keys: Vec<&String> = fresh.iter().map(|(k, _)| *k).collect();
     let mut carried = HashSet::new();
     if source.is_some() {
@@ -1403,7 +1393,6 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
             replaced,
             &fresh_keys,
             carry_targets(&fresh, &keep, retired),
-            copies.clone(),
         )
         .await?;
         record_carry(&mut progress, &parts, &clear, c.written).await?;
@@ -1479,7 +1468,13 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
                 .into_iter()
                 .enumerate()
             {
-                if pruned.is_some_and(|c| c.contains(&(i as i32))) {
+                // Only the text the prune took out: cut another way, the chunk of that number is another text. One of
+                // an episode no one may read stays out whatever its text.
+                if pruned.is_some_and(|c| {
+                    c.iter().any(|(n, _)| *n == i as i32)
+                        && (unreadable(&vis, &r.id)
+                            || c.contains(&(i as i32, key_start(&search::text_hash(&text)))))
+                }) {
                     continue;
                 }
                 out.push((file.clone(), r.commit.clone(), passage(r, i as i32, text)));
@@ -4286,29 +4281,62 @@ fn named_rows(body: &serde_json::Value) -> impl Iterator<Item = (&str, i32, &str
         })
 }
 
+/// Whether `episode` is one no one may read: deleted, or forgotten and not erased yet.
+pub fn unreadable(vis: &Vis, episode: &str) -> bool {
+    vis.is_retracted(episode)
+        || (vis.acls.get(episode)).is_some_and(|a| a.iter().all(|a| a == crate::FORGOTTEN))
+}
+
+/// The chunking a record's rows are numbered by ([`Store::chunking`]), as its `chunking` says it. None: written before
+/// records said so.
+pub fn chunking_of(body: &serde_json::Value) -> Option<(usize, usize)> {
+    serde_json::from_value(body["chunking"].clone()).ok()
+}
+
+/// The key of each of `chunks` of an episode's `body`, as `store` cuts it; None for one it has no chunk of.
+pub fn chunk_keys(
+    store: &Store,
+    body: &str,
+    chunks: impl IntoIterator<Item = i32>,
+) -> Vec<Option<[u8; 16]>> {
+    let cut = chunks_with(body, store.chunking());
+    (chunks.into_iter())
+        .map(|c| Some(search::text_hash(cut.get(usize::try_from(c).ok()?)?)))
+        .collect()
+}
+
 /// A row as a prune's record names it.
 pub fn copy_row(episode: &str, chunk: i32, key: &[u8; 16]) -> String {
     let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
     format!("{episode}:{chunk}:{hex}")
 }
 
-/// A prune record's chunks, (episode, chunk): an episode id of 64 lowercase hex characters (every episode's: the
-/// hash of its body) as its 32 bytes, any other as it is. A record names up to 5,000 rows; held as
-/// owned strings they were 120 bytes a row, most of what a busy scope's records held.
+/// The start of a text's key ([`search::text_hash`]): enough to tell a chunk's text from another of the same number.
+fn key_start(key: &[u8; 16]) -> u32 {
+    u32::from_be_bytes([key[0], key[1], key[2], key[3]])
+}
+
+/// A prune record's chunks, (episode, chunk, [`key_start`] of its text): an episode id of 64 lowercase hex characters
+/// (every episode's: the hash of its body) as its 32 bytes, any other as it is. A record names up to 5,000 rows; held
+/// as owned strings they were 120 bytes a row, most of what a busy scope's records held.
 #[derive(Default)]
 struct Chunks {
-    hashed: Vec<([u8; 32], i32)>,
-    other: Vec<(Box<str>, i32)>,
+    hashed: Vec<([u8; 32], i32, u32)>,
+    other: Vec<(Box<str>, i32, u32)>,
 }
 
 impl Chunks {
     /// The rows a record's body names ([`copy_rows`]).
     fn of(body: &serde_json::Value) -> Self {
         let mut out = Chunks::default();
-        for (e, c, _) in named_rows(body) {
+        for (e, c, k) in named_rows(body) {
+            // One whose key can't be read names no text, and takes none out.
+            let Some(k) = k.get(..8).and_then(|k| u32::from_str_radix(k, 16).ok()) else {
+                continue;
+            };
             match hashed_id(e) {
-                Some(h) => out.hashed.push((h, c)),
-                None => out.other.push((e.into(), c)),
+                Some(h) => out.hashed.push((h, c, k)),
+                None => out.other.push((e.into(), c, k)),
             }
         }
         out.hashed.shrink_to_fit();
@@ -4316,14 +4344,14 @@ impl Chunks {
         out
     }
 
-    /// Each (episode, chunk), the episode as the record names it.
-    fn each(&self, mut f: impl FnMut(&str, i32)) {
+    /// Each (episode, (chunk, key's start)), the episode as the record names it.
+    fn each(&self, mut f: impl FnMut(&str, (i32, u32))) {
         let mut buf = [0u8; 64];
-        for (h, c) in &self.hashed {
-            f(hashed_text(h, &mut buf), *c);
+        for (h, c, k) in &self.hashed {
+            f(hashed_text(h, &mut buf), (*c, *k));
         }
-        for (e, c) in &self.other {
-            f(e, *c);
+        for (e, c, k) in &self.other {
+            f(e, (*c, *k));
         }
     }
 }
@@ -4360,7 +4388,8 @@ fn hashed_text<'a>(h: &[u8; 32], buf: &'a mut [u8; 64]) -> &'a str {
 static COPY_RECORDS: std::sync::LazyLock<Mutex<HashMap<String, Chunks>>> =
     std::sync::LazyLock::new(Default::default);
 
-/// The chunks standing passage prunes ([`PASSAGE_CLASSES`]) took out of `scope`'s passage index, by episode: the
+/// The chunks standing passage prunes ([`PASSAGE_CLASSES`]) took out of `scope`'s passage index, by episode, each with
+/// the [`key_start`] of the text it was: a chunk of that number with another text isn't one of them. The
 /// newest version of each prune record (source [`PRUNE_SOURCE`], document under [`PRUNE_KEY`]) while it applies to
 /// anyone (an undo takes it from everyone). An update leaves them out of every file it writes again; a chunk the prune gives back
 /// ([`restore_rows`]) leaves the record's next version first.
@@ -4368,7 +4397,7 @@ pub async fn pruned_copies(
     store: &Store,
     scope: &Scope,
     vis: &Vis,
-) -> Result<HashMap<String, HashSet<i32>>> {
+) -> Result<HashMap<String, HashSet<(i32, u32)>>> {
     let records = store
         .current_episodes_seen_where(scope, vis, |source, document| {
             source == PRUNE_SOURCE && document.is_some_and(|d| d.starts_with(PRUNE_KEY))
@@ -4411,7 +4440,7 @@ pub async fn pruned_copies(
         }
     }
     let held = COPY_RECORDS.lock().unwrap();
-    let mut out: HashMap<String, HashSet<i32>> = HashMap::new();
+    let mut out: HashMap<String, HashSet<(i32, u32)>> = HashMap::new();
     for id in &standing {
         // One not read yet is read again next time: until then its chunks are only indexed as any other's.
         let Some(rows) = held.get(id) else {
@@ -4601,15 +4630,11 @@ pub async fn restore_rows(store: &Store, scope: &Scope, rows: &[(String, i32)]) 
         return Ok(0);
     };
     let held = search::covered(&f).await?;
-    let vis = store.visibility(scope, crate::MAIN).await?;
+    let vis = store.fresh_visibility(scope, crate::MAIN).await?;
     let mut wanted: HashMap<&str, BTreeSet<i32>> = HashMap::new();
     for (e, c) in rows {
         // Never the text of one forgotten, deleted or retired: only what its readers read now.
-        let readable = vis
-            .acls
-            .get(e)
-            .is_some_and(|a| !a.is_empty() && !a.iter().all(|a| a == crate::FORGOTTEN));
-        if readable && !vis.is_retracted(e) && !vis.superseded().contains_key(e) {
+        if vis.acls.contains_key(e) && !unreadable(&vis, e) && !vis.superseded().contains_key(e) {
             wanted.entry(e.as_str()).or_default().insert(*c);
         }
     }
