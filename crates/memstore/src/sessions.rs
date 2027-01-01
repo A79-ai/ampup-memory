@@ -10690,16 +10690,17 @@ pub fn settling(l: &Logged) -> bool {
     if s.ended_at.is_none() || automated(l) || discarded(l) || split(l).is_some() {
         return false;
     }
+    // From its last step, or for one indexed long after it, from when its row last changed. Asked first: it is over for
+    // nearly every session of a log, whose verdicts are then not parsed.
+    let wait = (judge_wait() + SETTLING_FOR).as_micros() as i64;
+    if now_micros().saturating_sub(last_step(l).max(l.updated_at)) >= wait {
+        return false;
+    }
     let v = s
         .verdicts
         .as_deref()
         .and_then(|v| serde_json::from_str::<Value>(v).ok());
-    if v.is_some_and(|v| judged(&v) || v.get("tasks").is_some()) {
-        return false;
-    }
-    // From its last step, or for one indexed long after it, from when its row last changed.
-    let wait = (judge_wait() + SETTLING_FOR).as_micros() as i64;
-    now_micros().saturating_sub(last_step(l).max(l.updated_at)) < wait
+    !v.is_some_and(|v| judged(&v) || v.get("tasks").is_some())
 }
 
 /// How long past the judge wait an ungraded, unjudged session waits to teach ([`settling`]).
@@ -11841,6 +11842,9 @@ async fn grade_and_judge(
     }
 }
 
+/// How long [`sweep`] goes over sessions before it lets what else waits for its async worker run.
+const SWEEP_HOLDS: Duration = Duration::from_millis(20);
+
 /// Ends the scope's sessions idle for longer than `idle`, signing each transcript with `signed(asker)`, then
 /// judges the ended sessions that aren't judged yet (with `cx`, when there is one), once their last step is
 /// [`judge_wait`] old: all of them where the scope `learning` advice, else only those that were routed advice.
@@ -11912,7 +11916,13 @@ pub async fn sweep(
     // show a model, or to keep notes of.
     let mut own: Option<std::collections::HashSet<(String, String)>> = None;
     // Each copied only while it is gone over.
+    let mut went_on = std::time::Instant::now();
     for l in sessions.iter().map(|l| Logged::clone(l)) {
+        // Most sessions need nothing and wait for nothing: thousands of them in a row would hold the async worker.
+        if went_on.elapsed() >= SWEEP_HOLDS {
+            tokio::task::yield_now().await;
+            went_on = std::time::Instant::now();
+        }
         // Its verdicts' outcome and its reward follow how it went now ([`sync_outcome`]): a PR landed, a rating
         // or a grade came since. Read fresh so a turn landing since isn't undone.
         let mut fixed = l.clone();
