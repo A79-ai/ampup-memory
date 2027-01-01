@@ -44,7 +44,11 @@ pub fn parse(s: &str) -> Option<i64> {
     if !(1..=12).contains(&mo) || !(1..=31).contains(&d) {
         return None;
     }
-    let mut micros = days_from_civil(y, mo, d) * 86_400 * 1_000_000;
+    let days = days_from_civil(y, mo, d);
+    if civil_from_days(days) != (y, mo, d) {
+        return None;
+    }
+    let mut micros = days * 86_400 * 1_000_000;
     let rest = &s[10..];
     if rest.is_empty() {
         return Some(micros);
