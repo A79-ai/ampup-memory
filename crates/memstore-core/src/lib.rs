@@ -7647,6 +7647,10 @@ const APART_AT_ONCE: usize = 4;
 static SLOW_APART: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(APART_AT_ONCE);
 static AGAIN_APART: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(APART_AT_ONCE);
 
+/// How many batches under way have gone on apart at once ([`Store::goes_on_apart`]), each with its rows in memory: with
+/// the storage slow for everyone, each new leader would leave another. Past that the others wait for the batch.
+static WENT_APART: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+
 impl Group {
     /// Whether what was just queued needs a leader.
     fn lead(&mut self) -> bool {
@@ -11198,10 +11202,44 @@ impl Store {
         }
     }
 
+    /// Where others' commits wait for a batch of the store's group that is all of `ns`: its leader goes on as that of a
+    /// group of `ns`'s own, which this answers with its place, and another leads the store's. Nothing of the batch is made
+    /// again. None while there is no place ([`WENT_APART`]).
+    fn goes_on_apart(
+        &self,
+        ns: &str,
+    ) -> Option<(Arc<Mutex<Group>>, tokio::sync::SemaphorePermit<'static>)> {
+        let mut all = self.group.lock().unwrap();
+        if all.queue.iter().all(|p| p.scope.namespace() == ns) || all.apart.contains_key(ns) {
+            return None;
+        }
+        let place = WENT_APART.try_acquire().ok()?;
+        eprintln!("group commit: a batch of {ns} isn't done yet: it goes on apart from the others");
+        let queued = std::mem::take(&mut all.queue).into_iter();
+        let (its, others) = queued.partition(|p| p.scope.namespace() == ns);
+        all.queue = others;
+        // The signs its leader gives are its own from here on.
+        let signs = std::mem::take(&mut all.signs);
+        for p in &all.queue {
+            *p.signs.lock().unwrap() = all.signs.clone();
+        }
+        let own = Arc::new(Mutex::new(Group {
+            queue: its,
+            leading: true,
+            signs,
+            slow: Some(Instant::now()),
+            ..Default::default()
+        }));
+        all.apart.insert(ns.to_string(), own.clone());
+        drop(all);
+        self.start_leading(None);
+        Some((own, place))
+    }
+
     /// Commit whatever is queued, batch after batch, until the queue is empty: the store's, or that of a memory set
     /// `apart` ([`Store::set_apart`]).
-    async fn lead_commits(&self, apart: Option<(String, Arc<Mutex<Group>>)>) {
-        let group = match &apart {
+    async fn lead_commits(&self, mut apart: Option<(String, Arc<Mutex<Group>>)>) {
+        let mut group = match &apart {
             Some((_, own)) => own.clone(),
             None => self.group.clone(),
         };
@@ -11306,8 +11344,28 @@ impl Store {
                 .unwrap_or_default();
             let mut took = CommitTimes::default();
             let started = Instant::now();
-            let (out, result) =
-                crate::loads::committing(caller, self.commit_batch(&batch, &ids, &mut took)).await;
+            let (out, result) = {
+                let work = self.commit_batch(&batch, &ids, &mut took);
+                let mut work = Box::pin(crate::loads::committing(caller, work));
+                let ns = batch[0].scope.namespace();
+                let alone = batch.iter().all(|p| p.scope.namespace() == ns);
+                let mut wait = ROWS_WAIT;
+                loop {
+                    if !alone || apart.is_some() {
+                        break work.await;
+                    }
+                    if let Ok(done) = tokio::time::timeout(wait, &mut work).await {
+                        break done;
+                    }
+                    wait = Duration::from_secs(1);
+                    if let Some((own, place)) = self.goes_on_apart(&ns) {
+                        _place = Some(place);
+                        group = own.clone();
+                        guard.group = own.clone();
+                        apart = Some((ns.clone(), own));
+                    }
+                }
+            };
             let result = result.map_err(|e| format!("{e:#}"));
             let landed = result.is_ok() && !ids.iter().all(|id| Out::with_its_memory(out.get(id)));
             took.say(&batch, waited, started.elapsed(), landed);
