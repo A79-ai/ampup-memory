@@ -383,6 +383,19 @@ enum Body {
     Value(Value),
 }
 
+/// Whether `v`'s JSON text parses back to the same value: only a number with a fraction or an exponent may not, so
+/// those alone are written and parsed.
+fn reads_back(v: &Value) -> bool {
+    match v {
+        Value::Number(n) if n.is_f64() => {
+            serde_json::from_str::<serde_json::Number>(&n.to_string()).is_ok_and(|back| back == *n)
+        }
+        Value::Array(a) => a.iter().all(reads_back),
+        Value::Object(o) => o.values().all(reads_back),
+        _ => true,
+    }
+}
+
 impl Lesson {
     fn of(v: Value) -> Result<Lesson> {
         let (key, owner, learned_at) = (
@@ -395,9 +408,8 @@ impl Lesson {
             v["served_in"]["sessions"].as_u64().unwrap_or_default(),
             v["served_in"]["helped"].as_u64().unwrap_or_default(),
         );
-        let text = serde_json::to_string(&v)?;
-        let body = match serde_json::from_str::<Value>(&text)? == v {
-            true => Body::Text(text.into_boxed_str()),
+        let body = match reads_back(&v) {
+            true => Body::Text(serde_json::to_string(&v)?.into_boxed_str()),
             false => Body::Value(v),
         };
         Ok(Lesson {
@@ -788,50 +800,55 @@ async fn full(
     let (log, log_took, people, each, people_took) = people_read?;
     let team_read = team_read?;
     let read_took = build_started.elapsed();
-    let trails = Trails::of(&log);
-    let mut out: Vec<Value> = vec![];
-    let mut owners: BTreeSet<String> = BTreeSet::new();
-    let mut read = PeopleRead::default();
-    for (owner, listed, assigned, times, took) in each {
-        read.add(&owner, times, took);
-        let runs = runs_of(&assigned);
-        for l in listed.iter().filter(|l| want.holds(l)) {
-            if let Some(v) = lesson(l, Some(&owner), &runs, &trails, &me, reader, limit, since) {
-                owners.insert(owner.clone());
-                out.push(v);
-            }
-        }
-    }
-    let team_line = team_read.as_ref().map(|t| t.4.clone());
-    if let Some((listed, assigned, bar, tallies, _)) = team_read {
-        let runs = runs_of(&assigned);
-        for l in listed.iter().filter(|l| want.holds(l)) {
-            if let Some(mut v) = lesson(l, None, &runs, &trails, &me, reader, limit, since) {
-                // Ratified: by an admin, or backed by outcomes or people and past the evidence bar. Every
-                // lesson listed here is served either way.
-                let earned = tallies
-                    .get(&l.key)
-                    .cloned()
-                    .unwrap_or_default()
-                    .ratified(bar);
-                let ratified =
-                    crate::advice::team_ratified(l.approved, l.needs_backing.is_some(), earned);
-                v["ratified"] = json!(ratified);
-                // The team's tallies are everyone's sessions: a reader who doesn't read everyone's is told only
-                // whether it's ratified, and counts their own (`served_in`).
-                if let Some(t) = tallies.get(&l.key).filter(|_| reader.every_session) {
-                    let mut e = json!(t);
-                    e["ratified"] = json!(ratified);
-                    v["evidence"] = e;
-                } else if tallies.contains_key(&l.key) {
-                    v["evidence"] = json!({"ratified": ratified});
+    // One synchronous pass over every lesson and the sessions it was served in: off the async worker.
+    let (owners, out, read, team_line) = crate::running::cpu(true, || {
+        let trails = Trails::of(&log);
+        let mut out: Vec<Value> = vec![];
+        let mut owners: BTreeSet<String> = BTreeSet::new();
+        let mut read = PeopleRead::default();
+        for (owner, listed, assigned, times, took) in each {
+            read.add(&owner, times, took);
+            let runs = runs_of(&assigned);
+            for l in listed.iter().filter(|l| want.holds(l)) {
+                if let Some(v) = lesson(l, Some(&owner), &runs, &trails, &me, reader, limit, since)
+                {
+                    owners.insert(owner.clone());
+                    out.push(v);
                 }
-                out.push(v);
             }
         }
-    }
-    let mut out: Vec<Lesson> = out.into_iter().map(Lesson::of).collect::<Result<_>>()?;
-    out.sort_by_key(order);
+        let team_line = team_read.as_ref().map(|t| t.4.clone());
+        if let Some((listed, assigned, bar, tallies, _)) = team_read {
+            let runs = runs_of(&assigned);
+            for l in listed.iter().filter(|l| want.holds(l)) {
+                if let Some(mut v) = lesson(l, None, &runs, &trails, &me, reader, limit, since) {
+                    // Ratified: by an admin, or backed by outcomes or people and past the evidence bar. Every
+                    // lesson listed here is served either way.
+                    let earned = tallies
+                        .get(&l.key)
+                        .cloned()
+                        .unwrap_or_default()
+                        .ratified(bar);
+                    let ratified =
+                        crate::advice::team_ratified(l.approved, l.needs_backing.is_some(), earned);
+                    v["ratified"] = json!(ratified);
+                    // The team's tallies are everyone's sessions: a reader who doesn't read everyone's is told only
+                    // whether it's ratified, and counts their own (`served_in`).
+                    if let Some(t) = tallies.get(&l.key).filter(|_| reader.every_session) {
+                        let mut e = json!(t);
+                        e["ratified"] = json!(ratified);
+                        v["evidence"] = e;
+                    } else if tallies.contains_key(&l.key) {
+                        v["evidence"] = json!({"ratified": ratified});
+                    }
+                    out.push(v);
+                }
+            }
+        }
+        let mut out: Vec<Lesson> = out.into_iter().map(Lesson::of).collect::<Result<_>>()?;
+        out.sort_by_key(order);
+        Ok::<_, anyhow::Error>((owners, out, read, team_line))
+    })?;
     let took = build_started.elapsed();
     if took >= SLOW_BUILD {
         eprintln!(
@@ -891,7 +908,11 @@ impl Went {
             .and_then(|s| s.verdicts.as_deref())
             .and_then(|v| serde_json::from_str::<Value>(v).ok());
         let mut graded = std::collections::HashMap::new();
-        for (from, _, ok) in crate::sessions::graded_tasks(l).map_or(vec![], |(_, g)| g) {
+        for (from, _, ok) in verdicts
+            .as_ref()
+            .and_then(crate::sessions::graded_in)
+            .map_or(vec![], |(_, g)| g)
+        {
             graded.entry(from).or_insert(ok);
         }
         let said = |n: &Value| Said {
@@ -1412,15 +1433,18 @@ fn lesson(
         "learned_from": {
             "runs": runs, "right": right, "wrong": wrong, "people": learners.len(),
             "imported": imported, "imports": imports,
-            "trail": learned, "more": more, "hidden": hidden,
+            "trail": null, "more": more, "hidden": hidden,
         },
         "served_in": {
             "sessions": sessions, "people": servees.len(), "helped": helped, "good": good, "bad": bad_,
             "redundant": redundant, "not_applied": not_applied, "items_helped": items_helped,
             "example": example.map(|(_, e)| e),
-            "trail": served, "more": served_more, "hidden": served_hidden,
+            "trail": null, "more": served_more, "hidden": served_hidden,
         },
     });
+    // Moved in: `json!` copies what it is given.
+    v["learned_from"]["trail"] = Value::Array(learned);
+    v["served_in"]["trail"] = Value::Array(served);
     // Why outcomes or people don't back it yet, so it isn't ratified: served all the same.
     if let Some(why) = &l.needs_backing {
         v["needs_backing"] = json!(why);
@@ -1471,7 +1495,8 @@ fn run_outcome(l: &Logged, at: Option<usize>, trails: &Trails<'_>) -> (Option<bo
 }
 
 /// How a session went, and who said so, surest first: what came of its PRs, the person (their rating, or how their
-/// next messages graded its requests), a reward its agent or the person gave, then the judge's reading.
+/// next messages graded its requests), a reward its agent or the person gave, then the judge's reading. `verdicts` are
+/// the session's own, parsed.
 pub(crate) fn session_outcome(
     l: &Logged,
     verdicts: Option<&Value>,
@@ -1481,7 +1506,8 @@ pub(crate) fn session_outcome(
     if let Some((r, _)) = s.and_then(|s| crate::session_prs::outcome(&s.prs, crate::now_micros())) {
         return (mark(r > 0.0), "pr");
     }
-    if let Some(ok) = crate::sessions::checked_outcome(l) {
+    let graded = || verdicts.and_then(crate::sessions::graded_in);
+    if let (Some(ok), _) = crate::sessions::settled_with(l, graded) {
         return (mark(ok), "person");
     }
     if let Some(r) = l.reward.filter(|r| *r != 0.0 && reward_by(l) == "reward") {

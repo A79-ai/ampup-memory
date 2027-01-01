@@ -10483,6 +10483,14 @@ fn sync_outcome(l: &mut Logged) -> bool {
 /// of its PRs, else its person's rating, else how they answered its requests ([`checked_outcome`]); with what
 /// settled it, in words. None when nothing has.
 pub(crate) fn settled(l: &Logged) -> (Option<bool>, Option<&'static str>) {
+    settled_with(l, || graded_tasks(l))
+}
+
+/// [`settled`], with `l`'s graded requests as `graded` says them: for a caller that has read its verdicts already.
+pub(crate) fn settled_with(
+    l: &Logged,
+    graded: impl FnOnce() -> Option<Graded>,
+) -> (Option<bool>, Option<&'static str>) {
     if let Some((r, _)) = l
         .session
         .as_ref()
@@ -10495,7 +10503,7 @@ pub(crate) fn settled(l: &Logged) -> (Option<bool>, Option<&'static str>) {
         Some("not_helpful") => return (Some(false), Some("the person's rating")),
         _ => {}
     }
-    if let Some(ok) = graded_tasks(l).and_then(|(_, g)| by_requests(&g)) {
+    if let Some(ok) = graded().and_then(|(_, g)| by_requests(&g)) {
         return (Some(ok), Some("how the person answered its requests"));
     }
     // The grade its program gave at its end ([`GRADED`]): a task's own check, never the agent's word or the judge's.
@@ -11345,7 +11353,11 @@ pub(crate) type Graded = (String, Vec<(usize, usize, bool)>);
 /// step the agent offered finds no fault with its work). A `declined` request is neither: turning a step down says
 /// nothing of the work before it.
 pub(crate) fn graded_tasks(l: &Logged) -> Option<Graded> {
-    let v: Value = serde_json::from_str(l.session.as_ref()?.verdicts.as_deref()?).ok()?;
+    graded_in(&serde_json::from_str(l.session.as_ref()?.verdicts.as_deref()?).ok()?)
+}
+
+/// [`graded_tasks`] from the session's verdicts `v`, parsed already.
+pub(crate) fn graded_in(v: &Value) -> Option<Graded> {
     let t = v.get("tasks")?;
     let graded = t["graded"]
         .as_array()?
