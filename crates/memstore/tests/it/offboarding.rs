@@ -16983,3 +16983,133 @@ async fn a_skill_under_way_as_a_source_is_forgotten_is_not_saved() {
         assert!(!said.contains("xqskillb"), "{what}: {said}");
     }
 }
+
+/// Whether the model is to wait before it drafts a type, and how often it was asked for one.
+static DRAFT_WAITS: AtomicBool = AtomicBool::new(false);
+static DRAFTS_ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The model's draft of a schema's additions: one type, described in the made-up words of every text it is shown.
+fn draft_said(prompt: &str) -> String {
+    if !prompt.starts_with("A memory stores facts typed by a schema") {
+        return "{}".into();
+    }
+    DRAFTS_ASKED.fetch_add(1, Ordering::SeqCst);
+    tokio::task::block_in_place(|| {
+        let began = Instant::now();
+        while DRAFT_WAITS.load(Ordering::SeqCst) {
+            assert!(began.elapsed() < Duration::from_secs(60), "never let go");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    let said: std::collections::BTreeSet<&str> = prompt
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| w.starts_with("xqgrow"))
+        .collect();
+    let said = said.into_iter().collect::<Vec<_>>().join(" ");
+    json!({"types": {"gadget": {"description": said,
+        "predicates": {"size": {"type": "string", "card": "one", "description": "how big it is"}}}}})
+    .to_string()
+}
+
+/// What a schema is to grow by, drafted from texts one of which is forgotten meanwhile, with the person who wrote it
+/// or alone, is never set, and the next pass drafts it from the others.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schema_grown_from_a_text_as_it_is_forgotten_is_not_set() {
+    if !crate::own_process("offboarding::a_schema_grown_from_a_text_as_it_is_forgotten_is_not_set")
+    {
+        return;
+    }
+    let url = crate::isolation::chat_stand_in(draft_said).await;
+    // SAFETY: this test runs in a process of its own (`own_process`), before any store.
+    unsafe {
+        for (k, v) in [
+            ("AMPUP_MEMORY_MODEL_CACHE", "off"),
+            ("AMPUP_MEMORY_LLM", "openai"),
+            ("AMPUP_MEMORY_LLM_URL", &*url),
+            ("AMPUP_MEMORY_LLM_MODEL", "stand-in"),
+            ("AMPUP_MEMORY_TEST", "hard_staleness_ms=1000"),
+        ] {
+            std::env::set_var(k, v);
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = platform::local_dir(dir.path()).await.unwrap();
+    // The server that drafts, and the one that takes the forget.
+    let (store, other) = (Store::new(catalog.clone()), Store::new(catalog));
+    let op = Actor {
+        user: "op".into(),
+        superuser: true,
+        ..Default::default()
+    };
+    let change = async |c: Value| {
+        memstore::people::directory::apply(&other, &op, &serde_json::from_value(c).unwrap())
+            .await
+            .unwrap()
+    };
+    let ex = memstore::extract::Extractor::from_env().unwrap().unwrap();
+    for what in ["person", "note"] {
+        let [ana, ben] = ["ana", "ben"].map(|u| format!("{u}@{what}.com"));
+        change(json!({"op": "create_org", "org": what, "admin": ana})).await;
+        change(json!({"op": "invite", "org": what, "members": [{"user": ben}]})).await;
+        change(json!({"op": "set_settings", "org": what, "settings": {"schema_growth": true}}))
+            .await;
+        let scope = Scope::org(what).unwrap();
+        other.ensure_scope(&scope).await.unwrap();
+        let schema = json!({"name": "eng", "mode": "strict",
+            "types": {"repo": {"predicates": {"command": {"type": "text"}}}}});
+        let schema = serde_json::from_value(schema).unwrap();
+        let set = other.set_schema(&scope, "main", "test", &schema, false);
+        set.await.unwrap();
+        let note = |user: &str, word: &str| {
+            let said = format!("The gadget is as big as {word}.");
+            let source = format!("mcp:remember_memory:{user}:notes");
+            Episode::sourced(&source, said.as_bytes(), &["*"])
+        };
+        let mut notes: Vec<Episode> = ["xqgrowa", "xqgrowc", "xqgrowd"]
+            .map(|w| note(&ana, w))
+            .into();
+        notes.insert(0, note(&ben, "xqgrowb"));
+        other.commit(&scope, "server", &notes, &[]).await.unwrap();
+        // The drafting server reads all of them.
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        let met: Vec<_> = notes
+            .iter()
+            .filter_map(|e| memstore::schema_growth::Miss::new(&e.episode_id, "gadget", "size"))
+            .collect();
+        let grow = async |met: &[memstore::schema_growth::Miss]| {
+            memstore::schema_growth::grow(&store, &scope, &ex, met).await;
+        };
+        let set = async || {
+            let now = Store::new(store.catalog());
+            let schema = now.schema(&scope, "main").await.unwrap().unwrap();
+            serde_json::to_string(&*schema).unwrap()
+        };
+        let asked = DRAFTS_ASKED.load(Ordering::SeqCst);
+        DRAFT_WAITS.store(true, Ordering::SeqCst);
+        let forgotten = async {
+            let began = Instant::now();
+            while DRAFTS_ASKED.load(Ordering::SeqCst) == asked {
+                assert!(began.elapsed() < Duration::from_secs(60), "never asked");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            if what == "person" {
+                let forget = memstore::offboard::forget_user(&other, &op, &ben, Some(what));
+                forget.await.unwrap();
+            } else {
+                let theirs = |s: &str| memstore::remembered_by(s, &ben);
+                let forget = other.forget(&scope, &ben, &notes[0].episode_id, theirs);
+                assert!(forget.await.unwrap(), "not forgotten");
+            }
+            DRAFT_WAITS.store(false, Ordering::SeqCst);
+        };
+        tokio::join!(grow(&met), forgotten);
+        let said = set().await;
+        assert!(!said.contains("gadget"), "{what}: set all the same: {said}");
+
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        grow(&[]).await;
+        let said = set().await;
+        assert!(said.contains("xqgrowa"), "{what}: never set: {said}");
+        assert!(!said.contains("xqgrowb"), "{what}: {said}");
+    }
+}
