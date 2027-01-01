@@ -291,6 +291,22 @@ pub(crate) fn record(name: &str) -> &str {
     }
 }
 
+/// A source's name as a skill keeps it, and as the model is shown it: a note's without who wrote it
+/// (`mcp:remember_memory:someone:<label>`). The skill keeps each source's id beside it, which finds the note for
+/// whoever may read it.
+fn unsigned(source: &str) -> String {
+    match crate::profile::author_of(source) {
+        Some((who, label))
+            if !["key:", crate::runs::IMPORT]
+                .iter()
+                .any(|p| who.starts_with(p)) =>
+        {
+            format!("{}:someone:{label}", crate::REMEMBER_SOURCE)
+        }
+        _ => source.to_string(),
+    }
+}
+
 /// How many distinct records ([`record`]) `names` are.
 fn records<'a>(names: impl IntoIterator<Item = &'a String>) -> usize {
     names
@@ -532,7 +548,7 @@ pub(crate) struct Meta {
     acl: Vec<String>,
     /// The episodes it was compiled from.
     pub(crate) sources: Vec<String>,
-    /// Each source's name, as `sources` orders them.
+    /// Each source's name ([`unsigned`]), as `sources` orders them.
     #[serde(default)]
     pub(crate) names: Vec<String>,
     compiler: String,
@@ -1318,7 +1334,18 @@ async fn c2s_round(
     let seen: Library = lib
         .iter()
         .filter(|(_, (m, _))| !rebuilds.is_some_and(|srcs| rebuilt(m, compiler, srcs)))
-        .map(|(k, v)| (k.clone(), v.clone()))
+        .map(|(k, (m, text))| {
+            // One written when skills kept who wrote a note keeps it until it is written again.
+            let (mut m, mut text) = (m.clone(), text.clone());
+            for name in &mut m.names {
+                let kept = unsigned(name);
+                if kept != *name {
+                    text = text.replace(name.as_str(), &kept);
+                    *name = kept;
+                }
+            }
+            (k.clone(), (m, text))
+        })
         .collect();
     let handles: Vec<(String, &Episode)> = batch
         .iter()
@@ -1332,7 +1359,7 @@ async fn c2s_round(
                 h.clone(),
                 format!(
                     "({})\n{}",
-                    e.source,
+                    unsigned(&e.source),
                     cut(&String::from_utf8_lossy(&e.body), MAX_SOURCE)
                 ),
             )
@@ -1377,7 +1404,7 @@ async fn c2s_round(
     let (mut docs, mut written, mut dropped) = (vec![], vec![], 0);
     let handle_names: HashMap<String, String> = handles
         .iter()
-        .map(|(h, e)| (h.clone(), e.source.clone()))
+        .map(|(h, e)| (h.clone(), unsigned(&e.source)))
         .collect();
     let tidy = |texts: &[String]| -> Vec<String> {
         texts
@@ -1425,7 +1452,7 @@ async fn c2s_round(
         };
         for c in cited {
             if !all.contains(&c) {
-                all_names.push(names.get(&c).cloned().unwrap_or_else(|| c.clone()));
+                all_names.push(names.get(&c).map_or_else(|| c.clone(), |n| unsigned(n)));
                 all_at.push(times.get(c.as_str()).copied().unwrap_or(i64::MAX));
                 all.push(c);
             }
