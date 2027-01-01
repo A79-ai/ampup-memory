@@ -149,8 +149,17 @@ impl Signs {
 
     /// `wait`, for that work.
     pub(crate) async fn heard<F: Future>(&self, wait: F) -> F::Output {
-        follows(wait, || self.0.now.lock().unwrap().moved).await
+        follows(wait, || self.moved()).await
     }
+
+    fn moved(&self) -> Instant {
+        self.0.now.lock().unwrap().moved
+    }
+}
+
+/// [`Signs::heard`], for work that may go on under other signs meanwhile: `of` holds those it has now.
+pub(crate) async fn heard<F: Future>(of: &Mutex<Signs>, wait: F) -> F::Output {
+    follows(wait, || of.lock().unwrap().moved()).await
 }
 
 /// Held while a piece of the round of the loop this task works for (if any) runs ([`crate::rounds::caught`]).

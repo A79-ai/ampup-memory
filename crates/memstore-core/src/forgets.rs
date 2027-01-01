@@ -108,7 +108,7 @@ impl Store {
     }
 
     /// The newest mark of `org` in `ledger`, a read of the ledger table. Each batch is looked through once.
-    fn newest_mark(&self, org: &str, ledger: &[RecordBatch]) -> Option<i64> {
+    pub(crate) fn newest_mark(&self, org: &str, ledger: &[RecordBatch]) -> Option<i64> {
         let mut held = self.dir.marks.lock().unwrap();
         let mut next = Vec::with_capacity(ledger.len());
         for b in ledger {
