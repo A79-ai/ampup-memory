@@ -197,12 +197,19 @@ class AmpUpMemory:
             raise AmpUpMemoryError(0, f"{method} {self._http.base_url}{path}: {type(e).__name__}: {e}") from e
         try:
             data = r.json()
-        except ValueError:
+        except ValueError as e:
             data = None
+            bad_json: ValueError | None = e
+        else:
+            bad_json = None
         if r.is_error:
             msg = data.get("error") if isinstance(data, dict) else None
             retry = (data.get("retry_after_secs") if isinstance(data, dict) else None) or r.headers.get("retry-after")
             raise AmpUpMemoryError(r.status_code, msg or r.text or r.reason_phrase, _retry_after(retry))
+        if bad_json is not None and r.content.strip():
+            raise AmpUpMemoryError(
+                r.status_code, f"{method} {self._http.base_url}{path}: answer was not JSON"
+            ) from bad_json
         return data
 
     def _row(self, path: str, *args: Any) -> Any:

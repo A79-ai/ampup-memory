@@ -230,14 +230,19 @@ export class AmpUpMemory {
       throw new AmpUpMemoryError(0, `${method} ${this.server}${path}: ${why}`, undefined, { cause: e });
     }
     let data: any;
+    let badJson = false;
     try {
       data = JSON.parse(text);
     } catch {
       data = undefined;
+      badJson = true;
     }
     if (!r.ok) {
       const retry = data?.retry_after_secs ?? r.headers.get("retry-after");
       throw new AmpUpMemoryError(r.status, data?.error ?? (text || r.statusText), retryAfter(retry));
+    }
+    if (badJson && text.trim().length > 0) {
+      throw new AmpUpMemoryError(r.status, `${method} ${this.server}${path}: answer was not JSON`);
     }
     return data;
   }
