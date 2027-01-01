@@ -2066,7 +2066,7 @@ fn keys(cmd: &KeysCmd) -> Result<()> {
             }));
             write_keys(keys_file, &rows)?;
             println!("{key}");
-            eprintln!(
+            ::std::eprintln!(
                 "added {id} to {} (restart the server to pick it up)",
                 keys_file.display()
             );
@@ -2081,7 +2081,7 @@ fn keys(cmd: &KeysCmd) -> Result<()> {
                 keys_file.display()
             );
             write_keys(keys_file, &rows)?;
-            eprintln!("revoked {id} (restart the server to drop it)");
+            ::std::eprintln!("revoked {id} (restart the server to drop it)");
         }
     }
     Ok(())

@@ -75,6 +75,7 @@ arcstr.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+hmac.workspace = true
 tokio.workspace = true
 typetag.workspace = true
 uuid.workspace = true

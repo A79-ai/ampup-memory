@@ -15,12 +15,6 @@ use super::State;
 use crate::mail;
 use crate::people::directory::{Actor, Change, Directory, Role, SignIn, apply, user_id};
 
-/// Logs a line with the name part of each email address in it masked (`<person>@example.com`): the directory
-/// holds who asked, and the log doesn't need to.
-fn log(line: String) {
-    eprintln!("{}", crate::hook::index::mask_emails(&line));
-}
-
 /// What `/me` says about an unverified sign-in that the directory doesn't let in yet, after asking the
 /// org's admins if it hadn't: `{"org", "status"}`, where status is `waiting` (an admin is to approve it),
 /// `declined` (an admin turned it down today), `not_recorded` (the request couldn't be recorded: the log
@@ -62,16 +56,16 @@ pub(super) async fn on_me(
     match apply(&store, &actor, &change).await {
         Ok(events) => {
             if !events.is_empty() {
-                log(format!(
+                eprintln!(
                     "signin request: {u} asked {org}'s admins to approve an unverified sign-in"
-                ));
+                );
                 state.background("notify", notify(Arc::clone(state), org.clone(), u.clone()));
             }
             status("waiting")
         }
         // Refused (too many waiting, or answered a moment ago on another server): nothing recorded.
         Err(e) => {
-            log(format!("signin request: {u} in {org}: not recorded: {e:#}"));
+            eprintln!("signin request: {u} in {org}: not recorded: {e:#}");
             status("not_recorded")
         }
     }
@@ -84,9 +78,9 @@ pub(super) async fn notify(state: Arc<State>, org: String, user: String) {
     let dir = match Directory::load(&store).await {
         Ok(d) => d,
         Err(e) => {
-            log(format!(
+            eprintln!(
                 "signin request: {user} in {org}: the directory can't be read to tell its admins: {e:#}"
-            ));
+            );
             return;
         }
     };
@@ -122,16 +116,16 @@ pub(super) async fn notify(state: Arc<State>, org: String, user: String) {
         "{{\"op\": \"approve_signin\", \"org\": \"{org}\", \"user\": \"{user}\", \"sub\": \"{sub}\"}} (or \"decline_signin\")"
     );
     if admins.is_empty() {
-        log(format!(
+        eprintln!(
             "signin request: {user} in {org}: the org has no other admin with an email to tell: /admin op show with fields [\"signin_requests\"] lists it, and approve_signin or decline_signin answers it"
-        ));
+        );
         return;
     }
     let Some(mailer) = mail::from_env() else {
-        log(format!(
+        eprintln!(
             "signin request: {user} in {org}: no mail is configured, so its admins ({}) weren't emailed",
             admins.join(", ")
-        ));
+        );
         return;
     };
     let subject = format!("Approve {user}'s sign-in to {org} on AmpUp Memory");
@@ -180,13 +174,11 @@ pub(super) async fn notify(state: Arc<State>, org: String, user: String) {
     );
     for admin in admins {
         match mailer.send(&admin, &subject, &text, &html).await {
-            Ok(()) => log(format!(
+            Ok(()) => eprintln!(
                 "signin request: {user} in {org}; told {admin} by {}",
                 mailer.provider()
-            )),
-            Err(e) => log(format!(
-                "signin request: {user} in {org}; mail to {admin} failed: {e:#}"
-            )),
+            ),
+            Err(e) => eprintln!("signin request: {user} in {org}; mail to {admin} failed: {e:#}"),
         }
     }
 }
@@ -199,9 +191,7 @@ pub(super) async fn approved(_state: Arc<State>, org: String, user: String) {
         return;
     }
     let Some(mailer) = mail::from_env() else {
-        log(format!(
-            "signin approved: {user} in {org}: no mail is configured, so they weren't told"
-        ));
+        eprintln!("signin approved: {user} in {org}: no mail is configured, so they weren't told");
         return;
     };
     let link = crate::settings::CONSOLE_URL
@@ -232,12 +222,10 @@ pub(super) async fn approved(_state: Arc<State>, org: String, user: String) {
         "<!doctype html><html><body style=\"margin:0;padding:24px;background:#ffffff\"><div style=\"max-width:640px\">{body}</div></body></html>"
     );
     match mailer.send(&user, &subject, &text, &html).await {
-        Ok(()) => log(format!(
+        Ok(()) => eprintln!(
             "signin approved: {user} in {org}; told them by {}",
             mailer.provider()
-        )),
-        Err(e) => log(format!(
-            "signin approved: {user} in {org}; mail to them failed: {e:#}"
-        )),
+        ),
+        Err(e) => eprintln!("signin approved: {user} in {org}; mail to them failed: {e:#}"),
     }
 }
