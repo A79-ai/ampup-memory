@@ -413,7 +413,8 @@ though they are invited again before it lands; one begun once they are back is s
   as the forget starts to read.
 - **What a write names of a person:** whoever makes it, the askers of the log rows, the author of its records, the one
   reader of a record a platform sent, and the authors of the records its facts cite. A cited record that is gone counts
-  as theirs.
+  as theirs. Those whose sessions a lesson is learned from are said beside the commit (`Store::commit_drawn_from`) and
+  written nowhere.
 - **A server that has read neither the forget nor the new invitation** (`Store::directory_lag`) lets the person in by
   the older directory, so a save sent after both may be refused there once. Sent again, it lands.
 - **A directory that can't be read:** the write fails, to be sent again. It is never let through unchecked. Writes to

@@ -960,6 +960,9 @@ struct Progress<'a> {
     acl: &'a [String],
     since: i64,
     resort: bool,
+    /// Whose sessions the learn read: once one of them is forgotten, nothing more of it is saved
+    /// ([`Store::commit_drawn_from`]).
+    people: Vec<String>,
 }
 
 impl Progress<'_> {
@@ -987,10 +990,15 @@ impl Progress<'_> {
         let held = self.store.held_but_time(self.scope, &docs).await?;
         docs.retain(|d| !held.contains(&d.episode_id));
         if !docs.is_empty() {
-            self.store
-                .commit(self.scope, "advice:learn", &docs, &[])
-                .await?;
+            self.commit(&docs).await?;
         }
+        Ok(())
+    }
+
+    async fn commit(&self, docs: &[Episode]) -> Result<()> {
+        self.store
+            .commit_drawn_from(self.scope, "advice:learn", docs, &[], &self.people)
+            .await?;
         Ok(())
     }
 }
@@ -7156,7 +7164,8 @@ async fn learn_space(
     // The scope's org and team context, first in each prompt that learns its advice ([`crate::context`]).
     let cx = &crate::context::onto(store, scope, cx).await;
     let mut read = vec![];
-    let learned = learn_space_with(store, scope, cx, acl, min_wrong, space, pass, &mut read).await;
+    let learning = learn_space_with(store, scope, cx, acl, min_wrong, space, pass, &mut read);
+    let learned = store.drawing(scope, learning).await;
     // A call that outlived a forget of what it read is logged after the forget cleared the log.
     if let Err(e) = crate::sessions::unlog_forgotten(store, scope, &read).await {
         eprintln!("training log: {scope}: not checked after a learn: {e:#}");
@@ -7304,6 +7313,10 @@ async fn learn_space_with(
         acl,
         since: resumed.as_ref().map_or_else(crate::now_micros, |u| u.since),
         resort: pass.resort || resumed.as_ref().is_some_and(|u| u.resort),
+        people: (runs.iter().map(|r| r.asker.clone()))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect(),
     };
     // The decisions model files runs and confirms merges where there is one ([`Deciding`]).
     let deciding = Deciding::new(store, scope).await;
@@ -8389,7 +8402,7 @@ async fn learn_space_with(
         return Ok(Learned::default());
     }
     if !docs.is_empty() {
-        store.commit(scope, "advice:learn", &docs, &[]).await?;
+        progress.commit(&docs).await?;
     }
     eprintln!(
         "advice {}{scope}: set aside this learn: {} runs the sort refused, {} notes the model refused; parked: {} runs \
