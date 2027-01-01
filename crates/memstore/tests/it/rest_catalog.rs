@@ -652,10 +652,7 @@ async fn extract(store: &Store, scope: &Scope, tag: &str, from: &[&str]) {
 
 /// Bring the scopes' fact and passage indexes up to date (in the object store, under this run's prefix).
 async fn index(store: &Store, scopes: &[Scope]) {
-    for s in scopes {
-        memstore::search::update(store, s).await.unwrap();
-        memstore::search::passages::update(store, s).await.unwrap();
-    }
+    crate::offboarding::index(store, scopes).await;
 }
 
 /// Where an org's memory is in the bucket: its tables' locations (as the catalog has them) and its search
