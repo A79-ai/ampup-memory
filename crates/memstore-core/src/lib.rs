@@ -7695,16 +7695,24 @@ static SAVED_WITHIN: std::sync::LazyLock<Duration> = std::sync::LazyLock::new(||
 
 /// When a commit's rows were begun, by both clocks: one stops while the machine sleeps, the other may be set back.
 #[derive(Clone, Copy)]
-struct RowsAt(Instant, std::time::SystemTime);
+pub struct RowsAt(Instant, std::time::SystemTime);
 
 impl RowsAt {
-    fn now() -> RowsAt {
+    pub fn now() -> RowsAt {
         RowsAt(Instant::now(), std::time::SystemTime::now())
     }
 
     /// Whether its ledger row may no longer be sent ([`SAVED_WITHIN`]).
     fn too_late(&self) -> bool {
         self.0.elapsed().max(self.1.elapsed().unwrap_or_default()) >= *SAVED_WITHIN
+    }
+
+    /// An error once its ledger row may no longer be sent, for its sender to send it again.
+    pub fn in_time(&self) -> Result<()> {
+        match self.too_late() {
+            true => Err(retry::heard(anyhow::anyhow!(retry::TOO_LATE))),
+            false => Ok(()),
+        }
     }
 }
 
@@ -9627,21 +9635,23 @@ impl Store {
             false => Why::Forgot,
         };
         let commit = why.new_id(episodes);
-        let (mut written, mut erased, mut tries) = (false, false, 0);
+        let (mut written, mut erased, mut tries) = (None::<RowsAt>, false, 0);
         let ended = loop {
             // Its heads first, then the tables: a state that sees from these heads holds every row of their commits,
             // as a commit's rows are written before its ledger row.
             let (mut heads, landed) = {
                 let snap = self.ledger_now().await?;
                 let ledger = self.ledger_at(&ns, &snap.rows).await;
-                let landed = written && ledger.rows.iter().any(|r| r.commit_id == commit);
+                let landed = written.is_some() && ledger.rows.iter().any(|r| r.commit_id == commit);
                 (ledger.heads(MAIN), landed)
             };
             // An append whose answer was lost, which a rewrite of the ledger since hid from it.
             if landed {
                 break Checked::Committed;
             }
-            if tries == CHECKED_TRIES || loads::out_of_time() {
+            // Rows too old to be named: the caller writes them anew, from what main holds by then.
+            let late = written.is_some_and(|at| at.too_late());
+            if tries == CHECKED_TRIES || loads::out_of_time() || late {
                 break Checked::Changed;
             }
             tries += 1;
@@ -9657,7 +9667,9 @@ impl Store {
             if !same {
                 break Checked::Changed;
             }
-            if !written {
+            let first = written.is_none();
+            let rows_at = *written.get_or_insert_with(RowsAt::now);
+            if first {
                 let rows: Vec<(&str, &Episode)> = episodes
                     .iter()
                     .chain(narrowed)
@@ -9679,7 +9691,6 @@ impl Store {
                     Ok(self.take_back(&ns, &commit, &table, &there).await? > 0)
                 };
                 erased = self.with_texts(&ns, &rows, write).await?;
-                written = true;
                 #[cfg(debug_assertions)]
                 if adds {
                     pause_here("pause_checked").await?;
@@ -9697,7 +9708,7 @@ impl Store {
                 .append_ledger_for(&commit, scope, MAIN, actor, &[], episodes, &|l: &Ledger| {
                     let mut now = l.heads(MAIN);
                     now.sort();
-                    if now != heads || loads::out_of_time() {
+                    if now != heads || loads::out_of_time() || rows_at.too_late() {
                         return Err(HeadsMoved.into());
                     }
                     Ok(now)
@@ -9726,7 +9737,7 @@ impl Store {
             }
             drop(room.take());
             self.content_written(scope);
-        } else if written {
+        } else if written.is_some() {
             self.take_back_texts(&ns, &commit, episodes).await;
         }
         Ok(ended)
