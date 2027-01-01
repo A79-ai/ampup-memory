@@ -155,6 +155,11 @@ once, and 3 days later the client updates it in the background. `AMPUP_MEMORY_PL
   with `AMPUP_MEMORY_TRANSCRIPTS=0`, unless a scope sets `transcripts: true`. Forgetting a part forgets every version
   of it, for your admins too, and a part you forgot is never sent again. `get_episode {"document":
   "transcripts/claude-code/<session>/"}` lists a session's parts.
+- **One session, one memory.** A session is kept where its first hook sent it: that server and org, as whoever was
+  signed in. Sign in to another org, server or account while it runs and its hooks send nothing while you are; what
+  it says meanwhile is never sent, also once you are back where it began. A new session is kept where you are
+  signed in now. What couldn't be sent waits on your machine for the sign-in that left it, and never goes as
+  someone else's.
 - **An org that publishes traces.** In an org whose `open_traces` setting is on, every member reads every member's
   transcripts, those kept before it was turned on too, without names. Everything you run with that org selected is
   shared as it is kept, private repositories included: select it only where you mean to
@@ -199,7 +204,7 @@ The prompt hook records a rating command before it expands, so none of them cost
 | `AMPUP_MEMORY_ORG` | the CLI context's org | The org, with `AMPUP_MEMORY_URL`. |
 | `AMPUP_MEMORY_TOKEN` | the CLI's sign-in | A bearer to send instead (an API key, for CI). |
 | `AMPUP_MEMORY_SCOPE` | the team's | `mine` keeps sessions, notes and recall in your own memory. |
-| `AMPUP_MEMORY_CAPTURE` | on | `off`: no notes, no session trace, no transcript. Advice and recall still work (the session is still opened, and advised). |
+| `AMPUP_MEMORY_CAPTURE` | on | `off`: no notes, no session trace, no transcript. Advice and recall still work (the session is still opened, and advised, so each prompt is still asked for advice). What a session says while it is off is never sent, also once it is on again, and what was waiting to be sent stays on the machine until it is. |
 | `AMPUP_MEMORY_USAGE` | on | `off`: this machine sends no totals of what its agents used ([Usage totals](#usage-totals)). |
 | `AMPUP_MEMORY_HOOKS` | on | `off`: the hooks do nothing: no session, no advice, no call to any server. For `claude -p` run as a tool, where managed settings turn the plugin on. |
 | `AMPUP_MEMORY_RECALL` | first prompt | `every` recalls facts on every prompt. |

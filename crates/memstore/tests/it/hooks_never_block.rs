@@ -83,8 +83,9 @@ fn fake_memory(delay: Duration) -> u16 {
     port
 }
 
-/// A memory that records each request (its path, its `x-memstore-org` and its JSON) in `seen`: while `down` it
-/// answers 503 and marks the path "503 ", otherwise it answers as one that took it.
+/// A memory that records each request (its path, its `x-memstore-org` and its JSON, with who it was signed as
+/// under `_as`) in `seen`: while `down` it answers 503 and marks the path "503 ", otherwise it answers as one that
+/// took it.
 fn flaky_memory(
     down: std::sync::Arc<std::sync::atomic::AtomicBool>,
     seen: std::sync::Arc<std::sync::Mutex<Vec<(String, String, Value)>>>,
@@ -97,6 +98,7 @@ fn flaky_memory(
             std::thread::spawn(move || {
                 let mut r = BufReader::new(stream.try_clone().unwrap());
                 let (mut len, mut org, mut path) = (0, String::new(), String::new());
+                let mut signed_as = String::new();
                 loop {
                     let mut line = String::new();
                     if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
@@ -112,11 +114,17 @@ fn flaky_memory(
                     if let Some(v) = lower.strip_prefix("x-memstore-org:") {
                         org = v.trim().to_string();
                     }
+                    if lower.starts_with("authorization:") {
+                        signed_as = line["authorization:".len()..].trim().to_string();
+                    }
                 }
                 let mut body = vec![0; len];
                 let _ = r.read_exact(&mut body);
                 let mut s = stream;
-                let call: Value = serde_json::from_slice(&body).unwrap_or_default();
+                let mut call: Value = serde_json::from_slice(&body).unwrap_or_default();
+                if let Some(c) = call.as_object_mut() {
+                    c.insert("_as".into(), json!(signed_as));
+                }
                 if down.load(Ordering::SeqCst) {
                     // Refused, and kept as such: its path marked "503 ".
                     seen.lock()
@@ -128,13 +136,17 @@ fn flaky_memory(
                     );
                     return;
                 }
-                seen.lock().unwrap().push((path, org, call.clone()));
+                seen.lock().unwrap().push((path.clone(), org, call.clone()));
                 let text = match call["params"]["name"].as_str() {
                     Some("start_session") => json!({"session_id": "s-2"}).to_string(),
                     _ => "{}".into(),
                 };
-                let answer = json!({"jsonrpc": "2.0", "id": 1,
-                                    "result": {"content": [{"type": "text", "text": text}]}})
+                let answer = match path.starts_with("/transcripts") {
+                    // It keeps transcripts, and has none of this session yet.
+                    true => json!({"kept": call["check"] != true, "off": false}),
+                    false => json!({"jsonrpc": "2.0", "id": 1,
+                                    "result": {"content": [{"type": "text", "text": text}]}}),
+                }
                 .to_string();
                 let _ = write!(
                     s,
@@ -181,9 +193,27 @@ fn hook_as(
     input: Value,
     org: Option<&str>,
 ) -> (String, Duration) {
+    let org: Vec<(&str, &str)> = org.map(|o| ("AMPUP_MEMORY_ORG", o)).into_iter().collect();
+    hook_with(
+        port,
+        home,
+        &["hook", event, "--harness", harness],
+        input,
+        &org,
+    )
+}
+
+/// `ampup-memory <args>` as a harness runs a hook, with `env` on top of a test's own.
+fn hook_with(
+    port: u16,
+    home: &Path,
+    args: &[&str],
+    input: Value,
+    env: &[(&str, &str)],
+) -> (String, Duration) {
     warm_up();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ampup-memory"));
-    cmd.args(["hook", event, "--harness", harness])
+    cmd.args(args)
         .env("AMPUP_MEMORY_URL", format!("http://127.0.0.1:{port}"))
         .env("AMPUP_MEMORY_TOKEN", "test")
         .env("AMPUP_MEMORY_CONFIG_DIR", home.join("config"))
@@ -195,10 +225,10 @@ fn hook_as(
         .env_remove("AMPUP_MEMORY_ORG")
         .env_remove("MEMSTORE_ORG")
         .env_remove("AMPUP_MEMORY_SCOPE")
-        .env_remove("MEMSTORE_SCOPE");
-    if let Some(o) = org {
-        cmd.env("AMPUP_MEMORY_ORG", o);
-    }
+        .env_remove("MEMSTORE_SCOPE")
+        .env_remove("AMPUP_MEMORY_CAPTURE")
+        .env_remove("MEMSTORE_CAPTURE")
+        .envs(env.iter().copied());
     let mut child = cmd
         .current_dir(home)
         .stdin(Stdio::piped())
@@ -880,7 +910,7 @@ fn an_end_the_memory_couldnt_take_is_sent_again_where_it_was_going() {
     let port = flaky_memory(down.clone(), seen.clone());
     let (sid, cwd) = ("down-1", home.path());
     let tool = json!({"tool_name": "Bash", "tool_input": {}});
-    hook(port, cwd, "pre-tool", input(sid, cwd, tool));
+    hook_in(port, cwd, "pre-tool", input(sid, cwd, tool), Some("acme"));
     std::fs::write(markers(cwd).join(format!("session-{sid}")), "s-1").unwrap();
     let said = |t: &str, text: &str| {
         json!({"type": t, "message": {"role": t, "content": [{"type": "text", "text": text}]}})
@@ -1105,4 +1135,309 @@ fn the_inbox_hands_on_what_the_context_takes() {
     );
     let (said, _) = hook(port, cwd, "pre-tool", input(sid, cwd, tool));
     assert!(said.trim().is_empty(), "{said}");
+}
+
+/// One turn of a transcript: what the person asked and what the agent answered, each a line.
+fn turn(tag: &str) -> String {
+    let said = |t: &str, text: String| {
+        json!({"type": t, "message": {"role": t, "content": [{"type": "text", "text": text}]}})
+            .to_string()
+    };
+    format!(
+        "{}\n{}\n",
+        said("user", format!("{tag} what the person asked")),
+        said("assistant", format!("{tag} what the agent answered"))
+    )
+}
+
+/// One turn of session `sid` as its harness runs it, with `env`: the prompt's hook, the turn written to its
+/// transcript, then the turn's end.
+fn take_turn(port: u16, cwd: &Path, sid: &str, tag: &str, env: &[(&str, &str)]) {
+    use std::io::Write as _;
+    let prompt = input(
+        sid,
+        cwd,
+        json!({"prompt": format!("{tag} what the person asked")}),
+    );
+    hook_with(
+        port,
+        cwd,
+        &["hook", "prompt", "--harness", "claude-code"],
+        prompt,
+        env,
+    );
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(cwd.join("t.jsonl"))
+        .unwrap()
+        .write_all(turn(tag).as_bytes())
+        .unwrap();
+    let stop = input(sid, cwd, json!({}));
+    hook_with(
+        port,
+        cwd,
+        &["hook", "stop", "--harness", "claude-code"],
+        stop,
+        env,
+    );
+}
+
+/// Every request in `seen` whose words hold `tag`: what it was (its path, or the tool it called, after "503 " where
+/// it was refused) and who it was signed as.
+fn carried(
+    seen: &std::sync::Mutex<Vec<(String, String, Value)>>,
+    tag: &str,
+) -> Vec<(String, String)> {
+    seen.lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, _, call)| call.to_string().contains(tag))
+        .map(|(path, _, call)| {
+            let what = match (path.starts_with("503"), call["params"]["name"].as_str()) {
+                (true, Some(tool)) => format!("503 {tool}"),
+                (false, Some(tool)) => tool.to_string(),
+                (_, None) => path.clone(),
+            };
+            (what, call["_as"].as_str().unwrap_or_default().to_string())
+        })
+        .collect()
+}
+
+/// What a person says while sessions aren't remembered (`AMPUP_MEMORY_CAPTURE=off`) never reaches the memory, not
+/// then and not once they are remembered again: its transcript's parts, the session's end and the note of it all
+/// leave that stretch out, and carry what came before and after. (The prompt itself is still asked for advice
+/// while it is off, as before: that is the asking, not the remembering.)
+#[test]
+fn what_is_said_while_sessions_arent_remembered_is_never_sent() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    let home = temp_home();
+    std::fs::create_dir_all(home.path().join("tmp")).unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(vec![]));
+    let port = flaky_memory(Arc::new(AtomicBool::new(false)), seen.clone());
+    let (sid, cwd) = ("off-1", home.path());
+    std::fs::write(cwd.join("t.jsonl"), "").unwrap();
+    let start = input(sid, cwd, json!({"source": "startup"}));
+    hook(port, cwd, "session-start", start);
+    until("the session opened", || {
+        markers(cwd).join(format!("session-{sid}")).exists()
+    });
+    take_turn(port, cwd, sid, "ONE-KEPT", &[]);
+    take_turn(
+        port,
+        cwd,
+        sid,
+        "TWO-UNKEPT",
+        &[("AMPUP_MEMORY_CAPTURE", "off")],
+    );
+    take_turn(port, cwd, sid, "THREE-KEPT", &[]);
+    hook(port, cwd, "end", input(sid, cwd, json!({"reason": "exit"})));
+    let sent = |tag: &str, what: &str| carried(&seen, tag).iter().any(|(w, _)| w.starts_with(what));
+    for what in ["end_session", "/remember", "/transcripts"] {
+        until(&format!("{what} carrying the turn after"), || {
+            sent("THREE-KEPT", what)
+        });
+        assert!(sent("ONE-KEPT", what), "{what} lost the turn before");
+    }
+    // Only the asking for advice at that prompt carried it, and no later one did.
+    let unkept: Vec<_> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(path, _, call)| (path.clone(), call.to_string()))
+        .filter(|(_, said)| said.contains("TWO-UNKEPT"))
+        .filter(|(_, said)| !said.contains("\"get_advice\"") || said.contains("THREE-KEPT"))
+        .collect();
+    assert!(
+        unkept.is_empty(),
+        "said while not remembered, and sent: {unkept:?}"
+    );
+}
+
+/// A session is kept in one memory, as one person: where its first hook sent it. Once the person is signed in to
+/// another memory, or as someone else, none of it goes there: not what it said before, not what it says after, by
+/// its hooks. A new session there is kept as any is.
+#[test]
+fn a_session_is_sent_only_where_and_as_whom_it_began() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    let home = temp_home();
+    std::fs::create_dir_all(home.path().join("tmp")).unwrap();
+    let (first, second) = (
+        Arc::new(std::sync::Mutex::new(vec![])),
+        Arc::new(std::sync::Mutex::new(vec![])),
+    );
+    let up = || Arc::new(AtomicBool::new(false));
+    let (a, b) = (
+        flaky_memory(up(), first.clone()),
+        flaky_memory(up(), second.clone()),
+    );
+    let (sid, cwd) = ("moved-1", home.path());
+    std::fs::write(cwd.join("t.jsonl"), "").unwrap();
+    hook(
+        a,
+        cwd,
+        "session-start",
+        input(sid, cwd, json!({"source": "startup"})),
+    );
+    until("the session opened", || {
+        markers(cwd).join(format!("session-{sid}")).exists()
+    });
+    take_turn(a, cwd, sid, "BEGAN-HERE", &[]);
+    until("its first turn sent where it began", || {
+        !carried(&first, "BEGAN-HERE").is_empty()
+    });
+    // Signed in to another memory, then to the first one as someone else: the session goes on in each.
+    let bob = [("AMPUP_MEMORY_TOKEN", "bob")];
+    for (port, env, tag) in [(b, &[][..], "SAID-ELSEWHERE"), (a, &bob[..], "SAID-AS-BOB")] {
+        take_turn(port, cwd, sid, tag, env);
+        hook_with(
+            port,
+            cwd,
+            &["hook", "end", "--harness", "claude-code"],
+            input(sid, cwd, json!({"reason": "exit"})),
+            env,
+        );
+        // A new session of theirs there is kept: by then the hooks above have sent what they would.
+        let next = format!("next-{port}-{}", env.len());
+        std::fs::write(cwd.join("t.jsonl.next"), "").unwrap();
+        let mut start = input(&next, cwd, json!({"source": "startup"}));
+        start["transcript_path"] = json!(cwd.join("t.jsonl.next"));
+        hook_with(
+            port,
+            cwd,
+            &["hook", "session-start", "--harness", "claude-code"],
+            start,
+            env,
+        );
+        until("the new session opened", || {
+            markers(cwd).join(format!("session-{next}")).exists()
+        });
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    for tag in ["BEGAN-HERE", "SAID-ELSEWHERE", "SAID-AS-BOB"] {
+        let there = carried(&second, tag);
+        assert!(there.is_empty(), "{tag} reached another memory: {there:?}");
+        let as_bob: Vec<_> = carried(&first, tag)
+            .into_iter()
+            .filter(|(_, who)| who.ends_with("bob"))
+            .collect();
+        assert!(
+            as_bob.is_empty(),
+            "{tag} was sent as someone else: {as_bob:?}"
+        );
+    }
+    for tag in ["SAID-ELSEWHERE", "SAID-AS-BOB"] {
+        let back = carried(&first, tag);
+        assert!(
+            back.is_empty(),
+            "{tag}, said while kept elsewhere, was sent: {back:?}"
+        );
+    }
+}
+
+/// What the memory couldn't take waits on the machine for the sign-in that left it: another person signed in to
+/// the same memory since never sends it as theirs, and it doesn't go while sessions aren't remembered here. Its
+/// own sign-in, with sessions remembered, sends it.
+#[test]
+fn what_waits_in_the_outbox_goes_only_as_who_left_it() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    let home = temp_home();
+    std::fs::create_dir_all(home.path().join("tmp")).unwrap();
+    let down = Arc::new(AtomicBool::new(true));
+    let seen = Arc::new(std::sync::Mutex::new(vec![]));
+    let port = flaky_memory(down.clone(), seen.clone());
+    let (sid, cwd) = ("alices-1", home.path());
+    let alice = [("AMPUP_MEMORY_TOKEN", "alice")];
+    // No copy of a hook stays to send what waits once the memory is back (one on a machine does, and this test is
+    // it): what waits goes only when a later hook sends it.
+    let outbox = home.path().join("config/outbox");
+    std::fs::create_dir_all(&outbox).unwrap();
+    let the_one = std::fs::File::create(outbox.join(".waiting")).unwrap();
+    the_one.try_lock().unwrap();
+    let run = |event: &str, sid: &str, extra: Value, env: &[(&str, &str)]| {
+        hook_with(
+            port,
+            cwd,
+            &["hook", event, "--harness", "claude-code"],
+            input(sid, cwd, extra),
+            env,
+        )
+    };
+    run(
+        "pre-tool",
+        sid,
+        json!({"tool_name": "Bash", "tool_input": {}}),
+        &alice,
+    );
+    std::fs::write(markers(cwd).join(format!("session-{sid}")), "s-1").unwrap();
+    std::fs::write(cwd.join("t.jsonl"), turn("ALICES-WORDS")).unwrap();
+    run("end", sid, json!({"reason": "exit"}), &alice);
+    let waiting = home
+        .path()
+        .join("config/outbox")
+        .join(format!("end-{sid}.json"));
+    until("the end kept to send again", || waiting.exists());
+    // Alice's own hooks are done: nothing more of hers is on its way when the memory comes back.
+    let asked = || seen.lock().unwrap().len();
+    let last = std::cell::Cell::new(asked());
+    until("her hooks to finish", || {
+        std::thread::sleep(Duration::from_secs(2));
+        last.replace(asked()) == asked()
+    });
+    down.store(false, Ordering::SeqCst);
+    let due = || {
+        let mut item: Value =
+            serde_json::from_str(&std::fs::read_to_string(&waiting).unwrap()).unwrap();
+        item["next_at"] = json!(0);
+        std::fs::write(&waiting, item.to_string()).unwrap();
+    };
+    let sent = || {
+        carried(&seen, "ALICES-WORDS")
+            .into_iter()
+            .filter(|(what, _)| !what.starts_with("503"))
+            .collect::<Vec<_>>()
+    };
+    // Someone else's session starts here, then Alice's own with sessions not remembered: each drains the outbox.
+    let off = [
+        ("AMPUP_MEMORY_TOKEN", "alice"),
+        ("AMPUP_MEMORY_CAPTURE", "off"),
+    ];
+    for (who, env) in [
+        ("bobs-1", &[("AMPUP_MEMORY_TOKEN", "bob")][..]),
+        ("alices-2", &off[..]),
+    ] {
+        due();
+        run("session-start", who, json!({"source": "startup"}), env);
+        until("the other session opened", || {
+            markers(cwd).join(format!("session-{who}")).exists()
+        });
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(
+            sent().is_empty(),
+            "sent from {who}'s hooks: {:?}\n{:#?}",
+            sent(),
+            seen.lock()
+                .unwrap()
+                .iter()
+                .map(|(p, _, c)| format!("{p} {} {}", c["params"]["name"], c["_as"]))
+                .collect::<Vec<_>>()
+        );
+        assert!(waiting.exists(), "what waited was dropped");
+    }
+    due();
+    run(
+        "session-start",
+        "alices-3",
+        json!({"source": "startup"}),
+        &alice,
+    );
+    until("the end sent as who left it", || !sent().is_empty());
+    assert!(
+        sent().iter().all(|(_, who)| who.ends_with("alice")),
+        "{:?}",
+        sent()
+    );
+    until("the outbox emptied", || !waiting.exists());
 }
