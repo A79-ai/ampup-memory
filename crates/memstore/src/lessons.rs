@@ -190,8 +190,8 @@ pub async fn run(
             Ok(v)
         })
         .collect::<Result<_>>()?;
-    // Each lesson's votes, read now (a vote is never kept with the lessons): how many said it helped and didn't, and
-    // the reader's own.
+    // Each lesson's votes, read now (a vote is never kept with the lessons): how many said it helped and didn't,
+    // the reader's own, and whether it hides the lesson from them.
     let target = |v: &Value| {
         let key = v["key"].as_str().unwrap_or_default();
         format!(
@@ -200,10 +200,9 @@ pub async fn run(
         )
     };
     let targets: Vec<String> = lessons.iter().map(target).collect();
-    let votes = crate::feedback::advice_votes(store, session.scope(), &me, &targets).await?;
+    let votes = crate::feedback::advice_votes(store, session.scope(), reader.who, &targets).await?;
     for v in &mut lessons {
-        let (up, down, mine) = votes.get(&target(v)).cloned().unwrap_or_default();
-        v["votes"] = json!({"up": up, "down": down, "mine": mine});
+        v["votes"] = json!(votes.get(&target(v)).cloned().unwrap_or_default());
     }
     Ok(json!({
         "reader": {"user": reader.who.user(), "everyone": reader.every_session},

@@ -1560,6 +1560,9 @@ struct Run {
     /// The version of each note its session was served (note key → the note document's episode id): which of a
     /// note's two versions on trial it had ([`Trial`]).
     versions: BTreeMap<String, String>,
+    /// The notes its session went without because its person voted against them
+    /// ([`crate::advice_lookups::muted_in`]), named as `advice` names what it was served.
+    muted: BTreeSet<String>,
     /// The repository its session ran in, as its record names it ([`repo_in`]), by [`repo_key`].
     repo: Option<String>,
     /// The episodes it was read from ([`crate::sessions::read_from`]).
@@ -1588,6 +1591,14 @@ fn repo_in(body: &str) -> Option<String> {
     head.lines()
         .find_map(|l| l.strip_prefix("Repo: "))
         .and_then(repo_key)
+}
+
+/// The notes the session of `l` went without because its person voted against them ([`Run::muted`]).
+fn muted_in(l: &crate::qa_log::Logged) -> BTreeSet<String> {
+    l.session
+        .as_ref()
+        .map(crate::advice_lookups::muted_in)
+        .unwrap_or_default()
 }
 
 /// A rewarded run's reward and the advice it was served, for what later came of a note
@@ -2200,6 +2211,7 @@ async fn runs_and_overrides(
                 given,
                 train,
                 versions,
+                muted: muted_in(&l),
                 repo: l
                     .session
                     .as_ref()
@@ -2438,6 +2450,7 @@ fn task_runs(
                     .as_ref()
                     .map(|s| BTreeMap::clone(&s.served_versions))
                     .unwrap_or_default(),
+                muted: muted_in(l),
                 repo: l
                     .session
                     .as_ref()
@@ -2598,6 +2611,25 @@ async fn withheld(store: &Store, scope: &Scope, map: Option<&Map>) -> BTreeSet<S
         out.extend(m.withheld.keys().cloned());
     }
     out
+}
+
+/// The team's notes an admin has answered already, by document, and when (µs), for the votes against them
+/// ([`crate::feedback::disputed`]): one held now waits for no one, and one written by hand answers the votes before it.
+pub async fn answered(
+    session: &Session,
+    store: &Store,
+    who: &Principal,
+) -> Result<HashMap<String, i64>> {
+    let space = Space::team();
+    let Some(map) = read_map(session, store, who, &space).await? else {
+        return Ok(HashMap::new());
+    };
+    let written = map
+        .edits
+        .iter()
+        .filter_map(|(k, edits)| Some((space.note(k), edits.iter().map(|e| e.at).max()?)));
+    let held = map.held.iter().map(|k| (space.note(k), i64::MAX));
+    Ok(written.chain(held).collect())
 }
 
 /// Holds the team notes `keys` of `scope` back from everyone (`hold`), or serves them again: for a note wrong in
@@ -6510,10 +6542,12 @@ async fn own_preferences_keyed(
     let prefix = space.note("");
     let (map, index) = (space.map(), space.index());
     let today = chrono::Utc::now().date_naive();
+    // A note they voted against hands on nothing.
+    let muted = crate::feedback::muted(store, session.scope(), who).await;
     let keys: Vec<String> = session
         .documents(who, &prefix, None)
         .into_iter()
-        .filter(|k| *k != map && *k != index)
+        .filter(|k| *k != map && *k != index && !muted.contains(k))
         .collect();
     // (runs that back it, when its note was written, situation, text), in key order.
     let mut found_all: Vec<(usize, i64, String, String)> = vec![];
@@ -8474,7 +8508,9 @@ async fn owner_gone(store: &Store, scope: &Scope, space: &Space) -> Result<bool>
 
 /// Judges each note of `map` by reward ([`crate::advice_curate`]): its situation's runs (`groups`) whose rewards
 /// count, the ones served the note against the rest. Runs served the note of a situation merged into this one count
-/// on neither side. A note is withheld, or served again, as [`curate::withhold`] says; what changed goes in `cur`.
+/// on neither side, nor does a run that went without the note because its person voted against it: one person's vote
+/// would else weigh on the team's note by how well that person works. A note is withheld, or served again, as
+/// [`curate::withhold`] says; what changed goes in `cur`.
 fn retire(
     map: &mut Map,
     groups: &BTreeMap<(String, String), Vec<&Run>>,
@@ -8511,7 +8547,10 @@ fn retire(
                         .collect();
                     let side = if keys.contains(&served.as_str()) {
                         curate::Side::Served
-                    } else if keys.iter().any(|a| merged.iter().any(|m| m == a)) {
+                    } else if keys.iter().any(|a| merged.iter().any(|m| m == a))
+                        || r.muted.contains(&served)
+                        || merged.iter().any(|m| r.muted.contains(m))
+                    {
                         curate::Side::Neither
                     } else {
                         curate::Side::Other
@@ -9418,6 +9457,8 @@ enum Candidate {
         line: String,
         names: Vec<String>,
         note: bool,
+        /// Whether `note` is false only because the caller voted against the note ([`crate::feedback::muted`]).
+        muted: bool,
         skills: Vec<String>,
     },
     /// An AIP skill no situation links.
@@ -9625,7 +9666,11 @@ async fn offered(
             "withheld",
             withheld(store, session.scope(), map.as_ref()).await
         );
-        Ok::<_, anyhow::Error>((map, held))
+        let muted = match &map {
+            Some(_) => crate::feedback::muted(store, session.scope(), who).await,
+            None => Default::default(),
+        };
+        Ok::<_, anyhow::Error>((map, held, muted))
     };
     let catalog = async {
         if space.owner.is_some() {
@@ -9633,7 +9678,7 @@ async fn offered(
         }
         measure!("skill_catalog", skills(session, store, who).await)
     };
-    let ((map, held), catalog) = measure!("prepare", tokio::try_join!(situations, catalog))?;
+    let ((map, held, muted), catalog) = measure!("prepare", tokio::try_join!(situations, catalog))?;
     let known: BTreeSet<String> = catalog.iter().map(SkillRef::key).collect();
     let mut candidates = vec![];
     let mut linked = BTreeSet::new();
@@ -9657,16 +9702,19 @@ async fn offered(
                 // A situation with nothing to serve (no note yet, or one held or withheld, and no procedure linked)
                 // stays on the list: a question that is this kind of task is routed to it rather than to a
                 // neighbouring kind of task's note. It hides no compiled skill, though: `route` weighs those next.
+                // So does one whose note the caller voted against, which is served to everyone else.
                 let note = map.notes.contains_key(&k)
                     && !held.contains(&k)
                     && notes.is_none_or(|n| n.contains(&k));
+                let muted = note && muted.contains(&space.note(&k));
                 // What it links stays off the list of unlinked skills, served or not.
                 linked.extend(sit.skills.iter().filter(|p| known.contains(*p)).cloned());
                 candidates.push(Candidate::Situation {
                     line: format!("{c}: {s}: {}", sit.when),
                     names: vec![format!("{c}: {s}"), s.clone()],
                     key: k,
-                    note,
+                    note: note && !muted,
+                    muted,
                     skills,
                 });
             }
@@ -9914,6 +9962,13 @@ async fn route(
             }
         }
     };
+    // Said of the line picked first, whatever is served in its place: the session went without this note because its
+    // person voted against it, which is no evidence about the note ([`retire`]).
+    if matches!(&candidates[i].1, Candidate::Situation { muted: true, .. }) {
+        let own = mine || Some(candidates[i].0) == own_idx;
+        let space = if own { &own_space } else { &Space::team() };
+        crate::advice_lookups::muted(format!("{}{}", space.tag(), lines[i].0));
+    }
     // A kind of task the map knows with nothing to serve (no note the caller may be served, no procedure linked to
     // it, or its task the conversation itself) hides no compiled skill: the skills no situation links are weighed on
     // their own, by the router that routed, against the same bar, and one likely enough is served instead. A

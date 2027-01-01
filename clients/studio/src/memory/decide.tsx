@@ -1,6 +1,7 @@
 // Review's To decide: only skills and advice wait for a person here. The skill revisions the learning model proposed,
 // the dream's edits to advice (a step a team rule forbids taken out of a task note, a person's notes that repeat merged
-// into one), the team notes served to everyone that no person has ratified yet, and what the dream applied to advice on
+// into one), the team notes people voted against and said why, the team notes served to everyone that no person has
+// ratified yet, and what the dream applied to advice on
 // its own in the last 7 days. Each row opens its review over this page, so deciding never leaves Review.
 import { useState } from "react";
 import { ApiError, call } from "./api";
@@ -11,6 +12,7 @@ import { review, type DreamDecision, type DreamStatus, type DreamView } from "./
 import { skillsWaiting, useRead, type Read, type SkillsWaiting, type SkillWaiting } from "./reviewRead";
 import type { Focus, Selection } from "./types";
 import { ErrorState, Icon, Skeleton } from "./ui";
+import { REASONS, type Because } from "./vote";
 import { useCanWrite } from "./writes";
 import { Overview, needsReview, type Lesson, type Lessons } from "../studio/Learned";
 import { personLabel } from "../studio/sessionTable";
@@ -74,6 +76,19 @@ async function notesToRatify(sel: Selection): Promise<Lesson[]> {
   return all.filter(needsReview).sort((a, b) => (b.wrote?.at ?? b.learned_at) - (a.wrote?.at ?? a.learned_at));
 }
 
+/** A team note people voted against and said why: how many, and what they said, newest first. Never who. */
+type Disputed = { key: string; count: number; at: number; reasons: { because?: Because; reason?: string }[] };
+
+/** The disputed team notes no admin has decided, newest first. None from an engine before them, which knows no such op. */
+const disputedNotes = (sel: Selection): Promise<Disputed[]> =>
+  call<{ disputed: Disputed[] }>({ org: sel.org, team: sel.team }, "admin", { op: "disputed_advice" }).then(
+    (r) => r.disputed,
+    (e: unknown) => {
+      if (e instanceof ApiError && e.status === 400) return [];
+      throw e;
+    },
+  );
+
 /** What To decide lists, read once for the tab's count and its sections. An admin's Everyone is the whole org's; Mine,
  * and a member's only view, what rests on the reader's own memory (an admin reviews every skill and team note either
  * way: they are the admins'). */
@@ -88,15 +103,18 @@ export function useDecide(sel: Selection, admin: boolean, everyone: boolean) {
     "advice-applied",
   );
   const notes = useRead(() => (admin ? notesToRatify(sel) : Promise.resolve(null)), [key, admin], "ratify");
-  const n = (skills.data?.total ?? 0) + (edits.data?.total ?? 0) + (notes.data?.length ?? 0);
+  const disputed = useRead(() => (admin ? disputedNotes(sel) : Promise.resolve(null)), [key, admin], "disputed");
+  const n =
+    (skills.data?.total ?? 0) + (edits.data?.total ?? 0) + (disputed.data?.length ?? 0) + (notes.data?.length ?? 0);
   const reload = () => {
     skills.reload();
     edits.reload();
     applied.reload();
+    disputed.reload();
     notes.reload();
   };
-  const loading = skills.loading || edits.loading || applied.loading || notes.loading;
-  return { skills, edits, applied, notes, n, view, reload, loading };
+  const loading = skills.loading || edits.loading || applied.loading || disputed.loading || notes.loading;
+  return { skills, edits, applied, disputed, notes, n, view, reload, loading };
 }
 export type Decide = ReturnType<typeof useDecide>;
 
@@ -154,9 +172,10 @@ function editSaid(d: DreamDecision, done: boolean): { title: string; line: strin
 type Open =
   | { t: "skill"; key: string }
   | { t: "edit"; d: DreamDecision }
+  | { t: "disputed"; x: Disputed }
   | { t: "note"; l: Lesson };
 
-type SectionId = "skills" | "edits" | "notes" | "applied";
+type SectionId = "skills" | "edits" | "disputed" | "notes" | "applied";
 
 export function ToDecide({
   sel,
@@ -180,6 +199,7 @@ export function ToDecide({
   const [shut, setShut] = useState<Record<SectionId, boolean>>({
     skills: true,
     edits: true,
+    disputed: true,
     notes: true,
     applied: true,
   });
@@ -188,12 +208,13 @@ export function ToDecide({
     setShut((s) => ({ ...s, [id]: false }));
     setTimeout(() => document.getElementById(`dc-${id}`)?.scrollIntoView({ behavior: "smooth", block: "start" }), 50);
   };
-  const { skills, edits, applied, notes } = data;
+  const { skills, edits, applied, disputed, notes } = data;
   const nSkills = skills.data?.total ?? 0;
   const nEdits = edits.data?.total ?? 0;
+  const nDisputed = disputed.data?.length ?? 0;
   const nNotes = notes.data?.length ?? 0;
-  const first = [skills, edits, notes].some((r) => r.data === undefined && !r.error);
-  const allDone = !first && nSkills + nEdits + nNotes === 0;
+  const first = [skills, edits, disputed, notes].some((r) => r.data === undefined && !r.error);
+  const allDone = !first && nSkills + nEdits + nDisputed + nNotes === 0;
   const closed = (decided: boolean) => {
     setOpen(null);
     if (decided) data.reload();
@@ -226,6 +247,9 @@ export function ToDecide({
             <Tile n={skills.data ? nSkills : undefined} label="Skill revisions" sub="repo skills; approving opens a pull request" onClick={() => jump("skills")} />
           )}
           <Tile n={edits.data ? nEdits : undefined} label="Advice edits" sub="cuts and merges the dream proposes" onClick={() => jump("edits")} />
+          {admin && (
+            <Tile n={disputed.data ? nDisputed : undefined} label="Disputed advice" sub="someone said it didn’t help, and why" onClick={() => jump("disputed")} />
+          )}
           {admin && (
             <Tile n={notes.data ? nNotes : undefined} label="Advice to ratify" sub="served to everyone, not yet approved" onClick={() => jump("notes")} />
           )}
@@ -278,6 +302,24 @@ export function ToDecide({
 
       {!allDone && admin && (
         <Section
+          id="disputed"
+          icon="notes"
+          title="Disputed advice"
+          count={plural(nDisputed, "note")}
+          sum="People said these team notes didn’t help them, and why. Each is hidden from them alone; everyone else is still served it. Keep a note as it is, edit it, or hold it to stop serving it."
+          shut={shut.disputed}
+          onToggle={() => toggle("disputed")}
+          cols={["Advice note", "Owner", "Source", "Last said"]}
+          read={disputed}
+          empty="No team note is disputed."
+          rows={(disputed.data ?? []).map((x) => (
+            <DisputedRow key={x.key} x={x} onOpen={() => setOpen({ t: "disputed", x })} />
+          ))}
+        />
+      )}
+
+      {!allDone && admin && (
+        <Section
           id="notes"
           icon="notes"
           title="Advice to ratify"
@@ -321,6 +363,7 @@ export function ToDecide({
         />
       )}
       {open?.t === "edit" && <EditModal sel={sel} d={open.d} me={me} mine={data.view === "mine"} onClose={closed} />}
+      {open?.t === "disputed" && <DisputedModal sel={sel} x={open.x} onClose={closed} />}
       {open?.t === "note" && <NoteModal sel={sel} l={open.l} onClose={closed} />}
     </div>
   );
@@ -514,6 +557,28 @@ function EditRow({
   );
 }
 
+/** What one of its readers said of a disputed note: the reason they picked, and what they added. */
+const objection = (r: Disputed["reasons"][number]) => {
+  const said = REASONS.find((x) => x.id === r.because)?.said;
+  return said && r.reason ? `${said}: ${r.reason}` : (said ?? r.reason ?? "");
+};
+
+function DisputedRow({ x, onOpen }: { x: Disputed; onOpen: () => void }) {
+  const title = noteName(x.key) || x.key;
+  return (
+    <Row
+      label={`Review ${title}`}
+      title={title}
+      line={`${plural(x.count, "person", "people")} · ${clip(objection(x.reasons[0] ?? {}), 90)}`}
+      owner="Admins"
+      source="Team advice"
+      date={day(x.at)}
+      dateTitle={when(x.at)}
+      onOpen={onOpen}
+    />
+  );
+}
+
 function NoteRow({ l, onOpen }: { l: Lesson; onOpen: () => void }) {
   const s = l.served_in;
   const at = l.wrote?.at ?? l.learned_at;
@@ -697,6 +762,111 @@ function EditModal({
         </div>
       ) : (
         <p>{d.summary}</p>
+      )}
+    </Modal>
+  );
+}
+
+/** A disputed team note, over the page: what people said, the note as served, and Keep, Edit or Hold. */
+function DisputedModal({ sel, x, onClose }: { sel: Selection; x: Disputed; onClose: (decided: boolean) => void }) {
+  const whole = useRead(
+    () =>
+      call<Lessons>(sel, "lessons", { key: x.key, limit: 1 }).then(
+        (r) => r.lessons.find((l) => l.key === x.key && !l.owner) ?? null,
+      ),
+    [sel.org, sel.team, x.key],
+  );
+  const [busy, setBusy] = useState<"keep" | "hold" | null>(null);
+  const [done, setDone] = useState<string | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const writes = useCanWrite();
+  const act = (what: "keep" | "hold") => {
+    setBusy(what);
+    setErr(null);
+    call(
+      { org: sel.org, team: sel.team },
+      "admin",
+      what === "keep" ? { op: "keep_advice", keys: [x.key] } : { op: "hold_advice", keys: [x.key], hold: true },
+    ).then(
+      () => {
+        setDone(what === "keep" ? "Kept: still hidden from those who voted against it" : "Held: no longer served to the team");
+        setBusy(null);
+      },
+      (e: unknown) => {
+        setErr(e instanceof Error ? e.message : String(e));
+        setBusy(null);
+      },
+    );
+  };
+  const l = whole.data;
+  const s = l?.served_in;
+  return (
+    <Modal
+      title={
+        <>
+          <span className="rs-kicker">Disputed advice</span>
+          {l?.title || noteName(x.key)}
+          {done && (
+            <>
+              {" "}
+              <span className="rs-badge is-keep">{done.split(":")[0]}</span>
+            </>
+          )}
+        </>
+      }
+      sub={<>Team advice · {plural(x.count, "person", "people")} said it didn’t help them</>}
+      // An edit is made on the note's own page: closing this reads the list again, in case there was one.
+      onClose={() => onClose(true)}
+      footer={
+        <>
+          <span className={`${err ? "rs-error" : "muted"} rs-small rs-grow`} role={err ? "alert" : undefined}>
+            {err ?? done ?? "Hold stops serving it to everyone."}
+          </span>
+          {writes && !done && (
+            <>
+              <button type="button" className="btn" disabled={!!busy} onClick={() => act("hold")}>
+                {busy === "hold" ? "Holding…" : "Hold from everyone"}
+              </button>
+              <a className="btn" href={`#/learned/${encodeURIComponent(x.key)}`} target="_blank" rel="noreferrer">
+                Edit <Icon name="external" size={13} />
+              </a>
+              <button type="button" className="btn btn-primary" disabled={!!busy} onClick={() => act("keep")}>
+                <Icon name="check" size={13} /> {busy === "keep" ? "Keeping…" : "Keep as is"}
+              </button>
+            </>
+          )}
+        </>
+      }
+    >
+      {s && s.sessions > 0 && (
+        <div className="dc-stats">
+          <div>
+            <span className="dc-stat-n">
+              {s.good.toLocaleString()} of {s.sessions.toLocaleString()}
+            </span>
+            <span className="dc-stat-l">sessions it was served in succeeded</span>
+          </div>
+        </div>
+      )}
+      <div className="dc-why">
+        <span className="dc-block-label">What they said</span>
+        {x.reasons.map((r, i) => (
+          <span key={i}>{objection(r)}</span>
+        ))}
+      </div>
+      <div className="rs-tabs">
+        <span className="rs-tab is-on">The note</span>
+      </div>
+      {whole.error && !l ? (
+        <p className="rs-error">{whole.error}</p>
+      ) : l?.lesson ? (
+        <div className="dc-note">
+          <Overview l={l} />
+        </div>
+      ) : l === undefined ? (
+        <Skeleton rows={4} title={false} />
+      ) : (
+        <p className="muted">Its text isn't readable here.</p>
       )}
     </Modal>
   );

@@ -20208,9 +20208,12 @@ fn feedback_schema() -> Result<Schema> {
         ("commit_id", true, PrimitiveType::String),
         ("fact_id", true, PrimitiveType::String),
         ("giver", true, PrimitiveType::String),
-        // positive | negative | very_negative
+        // positive | negative | very_negative | none (a vote taken back) | kept (an admin's answer to votes against
+        // an advice note, on `kept:<the note's target>`)
         ("signal", true, PrimitiveType::String),
         ("reason", false, PrimitiveType::String),
+        // Why in a word, for a vote against an advice note: not_for_me | wrong | outdated.
+        ("because", false, PrimitiveType::String),
         // The episodes the fact comes from, comma-joined: erasing one erases the feedback.
         ("episodes", true, PrimitiveType::String),
         ("recorded_at", true, PrimitiveType::Timestamptz),

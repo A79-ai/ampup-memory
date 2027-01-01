@@ -393,7 +393,7 @@ as if it didn't exist.
 | `POST /forget` | the note's author | `{episode_id}`, or `{trace}`: one of your own transcripts whole, by its `/browse {"op": "open_traces"}` id |
 | `POST /retract` | the operator, an org admin, or an ingest key for its own records | `{source_prefix \| source \| episode_id, except?, hold?}` |
 | `POST /acl` | admin key | `{source_prefix \| source \| episode_id, acl}` |
-| `POST /feedback` | a person who may read the fact | `{fact_id, signal: positive \| negative \| very_negative, reason?}` |
+| `POST /feedback` | a person who may read the fact | `{fact_id, signal: positive \| negative \| very_negative \| none, reason?, because?: not_for_me \| wrong \| outdated}`; `none` takes the vote back; `because` only against an advice note ([what it does](advice.md#how-notes-are-learned)) |
 | `POST /traces/feedback` | a person who may read the trace, or the ingest key that sent it | `{trace_id, span_id?, value, note?}` on a trace or one of its spans, `{conversation_id, service?, value, note?}` on a session; `withdraw: true` in place of `value` |
 | `POST /traces/sets` | a person who reads and writes this memory | `{op: "create", name}`, `{op: "add", set, trace_id, span_id?, expected? \| expected_label?, note?}`, `{op: "remove", set, trace_id, span_id?}` |
 | `POST /traces/queues` | a person who reads and writes this memory | `{op: "create", name, rule?}`, `{op: "add", queue, trace_id, span_id?, note?}`, `{op: "next", queue, days?}`, `{op: "done", queue, trace_id, span_id?}` |

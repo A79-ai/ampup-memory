@@ -9,10 +9,16 @@
 //! gave it; the reasons are kept for the memory's owners (the improvement loop), not shown in search, where
 //! anonymous text would reach every agent that hits the fact.
 //!
+//! A vote against an advice note (`advice:<key>`) also hides it from the person who gave it, and only from them
+//! ([`muted`]): they are the one person it is known not to help. `because` says for how long: `not_for_me` until they
+//! take the vote back (`signal: "none"`), `wrong` and `outdated` until the note is next written, which may have fixed
+//! it. One that says why waits for the org's admins ([`disputed`]), who keep the note, edit it or hold it; the votes
+//! themselves change nothing for anyone else, and never count as a run's outcome.
+//!
 //! Rows go to the scope's `feedback` table through the ledger. Each names the episodes the fact comes from, so
 //! erasing an episode erases the feedback on its facts, and forgetting a person erases the feedback they gave.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -31,6 +37,14 @@ const MAX_REASON: usize = 500;
 pub(crate) const MAX_PER_DAY: usize = 2_000;
 /// The signals, best to worst.
 pub const SIGNALS: [&str; 3] = ["positive", "negative", "very_negative"];
+/// The signal that takes the giver's vote back.
+pub const NO_VOTE: &str = "none";
+/// Why an advice note didn't help, in a word: it isn't how they work, it is wrong, or it was right once.
+pub const BECAUSE: [&str; 3] = ["not_for_me", "wrong", "outdated"];
+/// An admin's answer to the votes against an advice note ([`keep`]): its target is the note's after this, its signal
+/// [`KEPT`].
+const KEPT_MARK: &str = "kept:";
+const KEPT: &str = "kept";
 
 /// A caller's mistake, said back to them as is.
 #[derive(Debug)]
@@ -82,10 +96,24 @@ pub async fn give(
         return Err(refuse("fact_id is required".into()));
     }
     let signal = args["signal"].as_str().unwrap_or_default();
-    if !SIGNALS.contains(&signal) {
+    if !SIGNALS.contains(&signal) && signal != NO_VOTE {
         return Err(refuse(format!(
-            "signal is positive, negative or very_negative, not {signal:?}"
+            "signal is positive, negative, very_negative or none, not {signal:?}"
         )));
+    }
+    let because = args["because"].as_str().filter(|b| !b.is_empty());
+    if let Some(b) = because {
+        if !BECAUSE.contains(&b) {
+            return Err(refuse(format!(
+                "because is not_for_me, wrong or outdated, not {b:?}"
+            )));
+        }
+        if !fact_id.starts_with("advice:") || !against(signal) {
+            return Err(refuse(
+                "because says why advice didn't help: only with a negative signal on advice:<key>"
+                    .into(),
+            ));
+        }
     }
     let reason = args["reason"]
         .as_str()
@@ -116,7 +144,7 @@ pub async fn give(
         };
         let target = format!("advice:{doc}");
         store
-            .write_feedback(scope, who.user(), &target, signal, reason, &[id])
+            .write_feedback(scope, who.user(), &target, signal, reason, because, &[id])
             .await?;
         return Ok(target);
     }
@@ -144,6 +172,7 @@ pub async fn give(
                 &target,
                 signal,
                 reason,
+                None,
                 std::slice::from_ref(&skill.episode_id),
             )
             .await?;
@@ -163,6 +192,7 @@ pub async fn give(
             fact_id,
             signal,
             reason,
+            None,
             &fact
                 .source_episodes
                 .iter()
@@ -181,55 +211,296 @@ pub fn advice_doc(lesson: &str, owner: &str) -> String {
     }
 }
 
-/// The votes on advice notes (`advice:<document>` targets, [`advice_doc`]), each person's newest: for each target
-/// that has any, how many said it helped, how many said it didn't, and `me`'s own (`positive` or `negative`), if they
-/// gave one. Never who gave the others. The caller asks only of notes the reader may read.
-pub async fn advice_votes(
-    store: &Store,
-    scope: &Scope,
-    me: &str,
-    targets: &[String],
-) -> Result<HashMap<String, (usize, usize, Option<String>)>> {
-    if targets.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let rows = store.side_rows(&scope.namespace(), FEEDBACK).await?;
-    if rows.is_empty() {
-        return Ok(HashMap::new());
+/// Whether `signal` says it didn't help.
+fn against(signal: &str) -> bool {
+    matches!(signal, "negative" | "very_negative")
+}
+
+/// The advice notes' documents a vote of `who`'s hides from them: each note they voted against, unless they said it was
+/// `wrong` or `outdated` and it was written again since (`vis` has a newer version than the one the vote names).
+/// Read by everything that serves a person a note ([`crate::advice`], [`crate::sessions`]). Votes that can't be read
+/// hide nothing, and the log says so: the advice still answers.
+pub(crate) async fn muted(store: &Store, scope: &Scope, who: &Principal) -> HashSet<String> {
+    read_muted(store, scope, who).await.unwrap_or_else(|e| {
+        eprintln!("advice: the votes in {scope} can't be read, so none hides a note: {e:#}");
+        HashSet::new()
+    })
+}
+
+async fn read_muted(store: &Store, scope: &Scope, who: &Principal) -> Result<HashSet<String>> {
+    let me = crate::auth::norm_id(who.user());
+    let mine: Vec<AdviceVote> = advice_rows(store, scope)
+        .await?
+        .into_iter()
+        .filter(|v| v.giver == me && !v.target.starts_with(KEPT_MARK))
+        .collect();
+    if !mine.iter().any(|v| against(&v.signal)) {
+        return Ok(HashSet::new());
     }
     let vis = store.visibility(scope, MAIN).await?;
-    let wanted: std::collections::HashSet<&str> = targets.iter().map(String::as_str).collect();
-    let mut newest: BTreeMap<(String, String), (i64, String)> = BTreeMap::new();
+    Ok(newest(mine, &vis)
+        .into_values()
+        .filter(|v| hides(v, &vis, who))
+        .filter_map(|v| v.target.strip_prefix("advice:").map(String::from))
+        .collect())
+}
+
+/// Whether vote `v`, its giver's newest on its note, still hides the note from them.
+fn hides(v: &AdviceVote, vis: &crate::Vis, reader: &Principal) -> bool {
+    against(&v.signal) && !(v.ends_when_written() && v.written_since(vis, reader))
+}
+
+/// One row of the votes on an advice note, or an admin's answer to them.
+#[derive(Clone)]
+struct AdviceVote {
+    commit: String,
+    target: String,
+    /// As [`crate::auth::norm_id`] names them.
+    giver: String,
+    signal: String,
+    reason: Option<String>,
+    because: Option<String>,
+    /// The note's version it was given on.
+    version: String,
+    at: i64,
+}
+
+impl AdviceVote {
+    /// Whether the next version of the note ends it: it may have put right what was wrong.
+    fn ends_when_written(&self) -> bool {
+        matches!(self.because.as_deref(), Some("wrong" | "outdated"))
+    }
+
+    /// Whether the note has another version now than the one the vote was given on, as `reader` reads it.
+    fn written_since(&self, vis: &crate::Vis, reader: &Principal) -> bool {
+        let doc = self.target.strip_prefix("advice:").unwrap_or(&self.target);
+        vis.version_at(doc, reader, None)
+            .is_some_and(|(_, id)| id != self.version)
+    }
+}
+
+/// Every row about an advice note in `scope`'s feedback, committed or not.
+async fn advice_rows(store: &Store, scope: &Scope) -> Result<Vec<AdviceVote>> {
+    let rows = store.side_rows(&scope.namespace(), FEEDBACK).await?;
+    let mut out = vec![];
     for b in rows.iter() {
-        let (commit, fact, giver, signal) = (
+        let ids = crate::text(b, "fact_id").expect("fact_id");
+        if !(0..ids.len()).any(|i| about_advice(ids.value(i))) {
+            continue;
+        }
+        let (commit, fact, giver, signal, episodes) = (
             strings(b, "commit_id"),
             strings(b, "fact_id"),
             strings(b, "giver"),
             strings(b, "signal"),
+            strings(b, "episodes"),
+        );
+        let (reason, because) = (
+            optional_strings(b, "reason"),
+            optional_strings(b, "because"),
         );
         let at = timestamps(b, "recorded_at");
-        for i in 0..b.num_rows() {
-            if !wanted.contains(fact[i].as_str()) || !vis.committed.contains(&commit[i]) {
-                continue;
-            }
-            let t = at[i].unwrap_or_default();
-            let key = (fact[i].clone(), crate::auth::norm_id(&giver[i]));
-            if newest.get(&key).is_some_and(|(seen, _)| *seen >= t) {
-                continue;
-            }
-            newest.insert(key, (t, signal[i].clone()));
+        for i in (0..b.num_rows()).filter(|&i| about_advice(&fact[i])) {
+            out.push(AdviceVote {
+                commit: commit[i].clone(),
+                target: fact[i].clone(),
+                giver: crate::auth::norm_id(&giver[i]),
+                signal: signal[i].clone(),
+                reason: reason[i].clone(),
+                because: because[i].clone(),
+                version: episodes[i].clone(),
+                at: at[i].unwrap_or_default(),
+            });
         }
     }
-    let me = crate::auth::norm_id(me);
-    let mut out: HashMap<String, (usize, usize, Option<String>)> = HashMap::new();
-    for ((target, giver), (_, signal)) in newest {
-        let v = out.entry(target).or_default();
-        match signal.as_str() {
-            "positive" => v.0 += 1,
-            _ => v.1 += 1,
+    Ok(out)
+}
+
+fn about_advice(target: &str) -> bool {
+    target
+        .strip_prefix(KEPT_MARK)
+        .unwrap_or(target)
+        .starts_with("advice:")
+}
+
+/// Each person's newest of `votes` on each target, of those committed.
+fn newest(votes: Vec<AdviceVote>, vis: &crate::Vis) -> BTreeMap<(String, String), AdviceVote> {
+    let mut out: BTreeMap<(String, String), AdviceVote> = BTreeMap::new();
+    for v in votes {
+        if !vis.committed.contains(&v.commit) {
+            continue;
         }
-        if giver == me {
-            v.2 = Some(signal);
+        let key = (v.target.clone(), v.giver.clone());
+        if out.get(&key).is_none_or(|seen| seen.at < v.at) {
+            out.insert(key, v);
+        }
+    }
+    out
+}
+
+/// A team advice note people voted against and said why, as an admin decides it: how many, and what they said, newest
+/// first. Never who: people would stop saying.
+#[derive(Serialize)]
+pub struct Disputed {
+    /// The note's key (`category/situation`).
+    pub key: String,
+    /// How many people voted against it, of those who said why.
+    pub count: usize,
+    pub reasons: Vec<Objection>,
+    /// The newest vote's time (µs).
+    pub at: i64,
+}
+
+#[derive(Serialize)]
+pub struct Objection {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub because: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// The team's notes waiting for an admin ([`Disputed`]), the newest vote first. A vote waits while it stands (its giver
+/// didn't take it back, and the note wasn't written since where they said it was wrong or outdated) and no admin has
+/// answered it: kept the note ([`keep`]) after it. `who` is the admin, who reads the note as it is now; `decided` are
+/// the notes an admin's own edit or hold answered, by document, and when.
+pub async fn disputed(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    decided: &HashMap<String, i64>,
+) -> Result<Vec<Disputed>> {
+    let votes = advice_rows(store, scope).await?;
+    if !votes.iter().any(|v| against(&v.signal)) {
+        return Ok(vec![]);
+    }
+    let vis = store.visibility(scope, MAIN).await?;
+    let (answers, votes): (Vec<AdviceVote>, Vec<AdviceVote>) = newest(votes, &vis)
+        .into_values()
+        .partition(|v| v.target.starts_with(KEPT_MARK));
+    let mut answered: HashMap<String, i64> = decided.clone();
+    for a in answers {
+        let Some(doc) = a.target[KEPT_MARK.len()..].strip_prefix("advice:") else {
+            continue;
+        };
+        let at = answered.entry(doc.to_string()).or_default();
+        *at = (*at).max(a.at);
+    }
+    let prefix = crate::advice::Space::team().note("");
+    let mut by: BTreeMap<String, Vec<AdviceVote>> = BTreeMap::new();
+    for v in votes {
+        let Some((doc, key)) = v
+            .target
+            .strip_prefix("advice:")
+            .and_then(|doc| Some((doc, doc.strip_prefix(&prefix)?)))
+        else {
+            continue;
+        };
+        if (v.reason.is_none() && v.because.is_none())
+            || !hides(&v, &vis, who)
+            || vis.version_at(doc, who, None).is_none()
+            || answered.get(doc).is_some_and(|at| *at >= v.at)
+        {
+            continue;
+        }
+        by.entry(key.to_string()).or_default().push(v);
+    }
+    let mut out: Vec<Disputed> = by
+        .into_iter()
+        .map(|(key, mut votes)| {
+            votes.sort_by_key(|v| std::cmp::Reverse(v.at));
+            Disputed {
+                key,
+                count: votes.len(),
+                at: votes[0].at,
+                reasons: votes
+                    .into_iter()
+                    .map(|v| Objection {
+                        because: v.because,
+                        reason: v.reason,
+                    })
+                    .collect(),
+            }
+        })
+        .collect();
+    out.sort_by_key(|d| std::cmp::Reverse(d.at));
+    Ok(out)
+}
+
+/// An admin keeps the team's notes `keys` as they are, after the votes against them ([`disputed`]): the votes so far
+/// wait for no one. Each still hides the note from the person who gave it.
+pub async fn keep(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    keys: &std::collections::BTreeSet<String>,
+) -> Result<()> {
+    let vis = store.visibility(scope, MAIN).await?;
+    let mut targets = vec![];
+    for k in keys {
+        let doc = advice_doc(k, who.user());
+        let Some((_, id)) = vis.version_at(&doc, who, None) else {
+            return Err(Refused(format!("no advice {k} you can read in {scope}")).into());
+        };
+        targets.push((format!("{KEPT_MARK}advice:{doc}"), id.to_string()));
+    }
+    drop(vis);
+    for (target, id) in targets {
+        store
+            .write_feedback(scope, who.user(), &target, KEPT, None, None, &[id])
+            .await?;
+    }
+    Ok(())
+}
+
+/// The votes on an advice note as a reader sees them.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct AdviceVotes {
+    pub up: usize,
+    pub down: usize,
+    /// The reader's own signal, if they gave one.
+    pub mine: Option<String>,
+    /// Why their own says it didn't help, where they said.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub because: Option<String>,
+    /// Whether their vote hides the note from them now. A vote against it that no longer does was given on a version
+    /// written again since.
+    pub hidden: bool,
+}
+
+/// The votes on advice notes (`advice:<document>` targets, [`advice_doc`]), each person's newest: for each target
+/// that has any, how many said it helped, how many said it didn't, and `who`'s own, if they
+/// gave one. Never who gave the others. The caller asks only of notes the reader may read.
+pub async fn advice_votes(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    targets: &[String],
+) -> Result<HashMap<String, AdviceVotes>> {
+    if targets.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let wanted: HashSet<&str> = targets.iter().map(String::as_str).collect();
+    let mut votes = advice_rows(store, scope).await?;
+    votes.retain(|v| wanted.contains(v.target.as_str()));
+    if votes.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let vis = store.visibility(scope, MAIN).await?;
+    let me = crate::auth::norm_id(who.user());
+    let mut out: HashMap<String, AdviceVotes> = HashMap::new();
+    for v in newest(votes, &vis).into_values() {
+        if v.signal == NO_VOTE {
+            continue;
+        }
+        let of = out.entry(v.target.clone()).or_default();
+        match against(&v.signal) {
+            true => of.down += 1,
+            false => of.up += 1,
+        }
+        if v.giver == me {
+            of.hidden = hides(&v, &vis, who);
+            of.mine = Some(v.signal);
+            of.because = v.because;
         }
     }
     Ok(out)
@@ -310,6 +581,9 @@ pub async fn tallies(
     }
     let mut out: HashMap<String, (Tally, Vec<(i64, String)>)> = HashMap::new();
     for ((fact, _), (t, signal, reason, cited)) in newest {
+        if signal == NO_VOTE {
+            continue;
+        }
         // Shown only with the fact itself: to a reader who may read every episode it cites, and every one the vote
         // was given on (a vote names what it was read on: never shown beside something else of the same id).
         let readable = wanted[fact.as_str()]
@@ -390,11 +664,19 @@ pub(crate) async fn move_votes(
     }
     let mut moved = 0;
     for (key, (t, giver, signal, reason)) in on_from {
-        if on_to.get(&key).is_some_and(|(since, ..)| *since >= t) {
+        if signal == NO_VOTE || on_to.get(&key).is_some_and(|(since, ..)| *since >= t) {
             continue;
         }
         store
-            .write_feedback(scope, &giver, to, &signal, reason.as_deref(), episodes)
+            .write_feedback(
+                scope,
+                &giver,
+                to,
+                &signal,
+                reason.as_deref(),
+                None,
+                episodes,
+            )
             .await?;
         moved += 1;
     }
@@ -403,6 +685,7 @@ pub(crate) async fn move_votes(
 
 /// The feedback table's reads and writes on a [`Store`] (an inherent impl until the store moved to memstore-core).
 pub(crate) trait StoreFeedback {
+    #[allow(clippy::too_many_arguments)]
     async fn write_feedback(
         &self,
         scope: &Scope,
@@ -410,6 +693,7 @@ pub(crate) trait StoreFeedback {
         fact_id: &str,
         signal: &str,
         reason: Option<&str>,
+        because: Option<&str>,
         episodes: &[String],
     ) -> Result<()>;
     async fn feedback_rows_since(&self, scope: &Scope, giver: &str, since: i64) -> Result<usize>;
@@ -431,6 +715,7 @@ impl StoreFeedback for Store {
             .sum())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn write_feedback(
         &self,
         scope: &Scope,
@@ -438,6 +723,7 @@ impl StoreFeedback for Store {
         fact_id: &str,
         signal: &str,
         reason: Option<&str>,
+        because: Option<&str>,
         episodes: &[String],
     ) -> Result<()> {
         self.ensure_scope(scope).await?;
@@ -458,6 +744,10 @@ impl StoreFeedback for Store {
                 (
                     "reason",
                     Arc::new(StringArray::from(vec![reason.map(String::from)])),
+                ),
+                (
+                    "because",
+                    Arc::new(StringArray::from(vec![because.map(String::from)])),
                 ),
                 ("episodes", one(&episodes.join(","))),
                 ("recorded_at", ts([Some(now_micros())].into_iter())),
