@@ -12016,6 +12016,111 @@ async fn a_failed_saves_other_append_leaves_no_text_behind() {
     assert_eq!(left, Vec::<PathBuf>::new(), "its text");
 }
 
+/// Where the ledger may be updated only so often, one update carries every group of saves that waits for it. A save whose
+/// person is forgotten while it waits isn't carried: it is refused, and its text is in no file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_save_waiting_for_the_ledger_is_refused_once_its_person_is_forgotten() {
+    use memstore::forgets::Begun;
+    if !crate::own_process(
+        "offboarding::a_save_waiting_for_the_ledger_is_refused_once_its_person_is_forgotten",
+    ) {
+        return;
+    }
+    // SAFETY: this test runs in a process of its own (`own_process`), before any store.
+    unsafe { std::env::set_var("AMPUP_MEMORY_TEST", "table_updates_per_10s=1000") };
+    let dir = tempfile::tempdir().unwrap();
+    let plain = crate::local_store(dir.path()).await;
+    let op = memstore::people::directory::Actor {
+        user: "op".into(),
+        superuser: true,
+        ..Default::default()
+    };
+    let (acme, other) = (Scope::org("acme").unwrap(), Scope::org("other").unwrap());
+    for org in ["acme", "other"] {
+        let made = json!({"op": "create_org", "org": org, "admin": "alice@acme.com"});
+        memstore::people::directory::apply(&plain, &op, &serde_json::from_value(made).unwrap())
+            .await
+            .unwrap();
+        plain.ensure_scope(&Scope::org(org).unwrap()).await.unwrap();
+    }
+    let served = DemoteMidForget::on(plain.catalog());
+    let store = Store::new(served.clone());
+    let note = |said: &str| Episode::new("note:feed", said.as_bytes(), &["*"]);
+    for scope in [&acme, &other] {
+        store
+            .commit(scope, "test", &[note("warm")], &[])
+            .await
+            .unwrap();
+    }
+    let save = |scope: &Scope, said: &str| {
+        let (store, scope, note) = (store.clone(), scope.clone(), note(said));
+        tokio::spawn(async move { store.commit(&scope, "test", &[note], &[]).await })
+    };
+    // The next update of a table waits, once it is reached.
+    let hold = |ns: String, table: &'static str| {
+        let (reached, at) = tokio::sync::oneshot::channel();
+        let (go, told) = tokio::sync::oneshot::channel();
+        let ns = NamespaceIdent::new(ns);
+        *served.late.lock().unwrap() = Some((
+            table,
+            1,
+            Held {
+                ns,
+                reached,
+                go: told,
+            },
+        ));
+        (at, go)
+    };
+    let ledger = || hold(memstore::SYSTEM_NS.into(), memstore::LEDGER);
+
+    // The two saved together, one of them slow: it has a group of its own from then on.
+    let (at, go_on) = ledger();
+    let first = save(&other, "first");
+    at.await.unwrap();
+    let (_, slow) = hold(acme.namespace(), memstore::EPISODES);
+    let (late, beside) = (save(&acme, "slow"), save(&other, "beside"));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    go_on.send(()).unwrap();
+    first.await.unwrap().unwrap();
+    beside.await.unwrap().unwrap();
+
+    // Its person's save goes with that one, and is ready while another's update of the ledger is under way.
+    let began = store.directory_loaded_after(None).await.unwrap().last_at;
+    let (at, go_on) = ledger();
+    let under_way = save(&other, "under way");
+    at.await.unwrap();
+    let (feed, scope) = (store.clone(), acme.clone());
+    let theirs = tokio::spawn(memstore::log_org::since(
+        Some(Begun::At(began)),
+        async move {
+            let source = "mcp:remember_memory:bea@acme.com:notes";
+            let note = Episode::new(source, b"xqwaits", &["*"]);
+            feed.commit(&scope, "bea@acme.com", &[note], &[]).await
+        },
+    ));
+    slow.send(()).unwrap();
+    let written = async {
+        while files_with(dir.path(), "xqwaits").is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Its rows, and its plan for the ledger.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    };
+    tokio::time::timeout(Duration::from_secs(20), written)
+        .await
+        .expect("not written yet");
+    memstore::offboard::forget_user(&plain, &op, "bea@acme.com", Some("acme"))
+        .await
+        .unwrap();
+    go_on.send(()).unwrap();
+    under_way.await.unwrap().unwrap();
+    late.await.unwrap().unwrap();
+    let why = theirs.await.unwrap().unwrap_err().to_string();
+    assert!(why.contains("nothing was saved"), "{why}");
+    assert_eq!(files_with(dir.path(), "xqwaits"), Vec::<PathBuf>::new());
+}
+
 /// A server stops while it takes a save refused for a forgotten person out of storage, before either table's rows went:
 /// the same person's forget, run again, leaves neither the text nor a fact of it in any file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -611,6 +611,30 @@ pub async fn append_turn(
     .await
 }
 
+/// Whether this process may send the ledger only so many updates a window.
+pub(crate) fn ledger_is_rated() -> bool {
+    *UPDATES_PER_WINDOW > 0
+}
+
+/// Waits until the ledger may take an update, without taking the turn ([`pace_update`] does, as it is sent), so what the
+/// update holds is worked out then. Answers whether it waited.
+pub(crate) async fn room_at_ledger() -> bool {
+    let mut waited = false;
+    loop {
+        let now = Instant::now();
+        let until = {
+            let mut all = UPDATES.lock().unwrap();
+            let u = all.entry(ledger()).or_default();
+            u.full_until(now, *UPDATES_PER_WINDOW, false)
+        };
+        let Some(free) = until else {
+            return waited;
+        };
+        waited = true;
+        tokio::time::sleep(free - now).await;
+    }
+}
+
 /// Wait until `table` may take another update: past any hold a refusal set, and within the rate. The turn is taken
 /// (the update counted) when this returns true; false says that none came up in the time an append has ([`appending`]).
 async fn pace_update(table: &TableIdent) -> bool {

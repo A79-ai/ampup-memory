@@ -15682,9 +15682,8 @@ async fn a_branch_follows_main_in_whichever_order_its_tables_are_read() {
     assert!(found.is_empty(), "{found:#?}");
 }
 
-/// Commits queued together are written as one batch. Where one memory's part fails, its sender hears why, and the sender
-/// of another's hears only that nothing of its own was saved: also where one's name begins the other's, and where one
-/// is a person's.
+/// Commits queued together are written as one batch. Where one memory's part fails, its sender hears why, and another's
+/// is saved and its sender hears nothing of it: also where one's name begins the other's, and where one is a person's.
 #[tokio::test]
 async fn a_sender_hears_only_of_its_own_part_of_a_batch() {
     let org = |o: &str| Scope::org(o).unwrap();
@@ -15722,10 +15721,11 @@ async fn a_sender_hears_only_of_its_own_part_of_a_batch() {
         );
         let failed = format!("{:#}", b.expect_err("saved to a memory that is gone"));
         assert!(failed.contains(&gone.namespace()), "its own: {failed}");
-        for heard in [a, c].into_iter().filter_map(Result::err) {
-            let heard = format!("{heard:#}");
-            assert!(!heard.contains("memory_"), "{here} heard: {heard}");
-            assert!(heard.starts_with("nothing was saved"), "{heard}");
+        // The others' saves don't fail with it.
+        for (saved, sent) in [(a, &one), (c, &three)] {
+            saved.unwrap_or_else(|e| panic!("{here} heard: {e:#}"));
+            let there = store.current_episodes(&here).await.unwrap();
+            assert!(there.contains_key(&sent[0].episode_id), "{here}: not saved");
         }
     }
 }

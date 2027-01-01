@@ -7432,6 +7432,12 @@ struct PendingCommit {
     fence: Option<Fence>,
     /// The turns it is made under ([`writer::Turn`]), each held until it ends.
     under: Vec<writer::Commit>,
+    /// Set apart ([`Store::set_apart`]): the ids of its tries before, whose rows may be in the tables, and the memory those
+    /// went to ([`WRITTEN_TO`]).
+    tried: Vec<String>,
+    memory: Option<uuid::Uuid>,
+    /// Those of the group it is in, for the background loop that waits for it: its own memory's once it is set apart.
+    signs: Arc<Mutex<loops::Signs>>,
     /// When it joined the queue: a slow batch's line says how long its commits waited for their turn.
     queued_at: Instant,
     /// The request it is for, if any: its slow line says when the leader began its batch and appended its rows.
@@ -7501,7 +7507,7 @@ fn own_words(e: &str, to: &Scope, batch: &[PendingCommit]) -> String {
 }
 
 /// Why a commit was left out of its batch.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Out {
     /// A delete of its source took it, or its [`Check`] refused it, or one more of its episodes than it did before.
     Taken,
@@ -7511,12 +7517,61 @@ enum Out {
     Changed,
     /// A person's forget refuses it, for this reason ([`forgets`]).
     Refused(&'static str),
+    /// What its batch did for its memory alone failed, with this error: its rows, or a check of them. All of that memory's
+    /// commits of the batch are left out with it, and no other's.
+    Failed(Arc<str>),
+    /// What its batch did for its memory wasn't done while the others waited for it: slow, not wrong. It is made again
+    /// apart ([`Store::set_apart`]).
+    Slow,
+}
+
+impl Out {
+    fn failed(e: &anyhow::Error) -> Out {
+        Out::Failed(format!("{e:#}").into())
+    }
+
+    /// Left out for what became of its memory's part, not for what it is itself.
+    fn with_its_memory(out: Option<&Out>) -> bool {
+        matches!(out, Some(Out::Failed(_) | Out::Slow))
+    }
+}
+
+/// How long the memories of a batch whose rows are written wait for one that isn't done, from when the last was: well past
+/// the slowest append. That one is made again apart ([`Store::set_apart`]), where it takes as long as it takes. A batch all
+/// of one memory waits for it so too.
+const ROWS_WAIT: Duration = Duration::from_secs(10);
+
+/// [`ROWS_WAIT`] where every other memory's rows failed, from when the last did: only those that hear so wait.
+const FAILED_WAIT: Duration = Duration::from_secs(30);
+
+/// How long a batch waits for one memory's checks, before it is made again apart. Half as long for the next one, and so
+/// on: twice this in all, however many are slow.
+const CHECK_WAIT: Duration = Duration::from_secs(10);
+
+/// `check`, one memory's, for at most `wait` where the batch holds others: None if it isn't done by then, and the next
+/// one gets half of that.
+async fn within<T>(
+    wait: &mut Option<Duration>,
+    check: impl Future<Output = Result<T>>,
+) -> Result<Option<T>> {
+    let Some(most) = wait else {
+        return check.await.map(Some);
+    };
+    match tokio::time::timeout(*most, check).await {
+        Ok(checked) => checked.map(Some),
+        Err(_) => {
+            *most /= 2;
+            Ok(None)
+        }
+    }
 }
 
 /// A batch's commits that come with a [`Check`], by namespace.
 #[derive(Default)]
 struct Checks<'a> {
     scopes: BTreeMap<String, ScopeChecks<'a>>,
+    /// How long the ledger's step took for the memories' own reads and checks, not for the ledger.
+    took: Duration,
 }
 
 struct ScopeChecks<'a> {
@@ -7572,6 +7627,86 @@ struct Group {
     leading: bool,
     /// Of the leader's commits, for the background loops that wait for them.
     signs: loops::Signs,
+    /// By namespace: the group of a memory too slow for its batch, whose commits wait for no other's and hold none up
+    /// ([`Store::set_apart`]). There until none of them is left, and it is no longer slow ([`STAYS_APART`]).
+    apart: HashMap<String, Arc<Mutex<Group>>>,
+    /// Of a memory's own group: when it was last slow, rather than only having to be made again.
+    slow: Option<Instant>,
+}
+
+/// How long a memory that was slow keeps a group of its own with nothing queued: its next save, likely slow too, would
+/// hold the others up all over. A save of its own that isn't slow ends it at once.
+static STAYS_APART: std::sync::LazyLock<Duration> = std::sync::LazyLock::new(|| {
+    Duration::from_millis(crate::settings::fixed("stays_apart_ms", 300_000))
+});
+
+/// How many slow memories set apart are written at once, the rest waiting their turn: with the storage slow for all of
+/// them, each reads its tables again. As many again of those only made again, which never wait for the slow ones.
+const APART_AT_ONCE: usize = 4;
+static SLOW_APART: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(APART_AT_ONCE);
+static AGAIN_APART: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(APART_AT_ONCE);
+
+impl Group {
+    /// Whether what was just queued needs a leader.
+    fn lead(&mut self) -> bool {
+        !std::mem::replace(&mut self.leading, true)
+    }
+
+    /// Forgets the memories that were slow [`STAYS_APART`] ago, with none of their commits left.
+    fn forget_slow(&mut self) {
+        self.apart.retain(|_, own| {
+            let own = own.lock().unwrap();
+            own.leading || own.slow.is_some_and(|at| at.elapsed() < *STAYS_APART)
+        });
+    }
+
+    /// The next batch, or None as its leader stops: a newer one may own the queue from then on.
+    fn next(&mut self) -> Option<Vec<PendingCommit>> {
+        if self.queue.is_empty() {
+            self.leading = false;
+            return None;
+        }
+        Some(std::mem::take(&mut self.queue))
+    }
+}
+
+/// The groups whose rows for the ledger are planned and checked, waiting for its next update, which one of them sends for
+/// all ([`Store::carried_to_ledger`]). By themselves each would plan on the ledger as it was before its wait for the
+/// update rate, and lose to whichever went first.
+#[derive(Default)]
+struct LedgerLine {
+    ready: Mutex<Vec<Ready>>,
+    /// Held by the one that sends it. No memory's own reads or checks are made meanwhile.
+    turn: tokio::sync::Mutex<()>,
+}
+
+/// A group's rows for the ledger, and what they were worked out from.
+struct Ready {
+    /// The ledger they were planned on.
+    snap: Snapshot,
+    columns: Vec<(&'static str, ArrayRef)>,
+    on: Vec<PlannedOn>,
+    /// Its commits to main, with their namespaces.
+    to_main: Vec<(String, String)>,
+    heard: tokio::sync::oneshot::Sender<Carried>,
+}
+
+/// What a group's plan rests on of one memory: with these the same, a plan made now would be the same.
+struct PlannedOn {
+    ns: String,
+    org: Option<String>,
+    /// Its ledger's ([`Ledger::fingerprint`]).
+    print: [u8; 32],
+    /// Its org's newest forget ([`Store::newest_mark`]).
+    mark: Option<i64>,
+}
+
+#[derive(Clone)]
+enum Carried {
+    Landed,
+    /// Not in the ledger, as after a lost race: to be planned again.
+    Again,
+    Failed(String),
 }
 
 /// Where a group commit's time went ([`Store::commit_batch`]): the tables' appends (all, then the slowest scope's
@@ -7581,6 +7716,8 @@ struct CommitTimes {
     appends: Duration,
     tables: [Duration; 4],
     ledger: Duration,
+    /// Of `ledger`, what the memories' own checks took.
+    checks: Duration,
 }
 
 impl CommitTimes {
@@ -7754,6 +7891,7 @@ pub struct Store {
     /// another passage index ([`search::passages`]).
     chunking: (usize, usize),
     /// Shared by this store's clones: one group commit per store, whichever clone writes.
+    ledger_line: Arc<LedgerLine>,
     group: Arc<Mutex<Group>>,
     /// Shared by this store's clones too.
     appends: Appends,
@@ -7902,6 +8040,7 @@ impl Store {
             index_base: search::default_index_base(),
             chunking: search::passages::default_chunking(),
             group: Arc::default(),
+            ledger_line: Arc::default(),
             appends: Arc::default(),
             dir: Arc::default(),
             fence: None,
@@ -7935,7 +8074,13 @@ impl Store {
     /// Wait until no group commit is in flight on this store's group (the caller bounds the wait): a server
     /// stopping its background writing lets what is already being written land before it hands over.
     pub async fn commits_settled(&self) {
-        while self.group.lock().unwrap().leading || self.appends.lock().unwrap().0 > 0 {
+        let writing = || {
+            let g = self.group.lock().unwrap();
+            g.leading
+                || g.apart.values().any(|a| a.lock().unwrap().leading)
+                || self.appends.lock().unwrap().0 > 0
+        };
+        while writing() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
@@ -10513,12 +10658,14 @@ impl Store {
         // one ledger append. The first caller in leads, committing whatever is queued (its own
         // request included) until the queue is empty; everyone gets their own commit id.
         let (done, wait) = tokio::sync::oneshot::channel();
+        let signs: Arc<Mutex<loops::Signs>> = Arc::default();
         // A turn let go meanwhile takes no more: refused as by its fence, before anything is written.
         let under: Option<Vec<_>> = self.turns.iter().map(|t| t.begin()).collect();
         let under = under.ok_or(Fenced)?;
-        let (lead, signs) = {
-            let mut g = self.group.lock().unwrap();
-            g.queue.push(PendingCommit {
+        let lead = {
+            let mut all = self.group.lock().unwrap();
+            *signs.lock().unwrap() = all.signs.clone();
+            let commit = PendingCommit {
                 scope: scope.clone(),
                 branch: branch.to_string(),
                 actor: actor.to_string(),
@@ -10542,19 +10689,31 @@ impl Store {
                     .and_then(|a| Some(a.landing.as_ref()?.writing())),
                 arrived,
                 began: self.place(),
-            });
-            (!std::mem::replace(&mut g.leading, true), g.signs.clone())
+                tried: vec![],
+                memory: None,
+                signs: signs.clone(),
+            };
+            let ns = scope.namespace();
+            all.forget_slow();
+            let apart = all.apart.get(&ns).cloned();
+            let lead = match &apart {
+                Some(own) => {
+                    let mut own = own.lock().unwrap();
+                    *commit.signs.lock().unwrap() = own.signs.clone();
+                    own.queue.push(commit);
+                    own.lead()
+                }
+                None => {
+                    all.queue.push(commit);
+                    all.lead()
+                }
+            };
+            lead.then(|| apart.map(|own| (ns, own)))
         };
-        if lead {
-            // In a task of its own: the commits it takes on must land even if this caller goes away. Unfenced:
-            // it writes other callers' commits too, each checked against its own fence.
-            let mut store = self.clone();
-            store.fence = None;
-            let signs = signs.clone();
-            tokio::spawn(async move { signs.of(store.lead_commits()).await });
+        if let Some(apart) = lead {
+            self.start_leading(apart);
         }
-        let committed = signs
-            .heard(wait)
+        let committed = loops::heard(&signs, wait)
             .await
             .map_err(|_| anyhow::anyhow!("the group-commit leader stopped"))
             .inspect(|_| crate::phases::mark("commit: landed"))?
@@ -11004,26 +11163,91 @@ impl Store {
         .map_err(crate::crash::stopped)?)
     }
 
-    /// Commit whatever is queued, batch after batch, until the queue is empty.
-    async fn lead_commits(&self) {
+    /// Leads the commits queued ([`Store::lead_commits`]), or those of the memory `apart`, in a task of its own: the
+    /// commits it takes on must land even if this caller goes away. Unfenced: it writes other callers' commits too, each
+    /// checked against its own fence.
+    fn start_leading(&self, apart: Option<(String, Arc<Mutex<Group>>)>) {
+        let mut store = self.clone();
+        store.fence = None;
+        let signs = match &apart {
+            Some((_, own)) => own.lock().unwrap().signs.clone(),
+            None => self.group.lock().unwrap().signs.clone(),
+        };
+        tokio::spawn(async move { signs.of(store.lead_commits(apart)).await });
+    }
+
+    /// Queues `commits` of `ns`, too `slow` for the batch they were in or to be made again without holding it up, in a
+    /// group of that memory's own, with whatever else of it is queued. Its later commits join them there until none is
+    /// left and it is no longer slow. Slow alone, a memory is never refused, and no other's commits wait for it.
+    fn set_apart(&self, ns: String, mut commits: Vec<PendingCommit>, slow: bool) {
+        let mut all = self.group.lock().unwrap();
+        let queued = std::mem::take(&mut all.queue).into_iter();
+        let (its, others) = queued.partition(|p| p.scope.namespace() == ns);
+        all.queue = others;
+        commits.extend::<Vec<_>>(its);
+        let own = all.apart.entry(ns.clone()).or_default().clone();
+        let lead = {
+            let mut own = own.lock().unwrap();
+            for p in &commits {
+                *p.signs.lock().unwrap() = own.signs.clone();
+            }
+            own.queue.splice(0..0, commits);
+            if slow {
+                own.slow = Some(Instant::now());
+            }
+            own.lead()
+        };
+        drop(all);
+        if lead {
+            self.start_leading(Some((ns, own)));
+        }
+    }
+
+    /// Commit whatever is queued, batch after batch, until the queue is empty: the store's, or that of a memory set
+    /// `apart` ([`Store::set_apart`]).
+    async fn lead_commits(&self, apart: Option<(String, Arc<Mutex<Group>>)>) {
+        let group = match &apart {
+            Some((_, own)) => own.clone(),
+            None => self.group.clone(),
+        };
         // Listed while it leads, so a stall or a memory jump it causes names it ([`running`]).
         let running = running::running("group commit");
         // Heavy background work waits while it leads ([`priority::heavy_turn`]).
         let _committing = priority::Committing::begin();
         let mut guard = LeaderGuard {
-            group: self.group.clone(),
+            group: group.clone(),
             armed: true,
         };
         loop {
-            let batch = {
-                let mut g = self.group.lock().unwrap();
-                if g.queue.is_empty() {
-                    g.leading = false;
-                    // Stopped, not failed: a newer leader may already own the queue.
-                    guard.armed = false;
-                    break;
-                }
-                std::mem::take(&mut g.queue)
+            let mut _place = None;
+            if let Some((ns, own)) = &apart {
+                let (first, slow) = {
+                    // The store's group is held as this one ends: none joins it any more.
+                    let mut all = self.group.lock().unwrap();
+                    let mut own = own.lock().unwrap();
+                    if own.queue.is_empty() {
+                        own.leading = false;
+                        if own.slow.is_none() {
+                            all.apart.remove(ns);
+                        }
+                        guard.armed = false;
+                        break;
+                    }
+                    let first = own.queue.iter().flat_map(|p| p.tried.clone());
+                    (first.collect::<Vec<_>>(), own.slow.is_some())
+                };
+                // Nothing of the first try lands once the next one has begun. No place is held for it.
+                let first: Vec<&str> = first.iter().map(String::as_str).collect();
+                self.appends_ended(&first).await;
+                // Before its batch is taken: what comes while it waits goes with it.
+                let places = if slow { &SLOW_APART } else { &AGAIN_APART };
+                _place = places.acquire().await.ok();
+            }
+            let batch = group.lock().unwrap().next();
+            let Some(batch) = batch else {
+                // Stopped, not failed.
+                guard.armed = false;
+                break;
             };
             // A bulk write whose caller went away while it waited (an ingest whose client disconnected) is dropped
             // before it starts, with what it holds: its sender heard nothing, so sends it again, and an episode's id is
@@ -11065,7 +11289,7 @@ impl Store {
             let (batch, next): (Vec<_>, Vec<_>) = batch
                 .into_iter()
                 .partition(|p| p.check().is_none() || !forgets.contains(&p.scope.namespace()));
-            self.group.lock().unwrap().queue.splice(0..0, next);
+            group.lock().unwrap().queue.splice(0..0, next);
             // Its loads count as its callers' (a request's when any of them is one), and never wait out the pacing
             // or a pause meant for background loops: every commit queued meanwhile waits on this one.
             let caller = match batch.iter().any(|p| p.request) {
@@ -11087,107 +11311,151 @@ impl Store {
                 .unwrap_or_default();
             let mut took = CommitTimes::default();
             let started = Instant::now();
-            let result =
-                crate::loads::committing(caller, self.commit_batch(&batch, &ids, &mut took))
-                    .await
-                    .map_err(|e| format!("{e:#}"));
-            took.say(&batch, waited, started.elapsed(), result.is_ok());
-            took.observe(result.is_ok());
-            // An owner's refusal is one commit's, not its batch's: the others (another org's write, say) are
-            // committed again one at a time, and only what the owner holds is refused. The same for a save to send
-            // again. Each under a new id: the refused attempt's rows are in the tables under the old ones, which no
-            // ledger row names. So one that may have landed is made again too, though alone in its batch: whatever
-            // landed of it is read by no one. Not one whose ledger row may have landed: made again, it could be there
-            // twice.
-            let mut ids = ids;
+            let (out, result) =
+                crate::loads::committing(caller, self.commit_batch(&batch, &ids, &mut took)).await;
+            let result = result.map_err(|e| format!("{e:#}"));
+            let landed = result.is_ok() && !ids.iter().all(|id| Out::with_its_memory(out.get(id)));
+            took.say(&batch, waited, started.elapsed(), landed);
+            took.observe(landed);
+            if let Some((_, own)) = &apart {
+                // Not for how long it waited for its turn at the ledger, which is everyone's.
+                let slow = took.appends + took.checks >= SLOW_COMMIT;
+                own.lock().unwrap().slow = slow.then(Instant::now);
+            }
+            // What failed for one memory alone is heard by its own commits. The others' share the one append to the ledger,
+            // and fail together where that does.
+            // An owner's refusal is one commit's, not its batch's: the others are committed again, one at a time, and
+            // only what the owner holds is refused. The same for a save to send again, among its memory's commits. Each
+            // under a new id: the refused attempt's rows are in the tables under the old ones, which no ledger row names.
+            // So one that may have landed is made again too, though alone in its batch: whatever landed of it is read by
+            // no one. Not one whose ledger row may have landed: made again, it could be there twice.
             // One whose source was deleted since it arrived is left out of the ledger, as is one a check or a forget
             // refused, a check couldn't be made of or whose episodes were changed since it read them, and the others
             // land.
-            let hear = |id: &String, out: &HashMap<String, Out>| match out.get(id) {
+            let hear = |p: &PendingCommit, id: &String, out: &HashMap<String, Out>| match out
+                .get(id)
+            {
                 Some(Out::Taken) => Err(DeletedSince.to_string()),
                 Some(Out::NotChecked) => Err(NotChecked.to_string()),
                 Some(Out::Changed) => Err(ChangedSince.to_string()),
                 Some(Out::Refused(why)) => Err(why.to_string()),
+                Some(Out::Failed(why)) => Err(own_words(why, &p.scope, std::slice::from_ref(p))),
+                // Not of a memory alone in its batch, and the others are set apart below.
+                Some(Out::Slow) => Err(retry::NOT_SAVED.to_string()),
                 None => Ok(()),
             };
-            let first = ids.clone();
-            let results: Vec<std::result::Result<(), String>> = match &result {
-                Err(e)
-                    if e.contains(retry::OUTCOME_UNKNOWN)
-                        || batch.len() > 1
-                            && !e.contains(retry::MAY_BE_SAVED)
-                            && !e.contains(retry::NOT_SAVED)
-                            && (governance::OwnerApprovalRequired::is_message(e)
-                                || retry::says_send_again(e).is_some()) =>
-                {
-                    let mut each = Vec::with_capacity(batch.len());
-                    // Memory whose files are gone ([`retry::FILES_GONE`]): found so once, not by each of its commits.
-                    let mut files_gone = HashSet::new();
-                    for (p, id) in batch.iter().zip(ids.iter_mut()) {
-                        if files_gone.contains(&p.scope.namespace()) {
-                            each.push(Err(retry::FILES_GONE.to_string()));
-                            continue;
-                        }
-                        // Allowed in the memory that was deleted: only its sender can send it to the new one.
-                        if made_again_since(&p.scope.namespace(), started) {
-                            each.push(Err(retry::MADE_AGAIN.to_string()));
-                            continue;
-                        }
-                        *id = p.new_id();
-                        each.push(
-                            crate::loads::committing(
-                                caller,
-                                self.commit_batch(
-                                    std::slice::from_ref(p),
-                                    std::slice::from_ref(id),
-                                    &mut CommitTimes::default(),
-                                ),
-                            )
-                            .await
-                            .map_err(|e| format!("{e:#}"))
-                            .and_then(|out| hear(id, &out)),
-                        );
-                        if let Some(Err(e)) = each.last()
-                            && e.contains(retry::FILES_GONE)
-                        {
-                            files_gone.insert(p.scope.namespace());
-                        }
-                    }
-                    each
+            // How many of a memory's commits failed with it, and how many the batch's own failure is of.
+            let mut failed_in: HashMap<String, usize> = HashMap::new();
+            for (p, id) in batch.iter().zip(&ids) {
+                if Out::with_its_memory(out.get(id)) {
+                    *failed_in.entry(p.scope.namespace()).or_default() += 1;
                 }
-                Ok(out) => ids.iter().map(|id| hear(id, out)).collect(),
-                Err(e) => batch
-                    .iter()
-                    .map(|p| Err(own_words(e, &p.scope, &batch)))
-                    .collect(),
-            };
-            // A commit refused for its own content (it needs owner approval: extraction then holds it for the
-            // owners), or because its source was deleted since it arrived, it couldn't be checked or what it changes was
-            // changed first, isn't the store failing to commit: it isn't counted as a failure.
-            let failed = results
-                .iter()
-                .filter(|r| {
-                    r.as_ref().is_err_and(|e| {
-                        !governance::OwnerApprovalRequired::is_message(e)
-                            && *e != DeletedSince.to_string()
-                            && !forgets::is_refusal(e)
-                            && *e != NotChecked.to_string()
-                            && *e != ChangedSince.to_string()
-                    })
-                })
-                .count();
-            if failed > 0 {
-                crate::metrics::STORE_COMMIT_FAILURES.inc_by(failed as u64);
             }
+            let shared = batch.len() - failed_in.values().sum::<usize>();
+            let again = |e: &str, of: usize| {
+                e.contains(retry::OUTCOME_UNKNOWN)
+                    || of > 1
+                        && !e.contains(retry::MAY_BE_SAVED)
+                        && !e.contains(retry::NOT_SAVED)
+                        && (governance::OwnerApprovalRequired::is_message(e)
+                            || retry::says_send_again(e).is_some())
+            };
+            // None for one that is made again.
+            let results: Vec<Option<std::result::Result<(), String>>> = batch
+                .iter()
+                .zip(&ids)
+                .map(|(p, id)| match (out.get(id), &result) {
+                    (Some(Out::Slow), _) => None,
+                    (Some(Out::Failed(e)), _) => {
+                        let of = failed_in[&p.scope.namespace()];
+                        (!again(e, of)).then(|| hear(p, id, &out))
+                    }
+                    (_, Err(e)) => (!again(e, shared)).then(|| Err(own_words(e, &p.scope, &batch))),
+                    (_, Ok(())) => Some(hear(p, id, &out)),
+                })
+                .collect();
+            // Those made again go on apart where the batch holds other memories, each memory's by themselves: no other waits
+            // for them, nor does the next batch. Not in a memory made again since, which is another's.
+            let several = batch
+                .iter()
+                .any(|p| p.scope.namespace() != batch[0].scope.namespace());
+            let wrote_to = |id: &String| WRITTEN_TO.lock().unwrap().remove(id);
+            let mut again: BTreeMap<String, (Vec<PendingCommit>, bool)> = BTreeMap::new();
+            let mut heard = vec![];
+            for ((mut p, id), result) in batch.into_iter().zip(ids).zip(results) {
+                p.memory = p.memory.or(wrote_to(&id));
+                let ns = p.scope.namespace();
+                match result {
+                    None if several && made_again_since(&ns, started) => {
+                        heard.push((p, id, Some(Err(retry::MADE_AGAIN.to_string()))));
+                    }
+                    None if several => {
+                        // Slow before it was known which memory that is: as this server holds it now.
+                        p.memory = p.memory.or_else(|| self.memory_of(&ns));
+                        let of = again.entry(ns).or_default();
+                        of.1 |= matches!(out.get(&id), Some(Out::Slow));
+                        p.tried.push(id);
+                        of.0.push(p);
+                    }
+                    result => heard.push((p, id, result)),
+                }
+            }
+            for (ns, (commits, slow)) in again {
+                self.set_apart(ns, commits, slow);
+            }
+            // Memory whose files are gone ([`retry::FILES_GONE`]): found so once, not by each of its commits.
+            let mut files_gone = HashSet::new();
             let mut refused: HashMap<String, Vec<_>> = HashMap::new();
-            for (((mut p, id), result), first) in batch.into_iter().zip(ids).zip(results).zip(first)
-            {
+            // Those made again are heard last: no other waits for them.
+            heard.sort_by_key(|(_, _, result)| result.is_none());
+            for (mut p, first, result) in heard {
+                let mut id = first.clone();
+                let ns = p.scope.namespace();
+                let result = match result {
+                    Some(result) => result,
+                    None if files_gone.contains(&ns) => Err(retry::FILES_GONE.to_string()),
+                    // Allowed in the memory that was deleted: only its sender can send it to the new one.
+                    None if made_again_since(&ns, started) => Err(retry::MADE_AGAIN.to_string()),
+                    None => {
+                        id = p.new_id();
+                        let mut took = CommitTimes::default();
+                        let one = self.commit_batch(
+                            std::slice::from_ref(&p),
+                            std::slice::from_ref(&id),
+                            &mut took,
+                        );
+                        let (out, r) = crate::loads::committing(caller, one).await;
+                        wrote_to(&id);
+                        r.map_err(|e| format!("{e:#}"))
+                            .and_then(|()| hear(&p, &id, &out))
+                    }
+                };
+                if let Err(e) = &result
+                    && e.contains(retry::FILES_GONE)
+                {
+                    files_gone.insert(ns);
+                }
+                // A commit refused for its own content (it needs owner approval: extraction then holds it for the
+                // owners), or because its source was deleted since it arrived, it couldn't be checked or what it changes was
+                // changed first, isn't the store failing to commit: it isn't counted as a failure.
+                if result.as_ref().is_err_and(|e| {
+                    !governance::OwnerApprovalRequired::is_message(e)
+                        && *e != DeletedSince.to_string()
+                        && !forgets::is_refusal(e)
+                        && *e != NotChecked.to_string()
+                        && *e != ChangedSince.to_string()
+                }) {
+                    crate::metrics::STORE_COMMIT_FAILURES.inc();
+                }
                 // Refused for a forget: what it wrote goes before its caller hears, and holds no other commit up.
                 if let Err(why) = &result
                     && forgets::is_refusal(why)
                 {
                     let all = refused.entry(p.scope.namespace()).or_default();
-                    all.push((p, why.clone(), [first, id]));
+                    // Every try's rows are taken back.
+                    let mut ids = std::mem::take(&mut p.tried);
+                    ids.extend([first, id]);
+                    all.push((p, why.clone(), ids));
                     continue;
                 }
                 if let (Ok(()), Some(r)) = (&result, p.capped.take()) {
@@ -11213,7 +11481,9 @@ impl Store {
                 tokio::spawn(async move {
                     let commits: Vec<_> = refused
                         .iter()
-                        .flat_map(|(p, _, ids)| ids.clone().map(|id| (id, p.episodes.clone())))
+                        .flat_map(|(p, _, ids)| {
+                            ids.iter().map(|id| (id.clone(), p.episodes.clone()))
+                        })
                         .collect();
                     let wrote = |t: &str| {
                         refused.iter().any(|(p, ..)| match t {
@@ -11236,13 +11506,14 @@ impl Store {
 
     /// One batch of commits: rows grouped per scope into one append per table, then one ledger
     /// append whose rows are chained per (scope, branch). Returns the ids of those left out of it
-    /// ([`Store::append_ledger_rows`]).
+    /// ([`Store::append_ledger_rows`]), also where the rest failed.
     async fn commit_batch(
         &self,
         batch: &[PendingCommit],
         ids: &[String],
         took: &mut CommitTimes,
-    ) -> Result<HashMap<String, Out>> {
+    ) -> (HashMap<String, Out>, Result<()>) {
+        let mut out = HashMap::new();
         let mut checks = Checks::default();
         for (p, id) in batch.iter().zip(ids) {
             if let Some(check) = p.check() {
@@ -11260,14 +11531,16 @@ impl Store {
                 });
             }
         }
-        let r = self.write_batch(batch, ids, took, &mut checks).await;
+        let r = self
+            .write_batch(batch, ids, took, &mut checks, &mut out)
+            .await;
         // What was written of one that didn't land is known, for its bodies to go once it is refused. A failed append
         // may have landed: [`Store::drop_left_out`] asks the ledger.
         let mut left_out = self.left_out.lock().unwrap();
         let all = checks.scopes.iter();
         let all = all.flat_map(|(ns, s)| s.commits.iter().map(move |c| (ns, c)));
         for (ns, c) in all {
-            let landed = r.as_ref().is_ok_and(|out| !out.contains_key(c.id));
+            let landed = r.is_ok() && !out.contains_key(c.id);
             for e in &c.wrote {
                 let of = (ns.clone(), e.clone());
                 match landed {
@@ -11281,40 +11554,46 @@ impl Store {
                 }
             }
         }
-        r
+        (out, r)
     }
 
     /// [`Store::commit_batch`], its `checks` made ([`Check`]): of a scope's as its episodes' turn to be written comes,
-    /// which its other rows and the other scopes' don't wait for, and again as the batch is listed.
+    /// which its other rows and the other scopes' don't wait for, and again as the batch is listed. A scope whose rows
+    /// fail is left `out`, and the others' go on.
     async fn write_batch(
         &self,
         batch: &[PendingCommit],
         ids: &[String],
         took: &mut CommitTimes,
         checks: &mut Checks<'_>,
-    ) -> Result<HashMap<String, Out>> {
+        out: &mut HashMap<String, Out>,
+    ) -> Result<()> {
         type Rows<'a> = (
             Vec<(&'a str, &'a Episode)>,
             Vec<(&'a str, &'a Fact)>,
             Vec<(&'a str, &'a Extraction)>,
             Vec<(&'a str, &'a Closure)>,
+            // Its commits.
+            Vec<&'a str>,
         );
         let mut by_ns: BTreeMap<String, Rows> = BTreeMap::new();
+        // One made again is of the memory its first try was for, though another has the name by now.
+        for (p, id) in batch.iter().zip(ids) {
+            if let Some(memory) = p.memory {
+                WRITTEN_TO.lock().unwrap().insert(id.clone(), memory);
+            }
+        }
         for (p, id) in batch.iter().zip(ids) {
             let e = by_ns.entry(p.scope.namespace()).or_default();
+            e.4.push(id);
             e.0.extend(p.episodes.iter().map(|x| (id.as_str(), x)));
             e.1.extend(p.facts.iter().map(|x| (id.as_str(), x)));
             e.2.extend(p.extractions.iter().map(|x| (id.as_str(), x)));
             e.3.extend(p.closures.iter().map(|x| (id.as_str(), x)));
         }
-        for (p, id) in batch.iter().zip(ids) {
-            self.written_to(&p.scope.namespace(), &[id.as_str()])
-                .await?;
-        }
         // Each table's append, timed: the slowest of the scopes' for each table.
         let slowest = std::sync::Mutex::new([Duration::ZERO; 4]);
         let at = Instant::now();
-        let mut out: HashMap<String, Out> = HashMap::new();
         let mut of: HashMap<String, &mut ScopeChecks> = checks
             .scopes
             .iter_mut()
@@ -11322,8 +11601,16 @@ impl Store {
             .collect();
         // Read once for all of them, and only where one is to be checked.
         let ledger = tokio::sync::OnceCell::new();
-        let refused = futures::future::try_join_all(by_ns.iter().map(|(ns, (eps, fs, xs, cs))| {
-            let (slowest, ledger, mut mine) = (&slowest, &ledger, of.remove(ns));
+        // Whether it is being read now, which every scope with a check waits for, and when it was read.
+        let reading = std::sync::atomic::AtomicBool::new(false);
+        let read_at = Mutex::new(None::<Instant>);
+        // The episodes table each scope's texts go beside, for [`Store::texts_go_if_gone`].
+        let tables = Mutex::new(HashMap::<&String, Table>::new());
+        let mut parts: futures::stream::FuturesUnordered<_> = (by_ns.iter())
+            .map(|(ns, (eps, fs, xs, cs, commits))| {
+            let (slowest, ledger, tables) = (&slowest, &ledger, &tables);
+            let (reading, read_at) = (&reading, &read_at);
+            let mut mine = of.remove(ns);
             async move {
                 let mut out = vec![];
                 let episodes = async {
@@ -11331,7 +11618,14 @@ impl Store {
                         return self.write_episodes(ns, eps).await;
                     };
                     let checked = async {
-                        let snap = ledger.get_or_try_init(|| self.ledger_now()).await?;
+                        let read = || async {
+                            reading.store(true, std::sync::atomic::Ordering::Relaxed);
+                            let read = self.ledger_now().await;
+                            *read_at.lock().unwrap() = Some(Instant::now());
+                            reading.store(false, std::sync::atomic::Ordering::Relaxed);
+                            read
+                        };
+                        let snap = ledger.get_or_try_init(read).await?;
                         let ledger = self.ledger_at(ns, &snap.rows).await;
                         self.check_scope(s, &ledger).await
                     };
@@ -11370,13 +11664,77 @@ impl Store {
                     );
                     episodes.and(facts).and(extractions).and(closures)
                 };
-                self.with_texts(ns, eps, write).await?;
-                Ok::<_, anyhow::Error>(out)
+                let wrote = async {
+                    self.written_to(ns, commits).await?;
+                    for (p, id) in batch.iter().zip(ids) {
+                        if !p.tried.is_empty() && p.scope.namespace() == *ns {
+                            self.still_its_memory(p, id).await?;
+                        }
+                    }
+                    if !eps.is_empty() {
+                        let table = self.write_target(ns, EPISODES).await?;
+                        tables.lock().unwrap().insert(ns, table);
+                    }
+                    self.with_texts(ns, eps, write).await
+                };
+                (ns, wrote.await.map(|_| out))
             }
-        }))
-        .await
-        .map_err(retry::unnamed)?;
-        out.extend(refused.into_iter().flatten());
+            })
+            .collect();
+        let mut waiting: BTreeSet<&String> = by_ns.keys().collect();
+        // Since when the scopes done wait for the rest, and how long they do.
+        let mut since: Option<(Instant, Duration)> = None;
+        while !waiting.is_empty() {
+            let left = match since {
+                Some((at, most)) => most.saturating_sub(at.elapsed()),
+                // No one waits: as long as it takes.
+                None => Duration::MAX,
+            };
+            let Ok(part) = tokio::time::timeout(left, parts.next()).await else {
+                // The read of the ledger isn't theirs: they get their time from its end.
+                let read = match reading.load(std::sync::atomic::Ordering::Relaxed) {
+                    true => Some(Instant::now()),
+                    false => *read_at.lock().unwrap(),
+                };
+                match (&mut since, read) {
+                    (Some((at, _)), Some(read)) if read > *at => *at = read,
+                    _ => break,
+                }
+                continue;
+            };
+            let Some((ns, wrote)) = part else { break };
+            waiting.remove(ns);
+            match wrote {
+                Ok(left_out) => {
+                    out.extend(left_out);
+                    since = Some((Instant::now(), ROWS_WAIT));
+                }
+                Err(e) => {
+                    let e = retry::unnamed(e);
+                    if by_ns.len() > 1 {
+                        eprintln!("group commit: the rows of {ns} failed, the others go on: {e:#}");
+                    }
+                    let failed = by_ns[ns].4.iter();
+                    out.extend(failed.map(|id| (id.to_string(), Out::failed(&e))));
+                    if since.is_none_or(|(_, most)| most == FAILED_WAIT) {
+                        since = Some((Instant::now(), FAILED_WAIT));
+                    }
+                }
+            }
+        }
+        // Dropped with appends that go on to their end ([`Store::append_own`]). No ledger row names their commits, so no
+        // one reads their rows, and the next try waits for them.
+        drop(parts);
+        for ns in waiting {
+            eprintln!(
+                "group commit: the rows of {ns} aren't written yet: it goes on apart from the others"
+            );
+            let slow = by_ns[ns].4.iter();
+            out.extend(slow.map(|id| (id.to_string(), Out::Slow)));
+            if let Some(table) = tables.lock().unwrap().remove(ns) {
+                self.texts_go_if_gone(ns, table, batch);
+            }
+        }
         took.appends = at.elapsed();
         took.tables = *slowest.lock().unwrap();
         for p in batch {
@@ -11406,12 +11764,33 @@ impl Store {
             })
             .collect();
         let named: Vec<_> = batch.iter().map(|p| (p.began, p.names())).collect();
-        let r = self
-            .append_ledger_rows(&entries, &named, &arrived, checks, out)
-            .await;
-        WRITTEN_TO.lock().unwrap().retain(|c, _| !ids.contains(c));
+        let r = match entries.iter().all(|e| Out::with_its_memory(out.get(e.0))) {
+            true => Ok(()),
+            false => {
+                self.append_ledger_rows(&entries, &named, &arrived, checks, out)
+                    .await
+            }
+        };
         took.ledger = at.elapsed();
+        took.checks = checks.took;
         r
+    }
+
+    /// Has the texts of `batch` in `ns`, whose episodes were `table`, deleted if that memory was, by a task of its own:
+    /// what [`Store::with_texts`] does, for a write that was given up on.
+    fn texts_go_if_gone(&self, ns: &str, table: Table, batch: &[PendingCommit]) {
+        let texts: Vec<Arc<[Episode]>> = (batch.iter())
+            .filter(|p| p.scope.namespace() == ns)
+            .map(|p| p.episodes.clone())
+            .collect();
+        let (store, ns) = (self.clone(), ns.to_string());
+        tokio::spawn(async move {
+            let rows = texts.iter().flat_map(|t| t.iter().map(|e| ("", e)));
+            let rows: Vec<(&str, &Episode)> = rows.collect();
+            if let Err(e) = store.texts_of_a_gone_memory(&ns, &table, &rows).await {
+                eprintln!("the texts of a commit to {ns} given up on may stay in storage: {e:#}");
+            }
+        });
     }
 
     /// Asks the [`Check`]s of `s`, a scope's, of its tables as they are now, for its `ledger`, read before this was
@@ -11443,15 +11822,34 @@ impl Store {
     /// the previous row. Of those that say when they `arrived`, one whose source was deleted since is left out: no
     /// ledger row names it, so no one reads its rows. So is one of `checks` where its [`Check`] refuses one more of its
     /// episodes on the ledger appended to, or can't be asked, and one that a forget since it began refuses, by what it
-    /// holds of people (`named`, beside `entries`: [`forgets`]). Returns those, with the ones `out` already.
+    /// holds of people (`named`, beside `entries`: [`forgets`]). Those join the ones `out` already. So do a scope's whose
+    /// reads or checks fail, or take too long for the others, which are appended without it; an owner's refusal fails them
+    /// all, to be made again.
     async fn append_ledger_rows(
         &self,
         entries: &[(&str, String, &str, &str, &Scope)],
         named: &[(Option<i64>, forgets::Names<'_>)],
         arrived: &[Arrived<'_>],
         checks: &mut Checks<'_>,
-        mut out: HashMap<String, Out>,
-    ) -> Result<HashMap<String, Out>> {
+        out: &mut HashMap<String, Out>,
+    ) -> Result<()> {
+        // `ns`, whose part failed with `e`, or is slow where there is none, left out. The rest is planned again from the
+        // ledger as it is then: what `ns` added to this plan isn't picked out of it.
+        let leave_out = |ns: &str, e: Option<&anyhow::Error>, out: &mut HashMap<String, Out>| {
+            match e {
+                Some(e) => {
+                    eprintln!("group commit: the checks of {ns} failed, any others go on: {e:#}")
+                }
+                None => {
+                    eprintln!("group commit: the checks of {ns} aren't done yet: it goes on apart")
+                }
+            }
+            for (id, ..) in entries.iter().filter(|e| e.1 == ns) {
+                let why = || e.map_or(Out::Slow, Out::failed);
+                out.entry(id.to_string()).or_insert_with(why);
+            }
+        };
+        let mut wait = (entries.iter().any(|e| e.1 != entries[0].1)).then_some(CHECK_WAIT);
         let started = Instant::now();
         let all = entries;
         // Per scope: its ledger when its deletes were last looked at below.
@@ -11466,7 +11864,7 @@ impl Store {
         // A scope whose ledger moved is checked again in full, as is every scope after the ledger was rewritten.
         let mut passed: HashMap<String, [u8; 32]> = HashMap::new();
         let oracle = governance::governance_oracle();
-        for attempt in 0u32.. {
+        'tries: for attempt in 0u32.. {
             steps.attempts = attempt + 1;
             let at = Instant::now();
             let snap = self.ledger_now().await?;
@@ -11483,58 +11881,82 @@ impl Store {
                 }
             }
             steps.ledgers += at.elapsed();
+            let at = Instant::now();
             // A commit's rows are written before its ledger row, so those read now hold every delete and every episode
             // these ledgers name; one that lands after them moves the ledger, and this append is made again.
-            let mut moved: Vec<&str> = arrived.iter().map(|a| a.1.as_str()).collect();
+            let mut moved: Vec<&str> = arrived
+                .iter()
+                // One left out isn't looked at: so a scope that fails here leaves one fewer for the next try.
+                .filter(|a| !out.contains_key(a.0))
+                .map(|a| a.1.as_str())
+                .collect();
             moved.sort();
             moved.dedup();
             moved.retain(|ns| looked.get(ns) != Some(&ledgers[ns].fingerprint()));
             for ns in moved {
-                let rows = self.side_rows_now(ns, RETRACTIONS).await?;
-                let its = || arrived.iter().filter(|a| a.1 == ns);
-                let of: HashSet<&str> = its()
-                    .flat_map(|a| a.2.iter().map(|e| e.source.as_str()))
-                    .collect();
-                let last = last_deletes(&deletes_in(&rows, |s| of.contains(s)), &ledgers[ns]);
-                for (id, _, episodes, at) in its() {
-                    let taken =
-                        |e: &Episode| at.before(&e.source, last.get(e.source.as_str()).copied());
-                    if episodes.iter().any(taken) {
-                        out.insert(id.to_string(), Out::Taken);
-                    }
-                }
-                let main = ledgers[ns].main_visible();
-                for (id, _, episodes, at) in its() {
-                    let Since::Unchanged(read) = &at.since else {
-                        continue;
-                    };
-                    let mut since: HashSet<&str> = (main.iter().map(String::as_str))
-                        .filter(|c| !read.committed.contains(*c))
+                let look = async {
+                    let rows = self.side_rows_now(ns, RETRACTIONS).await?;
+                    let its = || arrived.iter().filter(|a| a.1 == ns);
+                    let of: HashSet<&str> = its()
+                        .flat_map(|a| a.2.iter().map(|e| e.source.as_str()))
                         .collect();
-                    // Those before it in this batch, whose rows are written too.
-                    let before = all.iter().take_while(|e| e.0 != *id);
-                    since.extend(
-                        before
-                            .filter(|e| e.1 == ns && !out.contains_key(e.0))
-                            .map(|e| e.0),
-                    );
-                    if since.is_empty() {
-                        continue;
+                    let last = last_deletes(&deletes_in(&rows, |s| of.contains(s)), &ledgers[ns]);
+                    for (id, _, episodes, at) in its() {
+                        let taken = |e: &Episode| {
+                            at.before(&e.source, last.get(e.source.as_str()).copied())
+                        };
+                        if episodes.iter().any(taken) {
+                            out.insert(id.to_string(), Out::Taken);
+                        }
                     }
-                    let written = self.side_rows_now(ns, EPISODES).await?;
-                    if written_by(&written, &since, episodes) || taken_by(&rows, &since, episodes) {
-                        out.insert(id.to_string(), Out::Changed);
+                    let main = ledgers[ns].main_visible();
+                    for (id, _, episodes, at) in its() {
+                        let Since::Unchanged(read) = &at.since else {
+                            continue;
+                        };
+                        let mut since: HashSet<&str> = (main.iter().map(String::as_str))
+                            .filter(|c| !read.committed.contains(*c))
+                            .collect();
+                        // Those before it in this batch, whose rows are written too.
+                        let before = all.iter().take_while(|e| e.0 != *id);
+                        since.extend(
+                            before
+                                .filter(|e| e.1 == ns && !out.contains_key(e.0))
+                                .map(|e| e.0),
+                        );
+                        if since.is_empty() {
+                            continue;
+                        }
+                        let written = self.side_rows_now(ns, EPISODES).await?;
+                        if written_by(&written, &since, episodes)
+                            || taken_by(&rows, &since, episodes)
+                        {
+                            out.insert(id.to_string(), Out::Changed);
+                        }
                     }
+                    Ok(())
+                };
+                let done = within(&mut wait, look).await;
+                if !matches!(done, Ok(Some(()))) {
+                    leave_out(ns, done.err().as_ref(), out);
+                    continue 'tries;
                 }
                 looked.insert(ns, ledgers[ns].fingerprint());
             }
             let mut unread = false;
-            for ((id, _, _, _, scope), (began, names)) in all.iter().zip(named) {
+            for ((id, ns, _, _, scope), (began, names)) in all.iter().zip(named) {
+                // Asked again where it is made again.
+                if matches!(out.get(*id), Some(Out::Slow)) {
+                    continue;
+                }
                 let refused =
                     self.refused_for_forgotten(scope, &snap.rows, *began, *names, &mut unread);
-                if let Some(why) = Box::pin(refused).await {
+                let refused = async { Ok(Box::pin(refused).await) };
+                match within(&mut wait, refused).await? {
                     // Whatever else it was left out for: it is not to be sent again as it is.
-                    out.insert(id.to_string(), Out::Refused(why));
+                    Some(Some(why)) => _ = out.insert(id.to_string(), Out::Refused(why)),
+                    Some(None) => {}
+                    None => leave_out(ns, None, out),
                 }
             }
             // What was checked on another ledger of its scope is checked again on this one, and appended to it alone:
@@ -11550,10 +11972,14 @@ impl Store {
                 steps.checks += 1;
                 let may = steps.checks <= CHECKS;
                 let ledgers = &ledgers;
+                let each = wait;
                 let checked = futures::future::join_all(again.into_iter().map(async |(ns, s)| {
                     let had: Vec<usize> = s.commits.iter().map(|c| c.refused.len()).collect();
                     let checked = match may {
-                        true => self.check_scope(s, &ledgers[ns.as_str()]).await,
+                        true => {
+                            let check = self.check_scope(s, &ledgers[ns.as_str()]);
+                            within(&mut each.clone(), check).await
+                        }
                         false => Err(anyhow::anyhow!("its ledger moved each of {CHECKS} times")),
                     };
                     if let Err(e) = &checked {
@@ -11564,15 +11990,23 @@ impl Store {
                     let now = s.commits.iter().zip(had);
                     now.filter_map(|(c, had)| match &checked {
                         Err(_) => Some((c.id.to_string(), Out::NotChecked)),
-                        Ok(()) => (c.refused.len() > had).then(|| (c.id.to_string(), Out::Taken)),
+                        Ok(None) => Some((c.id.to_string(), Out::Slow)),
+                        Ok(Some(())) => {
+                            (c.refused.len() > had).then(|| (c.id.to_string(), Out::Taken))
+                        }
                     })
                     .collect::<Vec<_>>()
                 }));
-                for (id, why) in checked.await.into_iter().flatten() {
+                let checked: Vec<(String, Out)> = checked.await.into_iter().flatten().collect();
+                if checked.iter().any(|(_, o)| matches!(o, Out::Slow)) {
+                    wait = wait.map(|w| w / 2);
+                }
+                for (id, why) in checked {
                     out.entry(id).or_insert(why);
                 }
                 steps.checking += at.elapsed();
             }
+            checks.took += at.elapsed();
             let kept: Vec<_> = all
                 .iter()
                 .filter(|e| !out.contains_key(e.0))
@@ -11580,7 +12014,7 @@ impl Store {
                 .collect();
             let entries = kept.as_slice();
             if entries.is_empty() {
-                return Ok(out);
+                return Ok(());
             }
             // Each scope this batch commits to main in, its ledger's fingerprint.
             let at = Instant::now();
@@ -11634,15 +12068,35 @@ impl Store {
                 }
                 let ledger = &ledgers[*ns];
                 let at = Instant::now();
-                let (untouched, timed) =
-                    crate::phases::timed(Box::pin(self.publications_untouched(scope, ids, ledger)))
-                        .await;
+                let check = Box::pin(self.publications_untouched(scope, ids, ledger));
+                let (untouched, timed) = crate::phases::timed(within(&mut wait, check)).await;
                 steps.checked(ns, at.elapsed(), timed.marks);
-                let untouched = untouched?;
-                if untouched {
-                    cleared.insert(ns);
+                checks.took += at.elapsed();
+                match untouched {
+                    Ok(Some(true)) => _ = cleared.insert(ns),
+                    Ok(Some(false)) => {}
+                    slow_or_failed => {
+                        leave_out(ns, slow_or_failed.err().as_ref(), out);
+                        continue 'tries;
+                    }
                 }
             }
+            // Before a batch's own rows are added to them below.
+            let on: Vec<PlannedOn> = match loads::ledger_is_rated() {
+                true => (entries.iter().map(|e| (e.1.as_str(), e.4)))
+                    .collect::<BTreeMap<&str, &Scope>>()
+                    .into_iter()
+                    .map(|(ns, scope)| PlannedOn {
+                        ns: ns.to_string(),
+                        org: scope.org_name().map(str::to_string),
+                        print: ledgers[ns].fingerprint(),
+                        mark: scope
+                            .org_name()
+                            .and_then(|org| self.newest_mark(org, &snap.rows)),
+                    })
+                    .collect(),
+                false => vec![],
+            };
             let mut chains: HashMap<(&str, &str), (String, i64)> = HashMap::new();
             let (mut ids, mut branches, mut actors, mut scopes, mut times, mut parents) =
                 (vec![], vec![], vec![], vec![], vec![], vec![]);
@@ -11666,11 +12120,15 @@ impl Store {
                 let recorded = latest.map_or(self.now(), |t| self.now().max(t + 1));
                 if *branch == MAIN && !cleared.contains(ns.as_str()) {
                     let at = Instant::now();
-                    let (checked, timed) = crate::phases::timed(Box::pin(
-                        self.authorize_publication(scope, id, &ps, ledger),
-                    ))
-                    .await;
+                    let check = Box::pin(self.authorize_publication(scope, id, &ps, ledger));
+                    let (checked, timed) = crate::phases::timed(within(&mut wait, check)).await;
                     steps.checked(ns, at.elapsed(), timed.marks);
+                    checks.took += at.elapsed();
+                    let refused = |e| governance::OwnerApprovalRequired::caused(e);
+                    if !matches!(checked, Ok(Some(_))) && !checked.as_ref().is_err_and(refused) {
+                        leave_out(ns, checked.err().as_ref(), out);
+                        continue 'tries;
+                    }
                     if checked.is_err() {
                         steps.say(started.elapsed(), "refused");
                         if kept.contains(ns.as_str()) {
@@ -11685,8 +12143,11 @@ impl Store {
                     }
                     checked?;
                 }
-                if *branch == MAIN {
-                    self.same_memory(ns, id)?;
+                if *branch == MAIN
+                    && let Err(e) = self.same_memory(ns, id)
+                {
+                    leave_out(ns, Some(&e), out);
+                    continue 'tries;
                 }
                 // Later rows in this atomic batch are checked against its earlier rows too: on a copy of the scope's
                 // ledger of its own, when a later one is in the same scope.
@@ -11729,14 +12190,23 @@ impl Store {
             let at = Instant::now();
             #[cfg(debug_assertions)]
             pause_here("pause_before_ledger").await?;
-            let (appended, timed) =
-                phases::timed(Box::pin(self.append_to_ledger(&snap, columns))).await;
+            let append = async {
+                if !loads::ledger_is_rated() {
+                    return self.append_to_ledger(&snap, columns).await;
+                }
+                let to_main = entries.iter().filter(|e| e.2 == MAIN);
+                let to_main = to_main.map(|e| (e.1.clone(), e.0.to_string())).collect();
+                // What was read of the ledger before is let go of: the next read of it then adds to that, not to a copy.
+                drop(ledgers);
+                self.carried_to_ledger(snap, columns, on, to_main).await
+            };
+            let (appended, timed) = phases::timed(Box::pin(append)).await;
             steps.appended(at.elapsed(), timed.marks);
             match appended {
                 Ok(()) => {
                     note_ledger_wait(started);
                     steps.say(started.elapsed(), "landed");
-                    return Ok(out);
+                    return Ok(());
                 }
                 // A lost race, or the ledger renamed aside by a rewrite under this commit. A rewrite may change
                 // what a scope holds without a ledger row of its own: every check is run again after one.
@@ -12256,6 +12726,28 @@ impl Store {
         Ok(())
     }
 
+    /// [`Store::same_memory`], asked before `p`, set apart and made again as `id`, writes anything: it may have waited long.
+    async fn still_its_memory(&self, p: &PendingCommit, id: &str) -> Result<()> {
+        let ns = p.scope.namespace();
+        self.side_rows_now(&ns, governance::TABLE).await?;
+        self.same_memory(&ns, id)?;
+        // Its first try was given up before anything said which memory it was for. The one it goes to now is that one,
+        // unless one of the name was deleted since.
+        if p.memory.is_none()
+            && let Some(org) = p.scope.org_name()
+        {
+            let deleted = |e: &directory::Event| {
+                e.org == org
+                    && matches!(e.op.as_str(), "org.delete" | "team.delete")
+                    && p.began.is_none_or(|began| e.at > began)
+            };
+            if self.directory_events().await?.iter().any(deleted) {
+                anyhow::bail!(retry::MADE_AGAIN);
+            }
+        }
+        Ok(())
+    }
+
     /// `write`, which puts the texts of `rows` in the episodes of `ns`. Failed, and the namespace gone from the catalog
     /// by then (a delete of the org or the team took it), those texts go too: no table names them. After any other
     /// failure they stay, with only the table missing too: it may be renamed aside, and its records with it. They stay as
@@ -12271,10 +12763,17 @@ impl Store {
         }
         let table = self.write_target(ns, EPISODES).await?;
         let wrote = write.await;
-        if wrote.is_err()
-            && let Err(e) = self.texts_of_a_gone_memory(ns, &table, rows).await
-        {
-            eprintln!("the texts of a commit to {ns} that failed may stay in storage: {e:#}");
+        if wrote.is_err() {
+            // To its end, though this write is given up on meanwhile: it may delete texts it then has to put back.
+            let (store, at) = (self.clone(), ns.to_string());
+            let texts: Vec<Episode> = rows.iter().map(|(_, e)| (*e).clone()).collect();
+            let gone = tokio::spawn(loops::carry(async move {
+                let rows: Vec<(&str, &Episode)> = texts.iter().map(|e| ("", e)).collect();
+                store.texts_of_a_gone_memory(&at, &table, &rows).await
+            }));
+            if let Err(e) = gone.await.map_err(anyhow::Error::from).flatten() {
+                eprintln!("the texts of a commit to {ns} that failed may stay in storage: {e:#}");
+            }
         }
         wrote
     }
@@ -12911,6 +13410,114 @@ impl Store {
             }
         }
         unreachable!()
+    }
+
+    /// [`Store::append_to_ledger`] for a group, in the ledger's next update, which carries every group ready by then whose
+    /// plan still stands on the ledger as it is once the update rate has room. One whose plan doesn't is told so at
+    /// once and plans again, which holds none of the others up. Other servers may still move the ledger first: a lost race
+    /// is one for all that were in it.
+    async fn carried_to_ledger(
+        &self,
+        snap: Snapshot,
+        columns: Vec<(&'static str, ArrayRef)>,
+        on: Vec<PlannedOn>,
+        to_main: Vec<(String, String)>,
+    ) -> Result<()> {
+        let said = |c: Option<Carried>| match c {
+            Some(Carried::Landed) => Ok(()),
+            Some(Carried::Again) => Err(iceberg::Error::new(
+                iceberg::ErrorKind::CatalogCommitConflicts,
+                "the ledger moved on before this commit's turn",
+            )
+            .into()),
+            Some(Carried::Failed(e)) => Err(anyhow::anyhow!(e)),
+            // The one that sent it stopped midway.
+            None => Err(anyhow::anyhow!(retry::MAY_BE_SAVED)),
+        };
+        let (heard, mut hears) = tokio::sync::oneshot::channel();
+        self.ledger_line.ready.lock().unwrap().push(Ready {
+            snap: snap.clone(),
+            columns,
+            on,
+            to_main,
+            heard,
+        });
+        let (_turn, waited) = match self.ledger_line.turn.try_lock() {
+            Ok(turn) => (turn, false),
+            Err(_) => tokio::select! {
+                biased;
+                carried = &mut hears => return said(carried.ok()),
+                turn = self.ledger_line.turn.lock() => (turn, true),
+            },
+        };
+        crate::loops::moved();
+        match hears.try_recv() {
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+            carried => return said(carried.ok()),
+        }
+        let waited = loads::room_at_ledger().await || waited;
+        let alone = self.ledger_line.ready.lock().unwrap().len() == 1;
+        let now = match alone && !waited {
+            true => Ok(snap),
+            false => {
+                drop(snap);
+                self.ledger_now().await
+            }
+        };
+        let ready = std::mem::take(&mut *self.ledger_line.ready.lock().unwrap());
+        let now = match now {
+            Ok(now) => now,
+            Err(e) => {
+                let e = Carried::Failed(format!("{e:#}"));
+                ready.into_iter().for_each(|r| _ = r.heard.send(e.clone()));
+                return said(hears.await.ok());
+            }
+        };
+        let mut goes: Vec<Ready> = vec![];
+        for r in ready {
+            // One memory's rows chain from its heads: never two plans of it in one update.
+            let there = |ns: &str| goes.iter().any(|g| g.on.iter().any(|o| o.ns == ns));
+            let twice = r.on.iter().any(|o| there(&o.ns));
+            match !twice && self.still_stands(&r, &now).await {
+                true => goes.push(r),
+                false => _ = r.heard.send(Carried::Again),
+            }
+        }
+        if !goes.is_empty() {
+            let columns = (0..goes[0].columns.len()).map(|i| {
+                let of: Vec<&dyn Array> = goes.iter().map(|g| &*g.columns[i].1).collect();
+                Ok((goes[0].columns[i].0, arrow_select::concat::concat(&of)?))
+            });
+            let sent = async {
+                self.append_to_ledger(&now, columns.collect::<Result<_>>()?)
+                    .await
+            };
+            let carried = match sent.await {
+                Ok(()) => Carried::Landed,
+                Err(e) if is_commit_conflict(&e) => Carried::Again,
+                Err(e) => Carried::Failed(format!("{e:#}")),
+            };
+            goes.into_iter()
+                .for_each(|g| _ = g.heard.send(carried.clone()));
+        }
+        said(hears.await.ok())
+    }
+
+    /// Whether a plan made on the ledger `now` would be the one `r` holds, its checks passed: what a lost race has
+    /// [`Store::append_ledger_rows`] look at before it keeps them.
+    async fn still_stands(&self, r: &Ready, now: &Snapshot) -> bool {
+        if now.table.metadata().uuid() != r.snap.table.metadata().uuid() {
+            return false;
+        }
+        for on in &r.on {
+            let mark = |org: &String| self.newest_mark(org, &now.rows);
+            if on.org.as_ref().and_then(mark) != on.mark
+                || self.ledger_at(&on.ns, &now.rows).await.fingerprint() != on.print
+            {
+                return false;
+            }
+        }
+        (r.to_main.iter()).all(|(ns, id)| self.same_memory(ns, id).is_ok())
     }
 
     /// Appends the rows `columns`, worked out from `snap`, to the ledger on exactly that snapshot. Where the answer was
