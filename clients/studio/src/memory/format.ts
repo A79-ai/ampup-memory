@@ -152,7 +152,9 @@ export function opaqueKey(key: string): boolean {
     for (let i = 1; i < key.length; i++) if (cls(key[i]!) !== cls(key[i - 1]!)) flips++;
     if (flips / key.length > 0.35) return true;
   }
-  return !/[A-Za-z]{3,}/.test(key);
+  // A word is three or more letters (combining marks stay with their letter, as in Devanagari),
+  // or two or more non-ASCII letters (two-character names such as 東京 or टाटा).
+  return !/(?:\p{L}\p{M}*){3,}|(?:(?![A-Za-z])\p{L}\p{M}*){2,}/u.test(key);
 }
 
 /** An entity's name to show: the server's, else its slug key read as words (`deal:globex-expansion` is "Globex
@@ -312,7 +314,11 @@ export function ago(us: number | null | undefined): string {
 
 /** An id cut short for a chip: its first characters. */
 /** Two names as they are matched: letters and digits only, lower case. */
-export const plain = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
+export const plain = (s: string) =>
+  s
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{M}\p{N}]/gu, "");
 
 export const short = (id: string, n = 8) => (id.length > n + 2 ? id.slice(0, n) : id);
 
