@@ -1407,6 +1407,12 @@ fn read_item(file: &Path) -> Option<Value> {
     serde_json::from_str(&std::fs::read_to_string(file).ok()?).ok()
 }
 
+/// Whether the waiting write `item` stays on this machine because sessions aren't remembered here now: all but a
+/// rating (the person's own word), and what a session that wasn't remembered left (its end, which carries nothing).
+fn unkept_now(item: &Value) -> bool {
+    !settings::CAPTURE.get() && item["kind"] != "rate" && item["capture"] != false
+}
+
 /// Whether the waiting write `item` was left by a sign-in other than the one it would go with now. One from a
 /// client that didn't say who left it goes as before.
 fn queued_by_another(item: &Value) -> bool {
@@ -1557,7 +1563,6 @@ async fn send_outbox(budget: Duration) -> Vec<(Value, Value)> {
     // What someone else queued here (another sign-in to the same server and org, or a token since changed): it goes
     // as who queued it or not at all.
     let mut waiting_for_another = 0;
-    let capture = settings::CAPTURE.get();
     for (_, _, p) in items {
         if started.elapsed() > budget {
             break;
@@ -1596,10 +1601,9 @@ async fn send_outbox(budget: Duration) -> Vec<(Value, Value)> {
         }
         // Sessions aren't remembered here now: what one left waiting (its transcript's parts, its end) stays on this
         // machine until they are again, or it has waited too long. A rating is the person's own word, and goes.
-        if !capture
-            && queued
-                .as_ref()
-                .is_some_and(|q| q["kind"] != "rate" && q["capture"] != false && !too_old(q))
+        if queued
+            .as_ref()
+            .is_some_and(|q| unkept_now(q) && !too_old(q))
         {
             continue;
         }
@@ -1641,9 +1645,7 @@ async fn send_outbox(budget: Duration) -> Vec<(Value, Value)> {
             continue;
         }
         // Read again now that it is claimed: a newer one may have replaced the one looked at above.
-        if !capture && item["kind"] != "rate" && item["capture"] != false
-            || queued_by_another(&item)
-        {
+        if unkept_now(&item) || queued_by_another(&item) {
             if p.exists() || std::fs::rename(&claimed, &p).is_err() {
                 let _ = std::fs::remove_file(&claimed);
             }
@@ -1777,6 +1779,8 @@ fn outbox_due(refused: &[(Value, Value)]) -> Option<u64> {
         .filter(|p| p.extension().is_some_and(|x| x == "json"))
         .filter_map(|p| read_item(&p))
         .filter(|q| q["down"] == true && !refused.contains(&(q["url"].clone(), q["org"].clone())))
+        // Nor what waits for its own sign-in, or for sessions to be remembered again: no server's return sends it.
+        .filter(|q| !unkept_now(q) && !queued_by_another(q))
         .map(|q| {
             let held = q["url"].as_str().and_then(hold_of);
             of(&q)
@@ -2757,7 +2761,7 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
     let input = claude_input(input, harness);
     // A session is kept in one memory, as one person: where its first hook sent it. Under another server, org or
     // sign-in its hooks send nothing, and what it says meanwhile is never sent, as with sessions not remembered.
-    let away = kept_elsewhere(&Client::from_env(Duration::ZERO), session_of(&input));
+    let away = kept_elsewhere(&Client::from_env(Duration::ZERO), session_of(&input), true);
     if matches!(event, "session-start" | "prompt" | "stop") && std::env::var_os(DETACHED).is_none()
     {
         keep_where(&input, harness, away.is_none());
@@ -6498,6 +6502,12 @@ pub async fn outcome(session: Option<&str>, args: &[String]) -> Result<()> {
         });
     let id = session_here(named.as_deref())?;
     let client = Client::from_env(Duration::from_secs(30));
+    if let Some(there) = named
+        .as_deref()
+        .and_then(|s| kept_elsewhere(&client, s.trim(), false))
+    {
+        bail!("this session is kept in {there}, where it began: nothing of it is sent from here");
+    }
     let line = rate_session(&client, named.as_deref(), &id, reward, &why.join(" ")).await?;
     println!("{line} ({id})");
     Ok(())
@@ -6513,6 +6523,8 @@ fn keep_where(input: &Value, harness: Harness, here: bool) {
     // A session that isn't remembered (or is kept elsewhere) leaves nothing a later command would send from, and
     // what its transcript gains from where the last hook that kept it left it is never sent.
     if !here || !crate::settings::CAPTURE.get() {
+        // Its transcript on disk still holds that stretch: an index of past sessions passes it over whole.
+        index::mark_unsaved(session);
         not_kept_from(
             input,
             harness,
@@ -6568,7 +6580,11 @@ fn prune_kept() {
                 .is_ok_and(|a| a > Duration::from_secs(KEPT_DAYS * 86_400))
         })
     };
-    for e in std::fs::read_dir(kept_dir()).into_iter().flatten().flatten() {
+    for e in std::fs::read_dir(kept_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
         if old(&e) && kept_of(&e.path()).get("off").is_none() {
             let _ = std::fs::remove_file(e.path());
         }
@@ -6585,16 +6601,18 @@ fn kept_of(file: &Path) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
-/// The memory (org at server) harness session `session` is kept in, when that isn't `client`'s: its first hook's.
-/// The first hook of a session that goes somewhere says where. A client nothing signs for at a remote server sends
-/// nothing, and says nothing here.
-fn kept_elsewhere(client: &Client, session: &str) -> Option<String> {
+/// The memory (org at server) harness session `session` is kept in, when that isn't `client`'s (its server, org,
+/// team, scope and who it signs as): its first hook's. With `begin`, the first hook of a session that goes somewhere
+/// says where; a command only looks. A client nothing signs for at a remote server sends nothing, and says nothing
+/// here.
+fn kept_elsewhere(client: &Client, session: &str, begin: bool) -> Option<String> {
     if !client.has_server() || client.unsigned_remote() {
         return None;
     }
     let file = kept_file(session)?;
     let mut kept = kept_of(&file);
-    let here = json!({"url": client.url, "org": client.org, "as": client.who});
+    let here = json!({"url": client.url, "org": client.org, "team": client.team, "scope": client.scope,
+                      "as": client.who});
     match kept.get("to") {
         Some(to) if *to == here => None,
         Some(to) => Some(format!(
@@ -6602,13 +6620,14 @@ fn kept_elsewhere(client: &Client, session: &str) -> Option<String> {
             to["org"].as_str().unwrap_or("its memory"),
             host_of(to["url"].as_str().unwrap_or_default())
         )),
-        None => {
+        None if begin => {
             kept["to"] = here;
             if let Err(e) = write_private(&kept_dir(), &file, &kept.to_string()) {
                 warn(format!("where this session is kept wasn't written: {e:#}"));
             }
             None
         }
+        None => None,
     }
 }
 
@@ -6654,9 +6673,13 @@ fn kept_again(input: &Value, harness: Harness) {
     let Some(from) = kept["off"]["open"].as_u64() else {
         return;
     };
-    let to = transcript_of(input)
+    // Unread, the stretch stays open: nothing after its start is sent until a hook can say where it ends.
+    let Some(to) = transcript_of(input)
         .and_then(|p| std::fs::read_to_string(p).ok())
-        .map_or(0, |t| entries_of(&t, harness).len()) as u64;
+        .map(|t| entries_of(&t, harness).len() as u64)
+    else {
+        return;
+    };
     let off = kept["off"].as_object_mut().expect("read as an object");
     off.remove("open");
     if to > from {
@@ -7129,7 +7152,7 @@ pub async fn checkpoint(session: Option<&str>) -> Result<()> {
         .map(|s| session_of(s).to_string())
         .or_else(|| named.as_deref().map(|s| s.trim().to_string()));
     if let Some((session, there)) =
-        asked.and_then(|s| kept_elsewhere(&client, &s).map(|there| (s, there)))
+        asked.and_then(|s| kept_elsewhere(&client, &s, false).map(|there| (s, there)))
     {
         println!(
             "AmpUp Memory: nothing checkpointed here: session {session} is kept in {there}, where it began. A new \

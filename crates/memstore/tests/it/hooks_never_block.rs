@@ -1274,22 +1274,43 @@ fn a_session_is_sent_only_where_and_as_whom_it_began() {
     );
     let (sid, cwd) = ("moved-1", home.path());
     std::fs::write(cwd.join("t.jsonl"), "").unwrap();
-    hook(
+    // It begins in org acme, for the whole org.
+    let org = ("AMPUP_MEMORY_ORG", "acme");
+    hook_with(
         a,
         cwd,
-        "session-start",
+        &["hook", "session-start", "--harness", "claude-code"],
         input(sid, cwd, json!({"source": "startup"})),
+        &[org],
     );
     until("the session opened", || {
         markers(cwd).join(format!("session-{sid}")).exists()
     });
-    take_turn(a, cwd, sid, "BEGAN-HERE", &[]);
+    take_turn(a, cwd, sid, "BEGAN-HERE", &[org]);
     until("its first turn sent where it began", || {
         !carried(&first, "BEGAN-HERE").is_empty()
     });
-    // Signed in to another memory, then to the first one as someone else: the session goes on in each.
-    let bob = [("AMPUP_MEMORY_TOKEN", "bob")];
-    for (port, env, tag) in [(b, &[][..], "SAID-ELSEWHERE"), (a, &bob[..], "SAID-AS-BOB")] {
+    // What went where it began, once its first turn's hooks are done.
+    let asked = || first.lock().unwrap().len();
+    let last = std::cell::Cell::new(asked());
+    until("its hooks to finish", || {
+        std::thread::sleep(Duration::from_secs(2));
+        last.replace(asked()) == asked()
+    });
+    let began = carried(&first, "BEGAN-HERE").len();
+    // Signed in to another memory, then to the first one as someone else, then to it for another part of the org (a
+    // team, the person's own memory): the session goes on in each.
+    let bob = [org, ("AMPUP_MEMORY_TOKEN", "bob")];
+    let (team, mine) = (
+        [org, ("AMPUP_MEMORY_TEAM", "payments")],
+        [org, ("AMPUP_MEMORY_SCOPE", "mine")],
+    );
+    for (port, env, tag) in [
+        (b, &[org][..], "SAID-ELSEWHERE"),
+        (a, &bob[..], "SAID-AS-BOB"),
+        (a, &team[..], "SAID-IN-A-TEAM"),
+        (a, &mine[..], "SAID-AS-MINE"),
+    ] {
         take_turn(port, cwd, sid, tag, env);
         hook_with(
             port,
@@ -1299,7 +1320,7 @@ fn a_session_is_sent_only_where_and_as_whom_it_began() {
             env,
         );
         // A new session of theirs there is kept: by then the hooks above have sent what they would.
-        let next = format!("next-{port}-{}", env.len());
+        let next = format!("next-{port}-{}", tag.len());
         std::fs::write(cwd.join("t.jsonl.next"), "").unwrap();
         let mut start = input(&next, cwd, json!({"source": "startup"}));
         start["transcript_path"] = json!(cwd.join("t.jsonl.next"));
@@ -1327,7 +1348,17 @@ fn a_session_is_sent_only_where_and_as_whom_it_began() {
             "{tag} was sent as someone else: {as_bob:?}"
         );
     }
-    for tag in ["SAID-ELSEWHERE", "SAID-AS-BOB"] {
+    assert_eq!(
+        carried(&first, "BEGAN-HERE").len(),
+        began,
+        "what it said where it began was sent again, for another team or scope"
+    );
+    for tag in [
+        "SAID-ELSEWHERE",
+        "SAID-AS-BOB",
+        "SAID-IN-A-TEAM",
+        "SAID-AS-MINE",
+    ] {
         let back = carried(&first, tag);
         assert!(
             back.is_empty(),

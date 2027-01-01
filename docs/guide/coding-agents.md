@@ -155,8 +155,8 @@ once, and 3 days later the client updates it in the background. `AMPUP_MEMORY_PL
   with `AMPUP_MEMORY_TRANSCRIPTS=0`, unless a scope sets `transcripts: true`. Forgetting a part forgets every version
   of it, for your admins too, and a part you forgot is never sent again. `get_episode {"document":
   "transcripts/claude-code/<session>/"}` lists a session's parts.
-- **One session, one memory.** A session is kept where its first hook sent it: that server and org, as whoever was
-  signed in. Sign in to another org, server or account while it runs and its hooks send nothing while you are; what
+- **One session, one memory.** A session is kept where its first hook sent it: that server, org and team (or your own
+  memory), as whoever was signed in. Sign in to another org, server or account while it runs and its hooks send nothing while you are; what
   it says meanwhile is never sent, also once you are back where it began. A new session is kept where you are
   signed in now. What couldn't be sent waits on your machine for the sign-in that left it, and never goes as
   someone else's.
