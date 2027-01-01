@@ -16,7 +16,7 @@ use std::sync::Arc;
 use futures::StreamExt;
 use memstore_core::genai_trace::{Prompt, with_prompt};
 
-use super::{Contract, Listing, Offer, PARALLEL, schema_contract};
+use super::{Contract, Listing, Offer, OfferKey, PARALLEL, schema_contract, statements};
 use crate::episode_types;
 use crate::extract::Extractor;
 use crate::people::directory::Directory;
@@ -400,7 +400,7 @@ async fn read_batches(
     todo.sort_by(|a, b| (b.occurred_at, &b.episode_id).cmp(&(a.occurred_at, &a.episode_id)));
     let total = todo.len();
     todo.truncate(max_episodes);
-    let mut offers: HashMap<&'static str, Arc<Offer>> = HashMap::new();
+    let mut offers: HashMap<OfferKey, Arc<Offer>> = HashMap::new();
     for batch in todo.chunks((*PARALLEL * 4).max(1)) {
         // Owners are read at each batch: one set after is refused at commit, and the run stops.
         let owned: HashSet<String> = store
@@ -448,11 +448,12 @@ async fn read_batches(
             let Some(kind) = episode_types::of(&ep) else {
                 continue;
             };
-            let offer = match offers.get(kind.name()) {
+            let k = (kind.name(), statements(ready.contract.style.as_ref(), &ep));
+            let offer = match offers.get(&k) {
                 Some(o) => o.clone(),
                 None => {
-                    let o = Arc::new(Offer::new(ex, &base, &ready.contract, kind)?);
-                    offers.insert(kind.name(), o.clone());
+                    let o = Arc::new(Offer::new(ex, &base, &ready.contract, kind, k.1)?);
+                    offers.insert(k, o.clone());
                     o
                 }
             };

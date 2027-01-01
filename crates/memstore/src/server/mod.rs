@@ -22463,7 +22463,7 @@ async fn doctor_report(
         "schema_extract": crate::extract::goals::session_schema_contract(&session).map(|c| json!({
             "version": c.version, "sources": c.sources, "facts_per_episode": c.facts_per_episode,
             "facts_per_1000_chars": c.facts_per_1000_chars,
-            "outcomes": c.outcomes,
+            "outcomes": c.outcomes, "style": c.style,
         })),
     }))
 }

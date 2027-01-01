@@ -103,8 +103,9 @@ pub struct Contract {
     pub facts_per_1000_chars: Option<u32>,
     /// Which episodes it writes what the text reports happened for (`extract.outcomes`).
     pub outcomes: schema::Outcomes,
-    /// How its facts are written (`extract.style`): `statements` ([`super::statements`]), else the catalog's.
-    pub style: Option<String>,
+    /// How its facts are written (`extract.style`): as statements ([`super::statements`]), all or some sources'
+    /// ([`statements`]), else the catalog's.
+    pub style: Option<schema::Style>,
     /// Who writes the episodes (`extract.writer`): the id their facts are about, and the names they go by.
     pub writer: Option<schema::Writer>,
     /// Whether its reads are reconciled with what memory holds (`extract.reconcile`): repeats dropped, what a fact
@@ -200,7 +201,8 @@ pub async fn contract_on(store: &Store, scope: &Scope, branch: &str) -> Result<O
 pub const UPGRADE_ACTOR: &str = "memstore:schema-upgrade";
 
 /// Moves `scope`'s main to the newest version of its built-in schema, once a process: where the schema it has is an
-/// earlier version of a built-in exactly as it shipped ([`schema::builtin_past`]), no one changed it, so it is the
+/// earlier version of a built-in that upgrades itself ([`schema::SELF_UPGRADING`]) exactly as it shipped
+/// ([`schema::builtin_past`]), no one changed it, so it is the
 /// built-in and nothing of anyone's, and setting the newest is what its admin would do on upgrading the engine. Only
 /// where the newer is no breaking change ([`Store::set_schema`] checks) and no entity has an owner to review it
 /// ([`crate::schema_change::owned`]). A schema anyone wrote, or changed, is never touched.
@@ -223,6 +225,9 @@ async fn upgraded(store: &Store, scope: &Scope) -> Result<Option<String>> {
     let Some(have) = store.schema(scope, MAIN).await? else {
         return Ok(None);
     };
+    if !schema::SELF_UPGRADING.contains(&have.name.as_str()) {
+        return Ok(None);
+    }
     let Some(text) = schema::builtin(&have.name) else {
         return Ok(None);
     };
@@ -248,6 +253,34 @@ async fn upgraded(store: &Store, scope: &Scope) -> Result<Option<String>> {
         have.name, have.version, newest.version
     )))
 }
+
+/// Whether `ep`'s facts are written as statements under `style` (a schema's `extract.style`), rather than with its
+/// type's catalog.
+pub(super) fn statements(style: Option<&schema::Style>, ep: &Episode) -> bool {
+    style.is_some_and(|s| s.statements(&ep.source, || internal_meeting(ep)))
+}
+
+/// Whether `ep` is a meeting of our own people alone: it lists who was on it, each is one of ours (`rep:`, as the
+/// connector files them), and it is about no one we sell to. Anything less sure is not, and keeps its catalog.
+fn internal_meeting(ep: &Episode) -> bool {
+    let Some(kind) = episode_types::of(ep) else {
+        return false;
+    };
+    let ours = |id: &str| id.starts_with("rep:");
+    let theirs = |id: &str| {
+        ["deal:", "account:", "contact:", "lead:"]
+            .iter()
+            .any(|t| id.starts_with(t))
+    };
+    let people = kind.header(ep).people;
+    !people.is_empty()
+        && people.iter().all(|(id, _)| ours(id))
+        && !ep.about.iter().any(|a| theirs(a))
+}
+
+/// What an offer is made for: an episode type, and whether its facts are statements. Two episodes of one type read
+/// in two styles are two offers.
+pub(super) type OfferKey = (&'static str, bool);
 
 /// Whether the schema's contract reads this episode: then it is the contract's to extract, and goal-blind
 /// extraction leaves it.
@@ -319,8 +352,9 @@ impl Offer {
         base: &Schema,
         contract: &Contract,
         kind: &'static dyn EpisodeType,
+        statements: bool,
     ) -> Result<Self> {
-        let mut o = Self::schema_offer(base, kind, contract.clone(), String::new())?;
+        let mut o = Self::schema_offer(base, kind, contract.clone(), statements)?;
         let h: String = Sha256::digest(serde_json::to_vec(&o.offered)?)
             .iter()
             .take(4)
@@ -342,13 +376,14 @@ impl Offer {
     /// both declare a predicate, the schema's stands, as the commit will check it). An episode about nothing (a
     /// note) may name subjects of any of its types that aren't items, by what they are ([`discovered`]): with no
     /// contract to say what to read, the schema is still what says what to find. Facts it finds are typed, not refused one by one.
-    /// Written in the style the schema's `extract` asks (`statements`), as what its contract reads is, and with its
+    /// Written in the style the schema's `extract` asks of it (`statements`), as what its contract reads is, and with its
     /// facts per episode: the schema's guidance, which the prompt carries, describes facts in that style, so an
     /// offer of the catalog's predicates beside it had the model write statements its checks then refused.
     pub(super) fn of_schema(
         ex: &Extractor,
         base: &Schema,
         kind: &'static dyn EpisodeType,
+        statements: bool,
     ) -> Result<Self> {
         let x = base.extract.as_ref();
         let contract = Contract {
@@ -363,7 +398,7 @@ impl Offer {
             // Goal-blind reads are reconciled by their own run.
             reconcile: false,
         };
-        let mut o = Self::schema_offer(base, kind, contract, String::new())?;
+        let mut o = Self::schema_offer(base, kind, contract, statements)?;
         // An episode the schema's sources don't name, here because nothing claimed it, is read with the types of
         // the built-in schema `extract.others.read_with` names, and its guidance, in place of the schema's own: a
         // sales memory's pull requests, sessions and engineering channels are read as engineering, not offered
@@ -382,12 +417,21 @@ impl Offer {
                 types: types.clone(),
                 ..with.clone()
             };
-            o.checked = overlay(Some(&o.checked), &laid)?;
-            o.adds = overlay(Some(&o.adds), &laid)?;
-            o.offered.types = types
-                .into_iter()
-                .map(|(t, d)| (t.clone(), base.types.get(&t).cloned().unwrap_or(d)))
-                .collect();
+            if statements {
+                // A sentence's subject is any type the memory has, so both schemas' types take the kinds. Only the
+                // guidance is the other schema's alone.
+                let both = overlay(Some(base), &laid)?;
+                o = Self::schema_offer(&both, kind, o.contract, true)?;
+                // The other schema's types first: what they are marked (`org_knowledge`) is theirs to say.
+                o.adds = overlay(Some(&laid), &o.adds)?;
+            } else {
+                o.checked = overlay(Some(&o.checked), &laid)?;
+                o.adds = overlay(Some(&o.adds), &laid)?;
+                o.offered.types = types
+                    .into_iter()
+                    .map(|(t, d)| (t.clone(), base.types.get(&t).cloned().unwrap_or(d)))
+                    .collect();
+            }
             o.offered.guidance = with.guidance.clone();
             let offered = &o.offered.types;
             o.discover.retain(|t| offered.contains_key(t));
@@ -409,9 +453,8 @@ impl Offer {
         base: &Schema,
         kind: &'static dyn EpisodeType,
         contract: Contract,
-        actor: String,
+        statements: bool,
     ) -> Result<Self> {
-        let statements = contract.style.as_deref() == Some(super::statements::STYLE);
         let catalog = if statements {
             super::statements::schema(base, kind)?
         } else {
@@ -449,7 +492,7 @@ impl Offer {
             checked,
             offered,
             adds: catalog,
-            actor,
+            actor: String::new(),
             delta_from: None,
             discover,
             statements,
@@ -2144,15 +2187,21 @@ pub(super) async fn run(
             }
             tried.extend(todo.iter().map(|e| e.episode_id.clone()));
             tried.extend(unreadable.iter().cloned());
-            // One offer per episode type the episodes are of.
-            let mut offers: BTreeMap<&'static str, Result<Arc<Offer>>> = BTreeMap::new();
+            // One offer per episode type the episodes are of, and style they are written in.
+            let mut offers: BTreeMap<OfferKey, Result<Arc<Offer>>> = BTreeMap::new();
+            let key = |ep: &Episode| {
+                episode_types::of(ep).map(|t| (t.name(), statements(g.style.as_ref(), ep)))
+            };
             // `keep` took only typed episodes.
-            for kind in todo.iter().filter_map(episode_types::of) {
-                offers.entry(kind.name()).or_insert_with(|| {
+            for ep in &todo {
+                let (Some(kind), Some(k)) = (episode_types::of(ep), key(ep)) else {
+                    continue;
+                };
+                offers.entry(k).or_insert_with(|| {
                     let base = base
                         .as_deref()
                         .context("the schema's contract needs the schema it was made with")?;
-                    Offer::new(ex, base, g, kind).map(|o| Arc::new(Offer { model, ..o }))
+                    Offer::new(ex, base, g, kind, k.1).map(|o| Arc::new(Offer { model, ..o }))
                 });
             }
             let listing = Listing::for_offers(
@@ -2173,16 +2222,14 @@ pub(super) async fn run(
             let mut failed: Vec<Extraction> = unreadable.into_iter().map(try_failed).collect();
             let jobs: Vec<(Episode, Arc<Offer>)> = todo
                 .into_iter()
-                .filter_map(
-                    |ep| match episode_types::of(&ep).and_then(|t| offers.get(t.name())) {
-                        Some(Ok(o)) => Some((ep, o.clone())),
-                        Some(Err(e)) => {
-                            eprintln!("extract {} with {as_said}: {e:#}", ep.episode_id);
-                            None
-                        }
-                        None => None,
-                    },
-                )
+                .filter_map(|ep| match key(&ep).and_then(|k| offers.get(&k)) {
+                    Some(Ok(o)) => Some((ep, o.clone())),
+                    Some(Err(e)) => {
+                        eprintln!("extract {} with {as_said}: {e:#}", ep.episode_id);
+                        None
+                    }
+                    None => None,
+                })
                 .collect();
             let results: Vec<(Episode, Arc<Offer>, Result<Found>)> = futures::stream::iter(jobs)
                 .map(|(ep, o)| async move {
@@ -2999,7 +3046,7 @@ pub async fn backfill(
     let waiting = super::calls::Waiting::new();
     let keep: &(dyn Fn(&Episode) -> bool + Send + Sync) =
         &|e| g.claims(e) && super::typed(scope, e) && waiting.lets(e);
-    let mut offers: HashMap<(u32, &'static str), Arc<Offer>> = HashMap::new();
+    let mut offers: HashMap<(u32, OfferKey), Arc<Offer>> = HashMap::new();
     let mut left = opts.max_episodes;
     let mut budget = None;
     while left > 0 {
@@ -3035,14 +3082,16 @@ pub async fn backfill(
                 continue;
             };
             let mut offer_for = |v: &Contract| -> Result<Arc<Offer>> {
-                if let Some(o) = offers.get(&(v.version, kind.name())) {
+                // In the style that version writes this episode in.
+                let k = (kind.name(), statements(v.style.as_ref(), &ep));
+                if let Some(o) = offers.get(&(v.version, k)) {
                     return Ok(o.clone());
                 }
                 let base = schemas
                     .get(&v.version)
                     .context("a version of the schema the backfill doesn't know")?;
-                let o = Arc::new(Offer::new(ex, base, v, kind)?);
-                offers.insert((v.version, kind.name()), o.clone());
+                let o = Arc::new(Offer::new(ex, base, v, kind, k.1)?);
+                offers.insert((v.version, k), o.clone());
                 Ok(o)
             };
             let full = match offer_for(&g) {

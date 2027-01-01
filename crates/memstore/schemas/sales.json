@@ -1,6 +1,6 @@
 {
   "name": "sales",
-  "version": 7,
+  "version": 8,
   "description": "B2B sales memory: deals, accounts, contacts and reps from the CRM, plus what calls, emails and notes say about them (stakeholders, commitments, objections, competitors, qualification).",
   "types": {
     "deal": {
@@ -305,6 +305,7 @@
     "others": {"read_with": "engineering"},
     "sources": {"prefixes": ["ampup:meeting:", "email:hubspot:", "slack:ampup:thread:", "mcp:remember_memory:", "hubspot:", "salesforce:", "dynamicsCRM:", "email:", "gong:", "fireflies:", "fathom:", "granola:", "calendar:"]},
     "aggregates": {"elements": {"meddpicc.champion": ["advocate"], "meddpicc.competition": ["competitor", "current_tool"], "meddpicc.decision_criteria": ["decision_criterion", "requirement"], "meddpicc.decision_process": ["decision_process_step", "decision_date", "decision_maker"], "meddpicc.economic_buyer": ["economic_buyer"], "meddpicc.identify_pain": ["pain", "compelling_event"], "meddpicc.metrics": ["close_rate", "avg_deal_size", "team_size", "desired_outcome"]}, "every": 1, "items": {"commitment": ["open", "done", "dropped"], "meeting_plan": ["proposed", "confirmed", "held", "superseded", "cancelled"], "objection": ["open", "handled"]}, "max_wait_minutes": 5, "plans": ["next_meeting", "due", "starts_at"], "subject": "deal"},
+    "style": {"statements": ["slack:", "email:", "gmail:", "outlook:", "linear:", "github:", "gitlab:", "git:"], "internal_meetings": ["ampup:meeting:", "gong:", "fireflies:", "fathom:", "granola:", "calendar:"]},
     "outcomes": ["slack:ampup:thread:", "mcp:remember_memory:"]
   }
 }
