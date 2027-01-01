@@ -4,6 +4,7 @@ import { browse, streamRun } from "./api";
 import { AddToMemoryDialog, RememberThis } from "./addToMemory";
 import { advice, Marked, SESSION, tool } from "./ask";
 import { entityName, humanize, short, when } from "./format";
+import { optionsOf, setOptions, useOption, viewOf } from "./hashOptions";
 import { EntityLink } from "./layouts";
 import { Markdown } from "./markdown";
 import { useOrgLabel } from "./orgLabel";
@@ -392,6 +393,17 @@ export function Agent({
     setDraft("");
     for (const [key, arm] of runs) runArm(at, question, key, arm, turns, asOf);
   };
+
+  // A link's question (`#/ask?q=…`, as a usage figure's) is asked once: it is dropped from the link as it is asked, so
+  // a reload or a step back doesn't ask it again. The link is read here, not the render's, so a second run of this finds it gone.
+  const [linked] = useOption("q");
+  useEffect(() => {
+    const q = optionsOf(location.hash).get("q");
+    if (!q || !viewOf(location.hash).startsWith("#/ask")) return;
+    setOptions({ q: null });
+    setMode("chat");
+    ask(q);
+  }, [linked]);
 
   /** "Run without memory" on one answer: that question on the No memory arm, in its own column. */
   const withoutMemory = (at: number) => {

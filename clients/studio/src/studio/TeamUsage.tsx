@@ -11,6 +11,8 @@ import type { Selection } from "../memory/types";
 import { EmptyState, ErrorState, Skeleton } from "../memory/ui";
 import { Seg } from "./listKit";
 import {
+  askAbout,
+  AskFigure,
   cornersOf,
   CornersOf,
   Choice,
@@ -490,7 +492,7 @@ const useCorners = (b?: Book) => useMemo(() => (b ? cornersOf(b) : { axes: [], t
 
 /* ---------- Team usage ---------- */
 
-function Meter({ s, id, was, onOpen }: { s: Side; id: string; was?: Side; onOpen?: () => void }) {
+function Meter({ s, id, was, onOpen, ask }: { s: Side; id: string; was?: Side; onOpen?: () => void; ask?: (m: Metric) => string }) {
   const m = metric(id);
   const say = (v: number) => sayOf(m, v);
   const [v, v0] = [s.figures[id], was?.figures[id]];
@@ -508,7 +510,7 @@ function Meter({ s, id, was, onOpen }: { s: Side; id: string; was?: Side; onOpen
         )}
         <HowTip m={m} sides={[{ ...s, name: "Here" }]} />
       </span>
-      <b>{v == null ? "—" : say(v)}</b>
+      <b>{v == null ? "—" : ask ? <AskFigure q={ask(m)}>{say(v)}</AskFigure> : say(v)}</b>
       {moved && <em className={v > v0 === up ? "tu-up" : "tu-down"}>was {say(v0)}</em>}
       <span className="tu-meter-bar">
         <i style={{ width: `${Math.min(1, v ?? 0) * 100}%` }} />
@@ -889,6 +891,8 @@ function Team({ sel, b, before, v, unit }: { sel: Selection; b: Book; before?: B
   const plans = b.people.some((p) => p.plans.length);
   // The figure open in the side panel, if any, by its id: how the work went (`isWork`), or one of the memory's.
   const [detail, setDetail] = useOption("detail");
+  // A figure of the team's opens Ask with a question about it.
+  const askTeam = (m: Metric) => askAbout(m, t, b.team ? `the ${b.team} team's` : "the team's", v.days, v.on);
   return (
     <div className="tu-grid">
       {isWork(detail) && (
@@ -962,15 +966,15 @@ function Team({ sel, b, before, v, unit }: { sel: Selection; b: Book; before?: B
               </span>
             </div>
             <div>
-              <b className="tu-big">{t.figures.perPr == null ? "—" : usd(t.figures.perPr)}</b>
+              <b className="tu-big">{t.figures.perPr == null ? "—" : <AskFigure q={askTeam(metric("perPr"))}>{usd(t.figures.perPr)}</AskFigure>}</b>
               <span className="tu-named">
                 {t.noPrice ? "cost not fully known" : t.costed < active ? `each at list price, for the ${t.costed} people fully counted` : "each, at list price"}
                 <HowTip m={metric("perPr")} sides={[{ ...t, name: "Here" }]} />
               </span>
             </div>
           </div>
-          <Meter s={t} id="well" was={t0} onOpen={() => setDetail("well")} />
-          {t.figures.green != null && <Meter s={t} id="green" was={t0} onOpen={() => setDetail("merged")} />}
+          <Meter s={t} id="well" was={t0} onOpen={() => setDetail("well")} ask={askTeam} />
+          {t.figures.green != null && <Meter s={t} id="green" was={t0} onOpen={() => setDetail("merged")} ask={askTeam} />}
         </div>
         {plans ? (
           <Plans b={b} agent={v.on.harness} />
@@ -988,15 +992,15 @@ function Team({ sel, b, before, v, unit }: { sel: Selection; b: Book; before?: B
               </span>
             </div>
             <div>
-              <b className="tu-big">{t.figures.stepped == null ? "—" : t.figures.stepped.toFixed(2)}</b>
+              <b className="tu-big">{t.figures.stepped == null ? "—" : <AskFigure q={askTeam(metric("stepped"))}>{t.figures.stepped.toFixed(2)}</AskFigure>}</b>
               <span className="tu-named">
                 times stepped in, each
                 <HowTip m={metric("stepped")} sides={[{ ...t, name: "Here" }]} />
               </span>
             </div>
           </div>
-          <Meter s={t} id="errors" was={t0} />
-          <Meter s={t} id="again" was={t0} />
+          <Meter s={t} id="errors" was={t0} ask={askTeam} />
+          <Meter s={t} id="again" was={t0} ask={askTeam} />
           {f.model != null && <p className="tu-small">A session can use several models, so how it went isn&apos;t split by one.</p>}
         </div>
         )}
@@ -1158,7 +1162,7 @@ export function TeamUsage({ sel }: { sel: Selection }) {
 const barOf = (m: Metric, s: Side) => along(m, s) ?? 0;
 
 /** A person's figures beside another's, or the team's middle; alone where there is neither. */
-function Figures({ a, other, you, vs, on, setOn }: { a: Side; other?: Side; you: string; vs: boolean; on: string | null; setOn: (id: string | null) => void }) {
+function Figures({ a, other, you, vs, on, setOn, ask }: { a: Side; other?: Side; you: string; vs: boolean; on: string | null; setOn: (id: string | null) => void; ask: (m: Metric, s: Side) => string }) {
   // One nobody here has, or that everyone has alike, says nothing.
   const { telling } = useContext(CornersOf);
   const rows = METRICS.filter((m) => telling.includes(m) && (a.figures[m.id] != null || other?.figures[m.id] != null));
@@ -1178,7 +1182,7 @@ function Figures({ a, other, you, vs, on, setOn }: { a: Side; other?: Side; you:
         return (
           <div key={m.id} role="row" className={`tu-hh-r${on === m.id ? " tu-on" : ""}`} onMouseEnter={() => setOn(m.id)} onMouseLeave={() => setOn(null)}>
             <span role="cell" className={win === 1 ? "tu-win" : ""}>
-              {x == null ? "—" : sayOf(m, x)}
+              {x == null ? "—" : <AskFigure q={ask(m, a)}>{sayOf(m, x)}</AskFigure>}
             </span>
             <span role="cell" className="tu-hh-m">
               <span className="tu-named">
@@ -1198,7 +1202,8 @@ function Figures({ a, other, you, vs, on, setOn }: { a: Side; other?: Side; you:
             </span>
             {other && (
               <span role="cell" className={win === 2 ? "tu-win" : ""}>
-                {y == null ? "—" : sayOf(m, y)}
+                {/* The team median is no one's work: it isn't asked about. */}
+                {y == null ? "—" : other.facts ? <AskFigure q={ask(m, other)}>{sayOf(m, y)}</AskFigure> : sayOf(m, y)}
               </span>
             )}
           </div>
@@ -1372,7 +1377,15 @@ function Profile({ sel, b, p, vs, own, v, unit }: { sel: Selection; b: Book; p: 
             {vs ? <h2>Head to head</h2> : <Summary a={a} mid={known} own={own} v={v} />}
             {vs && <Compare b={b} p={p} vs={vs} />}
           </div>
-          <Figures a={a} other={other ?? known} you={a.name} vs={!!vs} on={on} setOn={setOn} />
+          <Figures
+            a={a}
+            other={other ?? known}
+            you={a.name}
+            vs={!!vs}
+            on={on}
+            setOn={setOn}
+            ask={(m, s) => askAbout(m, s, s === a ? (own ? "my" : `${p.name}'s`) : `${s.name}'s`, v.days, v.on)}
+          />
           {f.model != null && <p className="tu-small">A session can use several models, so these aren&apos;t split by one.</p>}
         </div>
       </Panel>

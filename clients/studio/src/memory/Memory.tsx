@@ -79,8 +79,9 @@ import "../theme.css";
 //   #/schema/<type>             the Schema, a type picked
 //   #/goals                     the Goals
 //   #/lookup/<parts>/<question> Search › Look up: a question, and which of facts (f), advice (a), episodes (e) it uses
-//   #/ask                       Ask: an agent answers on arms (its conversation isn't in the link). Its links from
-//                               before were `#/playground`, and Look up's `#/ask/<parts>/<question>`: both still open.
+//   #/ask?q=<question>          Ask: an agent answers on arms (its conversation isn't in the link); `q`, a question it
+//                               asks on opening (a usage figure's). Its links from before were `#/playground`, and
+//                               Look up's `#/ask/<parts>/<question>`: both still open.
 //   #/handover                  Handover
 //   #/sessions?show=&user=      Traces: the reader's own (`mine`), everyone's (`all`) or the team's (`team`), a person
 //                               picked; `#/sessions/<agent>` the reader's own with one agent. An admin's opens on `all`.
