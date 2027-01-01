@@ -766,9 +766,9 @@ static ABOUTS: LazyLock<Mutex<HashMap<String, Option<Value>>>> = LazyLock::new(D
 const ABOUTS_MAX: usize = 20_000;
 
 /// What each of the parts `ids` says of its session, for those that say anything.
-async fn abouts(
+pub(crate) async fn abouts(
     store: &Store,
-    pinned: &Session,
+    scope: &Scope,
     ids: Vec<String>,
 ) -> Result<HashMap<String, Value>> {
     let mut out: HashMap<String, Value> = HashMap::new();
@@ -789,11 +789,7 @@ async fn abouts(
         return Ok(out);
     }
     let mut read: Vec<(String, Option<Value>)> = vec![];
-    let mut bodies = Box::pin(
-        store
-            .episode_body_stream(pinned.scope(), unread, READS)
-            .await?,
-    );
+    let mut bodies = Box::pin(store.episode_body_stream(scope, unread, READS).await?);
     while let Some((id, body)) = bodies.next().await {
         // A body that couldn't be read is asked for again next time.
         if let Some(b) = body {
@@ -981,7 +977,7 @@ pub async fn resume(
             .filter_map(|(parts, _)| parts.iter().rev().find(|p| !p.appended()))
             .map(|p| p.id.to_string())
             .collect();
-        let says = abouts(store, pinned, newest).await?;
+        let says = abouts(store, pinned.scope(), newest).await?;
         for (parts, repo) in theirs {
             let about = parts
                 .iter()

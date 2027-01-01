@@ -823,6 +823,129 @@ async fn page(store: &Store, scope: &Scope, k: &Kept, from: u64) -> Result<Read>
     })
 }
 
+/// Most of a person's transcripts in one repository looked at to find a chain's sessions ([`chain`]).
+const CHAIN: usize = 200;
+
+/// The chain `author`'s session `session` in `harness` is of, where their work was carried from agent to agent
+/// (`resume_session`): `app` and `session_id` name it (the session it began in), and `members` are its sessions in
+/// the order each took the work up, the last the one that holds it (`holds`). Each with when it took it up
+/// (`resumed_at`) and from which session (`from`), why it stopped (`stopped`), its checkout as its last part said it,
+/// when its last part was sent, its parts (the entry each starts at and when it was sent: no text) and
+/// the logged sessions that ran in it (`conversations`, by the id `conversation` takes). None where it is of no
+/// chain. Only that author's own transcripts are looked at (one that another person's session claims is never in
+/// theirs), ones forgotten or aged out are not there, and no part's text is answered: its reader is checked by the
+/// caller, as for [`read`], and the parts it was read from are the read's `episodes`, for its audit.
+pub async fn chain(
+    store: &Store,
+    scope: &Scope,
+    log: &[std::sync::Arc<crate::qa_log::Logged>],
+    author: &str,
+    harness: &str,
+    session: &str,
+) -> Result<Option<Read>> {
+    use crate::people::directory::user_id;
+    let author = user_id(author);
+    let mut theirs: Vec<Kept> = kept(store, scope)
+        .await?
+        .into_iter()
+        .filter(|k| user_id(&k.author) == author)
+        .collect();
+    let Some(me) = theirs
+        .iter()
+        .position(|k| k.harness == harness && k.session == session)
+    else {
+        return Ok(None);
+    };
+    let repo = theirs[me].repo.clone();
+    let last = |k: &Kept| k.parts.iter().map(|p| p.2).max().unwrap_or(0);
+    theirs.retain(|k| k.repo == repo);
+    theirs.sort_by_key(|k| std::cmp::Reverse(last(k)));
+    // The newest [`CHAIN`] of them, and the one asked of whatever its age.
+    let named = |k: &Kept| k.harness == harness && k.session == session;
+    let mut seen = 0;
+    theirs.retain(|k| {
+        seen += 1;
+        seen <= CHAIN || named(k)
+    });
+    // What each one's newest part a hook sent says of it.
+    let newest = |k: &Kept| {
+        k.parts
+            .iter()
+            .filter(|p| p.0 < APPENDED)
+            .max_by_key(|p| p.0)
+            .map(|p| p.1.clone())
+    };
+    let ids: Vec<String> = theirs.iter().filter_map(newest).collect();
+    let says = crate::turns::abouts(store, scope, ids).await?;
+    let about = |k: &Kept| newest(k).and_then(|id| says.get(&id).cloned());
+    let name = |v: &Value| {
+        Some((
+            v["app"].as_str()?.to_string(),
+            v["session_id"].as_str()?.to_string(),
+        ))
+    };
+    let chain_of = |k: &Kept| about(k).and_then(|a| name(&a["resumes"]["chain"]));
+    let root = theirs
+        .iter()
+        .find(|k| named(k))
+        .and_then(chain_of)
+        .unwrap_or((harness.to_string(), session.to_string()));
+    let is_root = |k: &Kept| k.harness == root.0 && k.session == root.1;
+    let taken = |k: &Kept| {
+        about(k)
+            .and_then(|a| a["resumes"]["at"].as_i64())
+            .unwrap_or(0)
+    };
+    let mut members: Vec<&Kept> = theirs
+        .iter()
+        .filter(|k| is_root(k) || chain_of(k).is_some_and(|c| c == root))
+        .collect();
+    if members.len() < 2 {
+        return Ok(None);
+    }
+    members.sort_by_key(|k| (taken(k), last(k)));
+    let holder = members.len() - 1;
+    let listed: Vec<Value> = members
+        .iter()
+        .enumerate()
+        .map(|(i, k)| {
+            let a = about(k).unwrap_or(Value::Null);
+            let mut parts: Vec<&(u64, String, i64)> = k.parts.iter().collect();
+            parts.sort_by_key(|p| p.0);
+            let conversations: Vec<&str> = log
+                .iter()
+                .filter(|l| user_id(&l.asker) == author)
+                .filter(|l| of_session(l) == Some((k.harness.as_str(), k.session.as_str())))
+                .map(|l| l.answer_id.as_str())
+                .collect();
+            let mut v = json!({
+                "app": k.harness,
+                "session_id": k.session,
+                "holds": i == holder,
+                "last_at": at(last(k)),
+                "parts": parts.iter().map(|p| json!({"from": p.0, "sent_at": at(p.2)})).collect::<Vec<_>>(),
+                "conversations": conversations,
+            });
+            if taken(k) > 0 {
+                v["resumed_at"] = json!(at(taken(k)));
+                v["from"] = json!({"app": a["resumes"]["app"], "session_id": a["resumes"]["session_id"]});
+            }
+            for key in ["stopped", "checkout"] {
+                if !a[key].is_null() {
+                    v[key] = a[key].clone();
+                }
+            }
+            v
+        })
+        .collect();
+    // What was read to say so: each member's newest part, for its first lines.
+    Ok(Some(Read {
+        value: json!({"app": root.0, "session_id": root.1, "repo": repo, "members": listed}),
+        episodes: members.iter().filter_map(|k| newest(k)).collect(),
+        author: members.first().map(|k| k.author.clone()),
+    }))
+}
+
 /// Rows of [`open_list`] on a page, unless the request asks for fewer or more, and the most it holds.
 const OPEN_PAGE: usize = 50;
 const OPEN_PAGE_MAX: usize = 200;
