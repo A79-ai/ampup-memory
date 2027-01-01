@@ -890,150 +890,157 @@ impl Store {
                 })
             })
             .collect::<Result<_>>()?;
-        // What each proposal's base reaches: walked once a base, by number ([`Ledger::reach`]) for a read that only
-        // shows governance. A publication check keeps the walk of the ledger.
-        enum Before<'a> {
-            Numbered(Reach),
-            Named(HashSet<&'a str>),
-        }
-        let held = HELD.try_with(|_| ()).is_ok();
-        let mut bases: HashMap<&[String], Before> = HashMap::new();
-        for p in &open {
-            bases.entry(&p.base).or_insert_with(|| match held {
-                true => Before::Numbered(reach_of(ledger, &p.base)),
-                false => Before::Named(ledger.reached(&p.base)),
-            });
-        }
-        // Whether main made `commit` since the base of proposal `n`.
-        let since = |n: usize, commit: &str| {
-            main.contains(commit)
-                && !state.metadata.contains(commit)
-                && !match &bases[&open[n].base[..]] {
-                    Before::Numbered(r) => r.contains(ledger.graph(), commit),
-                    Before::Named(ids) => ids.contains(commit),
-                }
-        };
-        crate::phases::mark("moved past bases walked");
-        // The proposals by what they are touched through: a key they change, a fact they name, and their evidence with
-        // what the values on their keys cite (what their owners reviewed as "before": an ACL change or a delete of one
-        // of those changes what they read). Rows are looked up by these, which few match, and only a match's commit is
-        // asked about: not every row of every commit since a base, for every proposal.
-        let mut by_key: HashMap<&str, HashMap<&str, Vec<usize>>> = HashMap::new();
-        let mut by_id: HashMap<&str, Vec<usize>> = HashMap::new();
-        let mut by_evidence: HashMap<&str, HashSet<usize>> = HashMap::new();
-        for (n, p) in open.iter().enumerate() {
-            for c in &p.changes {
-                if c["kind"] == "fact"
-                    && let (Some(e), Some(k)) = (c["entity"].as_str(), c["predicate"].as_str())
-                {
-                    by_key.entry(e).or_default().entry(k).or_default().push(n);
-                }
-                if let Some(id) = c["id"].as_str().or(c["fact_id"].as_str()) {
-                    by_id.entry(id).or_default().push(n);
-                }
-            }
-            for e in &p.evidence {
-                by_evidence.entry(e).or_default().insert(n);
-            }
-        }
-        // The rows of each facts batch on a key a proposal changes, with those proposals.
-        let on_keys: Vec<Vec<(usize, &Vec<usize>)>> = fact_cols
+        // All of it synchronous from here: on a large memory, off the async worker.
+        let many = facts
             .iter()
-            .map(|f| {
-                rows_where(&f.entity, |e| by_key.contains_key(e))
-                    .into_iter()
-                    .filter_map(|i| {
-                        let of = by_key[f.entity.value(i)].get(at(&f.predicate, i)?)?;
-                        Some((i, of))
-                    })
-                    .collect()
-            })
-            .collect();
-        for (f, rows) in fact_cols.iter().zip(&on_keys) {
-            for (i, of) in rows {
-                for e in at(&f.sources, *i).unwrap_or_default().split(',') {
-                    if !e.is_empty() {
-                        by_evidence.entry(e).or_default().extend(of.iter());
+            .chain(side.iter().flat_map(|(_, rows)| rows.iter()));
+        let many = many.map(RecordBatch::num_rows).sum::<usize>() >= crate::running::CPU_ROWS;
+        crate::running::cpu(many, || {
+            // What each proposal's base reaches: walked once a base, by number ([`Ledger::reach`]) for a read that only
+            // shows governance. A publication check keeps the walk of the ledger.
+            enum Before<'a> {
+                Numbered(Reach),
+                Named(HashSet<&'a str>),
+            }
+            let held = HELD.try_with(|_| ()).is_ok();
+            let mut bases: HashMap<&[String], Before> = HashMap::new();
+            for p in &open {
+                bases.entry(&p.base).or_insert_with(|| match held {
+                    true => Before::Numbered(reach_of(ledger, &p.base)),
+                    false => Before::Named(ledger.reached(&p.base)),
+                });
+            }
+            // Whether main made `commit` since the base of proposal `n`.
+            let since = |n: usize, commit: &str| {
+                main.contains(commit)
+                    && !state.metadata.contains(commit)
+                    && !match &bases[&open[n].base[..]] {
+                        Before::Numbered(r) => r.contains(ledger.graph(), commit),
+                        Before::Named(ids) => ids.contains(commit),
+                    }
+            };
+            crate::phases::mark("moved past bases walked");
+            // The proposals by what they are touched through: a key they change, a fact they name, and their evidence with
+            // what the values on their keys cite (what their owners reviewed as "before": an ACL change or a delete of one
+            // of those changes what they read). Rows are looked up by these, which few match, and only a match's commit is
+            // asked about: not every row of every commit since a base, for every proposal.
+            let mut by_key: HashMap<&str, HashMap<&str, Vec<usize>>> = HashMap::new();
+            let mut by_id: HashMap<&str, Vec<usize>> = HashMap::new();
+            let mut by_evidence: HashMap<&str, HashSet<usize>> = HashMap::new();
+            for (n, p) in open.iter().enumerate() {
+                for c in &p.changes {
+                    if c["kind"] == "fact"
+                        && let (Some(e), Some(k)) = (c["entity"].as_str(), c["predicate"].as_str())
+                    {
+                        by_key.entry(e).or_default().entry(k).or_default().push(n);
+                    }
+                    if let Some(id) = c["id"].as_str().or(c["fact_id"].as_str()) {
+                        by_id.entry(id).or_default().push(n);
+                    }
+                }
+                for e in &p.evidence {
+                    by_evidence.entry(e).or_default().insert(n);
+                }
+            }
+            // The rows of each facts batch on a key a proposal changes, with those proposals.
+            let on_keys: Vec<Vec<(usize, &Vec<usize>)>> = fact_cols
+                .iter()
+                .map(|f| {
+                    rows_where(&f.entity, |e| by_key.contains_key(e))
+                        .into_iter()
+                        .filter_map(|i| {
+                            let of = by_key[f.entity.value(i)].get(at(&f.predicate, i)?)?;
+                            Some((i, of))
+                        })
+                        .collect()
+                })
+                .collect();
+            for (f, rows) in fact_cols.iter().zip(&on_keys) {
+                for (i, of) in rows {
+                    for e in at(&f.sources, *i).unwrap_or_default().split(',') {
+                        if !e.is_empty() {
+                            by_evidence.entry(e).or_default().extend(of.iter());
+                        }
                     }
                 }
             }
-        }
-        let mut touched = vec![false; open.len()];
-        let mut touch = |n: usize, commit: Option<&str>| {
-            touched[n] = touched[n] || commit.is_some_and(|c| since(n, c));
-        };
-        for (f, keyed) in fact_cols.iter().zip(&on_keys) {
-            for (i, of) in keyed {
-                of.iter().for_each(|n| touch(*n, at(&f.commit, *i)));
-            }
-            for i in rows_where(&f.fact, |x| by_id.contains_key(x)) {
-                let of = &by_id[f.fact.value(i)];
-                of.iter().for_each(|n| touch(*n, at(&f.commit, i)));
-            }
-            let cites = |s: &str| s.split(',').any(|e| by_evidence.contains_key(e));
-            for i in rows_where(&f.sources, cites) {
-                for of in f
-                    .sources
-                    .value(i)
-                    .split(',')
-                    .filter_map(|e| by_evidence.get(e))
-                {
+            let mut touched = vec![false; open.len()];
+            let mut touch = |n: usize, commit: Option<&str>| {
+                touched[n] = touched[n] || commit.is_some_and(|c| since(n, c));
+            };
+            for (f, keyed) in fact_cols.iter().zip(&on_keys) {
+                for (i, of) in keyed {
+                    of.iter().for_each(|n| touch(*n, at(&f.commit, *i)));
+                }
+                for i in rows_where(&f.fact, |x| by_id.contains_key(x)) {
+                    let of = &by_id[f.fact.value(i)];
                     of.iter().for_each(|n| touch(*n, at(&f.commit, i)));
                 }
-            }
-        }
-        crate::phases::mark("moved past facts scanned");
-        for (table, rows) in &side {
-            for b in rows.iter() {
-                let Some(commits) = text(b, "commit_id") else {
-                    continue;
-                };
-                // A schema change, or an extractor's withdrawal, touches every proposal.
-                let all: Vec<usize> = match *table {
-                    SCHEMAS => (0..b.num_rows()).collect(),
-                    EPISODES => vec![],
-                    _ => text(b, "actor_prefix").map_or(vec![], |c| rows_where(&c, |_| true)),
-                };
-                for i in all {
-                    (0..open.len()).for_each(|n| touch(n, at(&commits, i)));
-                }
-                if *table == SCHEMAS {
-                    continue;
-                }
-                if *table != EPISODES
-                    && let Some(facts) = text(b, "fact_id")
-                {
-                    for i in rows_where(&facts, |x| by_id.contains_key(x)) {
-                        let of = &by_id[facts.value(i)];
-                        of.iter().for_each(|n| touch(*n, at(&commits, i)));
-                    }
-                }
-                if let Some(episodes) = text(b, "episode_id") {
-                    for i in rows_where(&episodes, |e| by_evidence.contains_key(e)) {
-                        let of = &by_evidence[episodes.value(i)];
-                        of.iter().for_each(|n| touch(*n, at(&commits, i)));
+                let cites = |s: &str| s.split(',').any(|e| by_evidence.contains_key(e));
+                for i in rows_where(&f.sources, cites) {
+                    for of in f
+                        .sources
+                        .value(i)
+                        .split(',')
+                        .filter_map(|e| by_evidence.get(e))
+                    {
+                        of.iter().for_each(|n| touch(*n, at(&f.commit, i)));
                     }
                 }
             }
-        }
-        let mut out = HashSet::new();
-        for (p, touched) in open.iter().zip(&touched) {
-            if !touched {
-                out.insert(p.id.clone());
+            crate::phases::mark("moved past facts scanned");
+            for (table, rows) in &side {
+                for b in rows.iter() {
+                    let Some(commits) = text(b, "commit_id") else {
+                        continue;
+                    };
+                    // A schema change, or an extractor's withdrawal, touches every proposal.
+                    let all: Vec<usize> = match *table {
+                        SCHEMAS => (0..b.num_rows()).collect(),
+                        EPISODES => vec![],
+                        _ => text(b, "actor_prefix").map_or(vec![], |c| rows_where(&c, |_| true)),
+                    };
+                    for i in all {
+                        (0..open.len()).for_each(|n| touch(n, at(&commits, i)));
+                    }
+                    if *table == SCHEMAS {
+                        continue;
+                    }
+                    if *table != EPISODES
+                        && let Some(facts) = text(b, "fact_id")
+                    {
+                        for i in rows_where(&facts, |x| by_id.contains_key(x)) {
+                            let of = &by_id[facts.value(i)];
+                            of.iter().for_each(|n| touch(*n, at(&commits, i)));
+                        }
+                    }
+                    if let Some(episodes) = text(b, "episode_id") {
+                        for i in rows_where(&episodes, |e| by_evidence.contains_key(e)) {
+                            let of = &by_evidence[episodes.value(i)];
+                            of.iter().for_each(|n| touch(*n, at(&commits, i)));
+                        }
+                    }
+                }
             }
-        }
-        if governance_oracle() {
-            let was = moved_past_each(&open, main, ledger, state, &facts, &side)?;
-            if was != out {
-                eprintln!(
-                    "governance oracle: main moved past {out:?} of the open proposals in {scope} in one pass, {was:?} checked one by one"
-                );
-                anyhow::bail!(
-                    "governance oracle: the open proposals main moved past in {scope} differ from a check of each"
-                );
+            let mut out = HashSet::new();
+            for (p, touched) in open.iter().zip(&touched) {
+                if !touched {
+                    out.insert(p.id.clone());
+                }
             }
-        }
-        Ok(out)
+            if governance_oracle() {
+                let was = moved_past_each(&open, main, ledger, state, &facts, &side)?;
+                if was != out {
+                    eprintln!(
+                        "governance oracle: main moved past {out:?} of the open proposals in {scope} in one pass, {was:?} checked one by one"
+                    );
+                    anyhow::bail!(
+                        "governance oracle: the open proposals main moved past in {scope} differ from a check of each"
+                    );
+                }
+            }
+            Ok(out)
+        })
     }
 
     /// The scope's ledger: as this server holds it for a read that only shows governance ([`HELD`]), read once per
