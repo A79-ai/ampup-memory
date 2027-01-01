@@ -1205,6 +1205,32 @@ pub(super) async fn prime(
     Ok(settled_now)
 }
 
+/// Whether an ask of this reader's would be answered from their whole answer as it is kept, every part in it: a
+/// start's later pass leaves out those its first one made ([`super::home_readers::prime_latest`]), which the loop works
+/// out again as main moves. Watched from now on all the same, as [`prime`] has them: their other reads are made again
+/// ahead only while they are ([`watched_users`]).
+pub(super) async fn made_already(
+    state: &Arc<State>,
+    store: &Store,
+    scope: &Scope,
+    reader: crate::browse::Reader<'_>,
+    via: &SignIn,
+    superuser: bool,
+) -> bool {
+    let key = standing(store, scope, reader, via, superuser).await.key;
+    watch(state, scope, reader, via, superuser, &key);
+    let ns = scope.namespace();
+    if AHEAD.may_peek(&ns, &key, KEPT_FOR).is_err() {
+        return false;
+    }
+    let Ok((at, _, _)) = state_now(store, scope).await else {
+        return false;
+    };
+    AHEAD
+        .peek_within(&ns, &key, &at, KEPT_FOR)
+        .is_some_and(|(kept, _, _)| settled(&kept))
+}
+
 /// Works out the answers of a memory's watched readers ahead, while any is watched: at most [`PER_RUN`] a run, the one
 /// worked out longest ago (or never) first, and at most one run of its org every [`RUN_EVERY`]; or, while any has none
 /// kept, [`COLD_PER_RUN`] of those at once, the latest to ask first, a run every [`COLD_EVERY`].
