@@ -1,5 +1,6 @@
 //! A folder of notes: Markdown and text files (`.md`, `.markdown`, `.txt`), such as an Obsidian vault. Each note
-//! is one episode under `file:<folder>/<path in it>`, dated by its modification time. Its YAML frontmatter is kept
+//! is one episode under `file:<folder>/<path in it>`. It is dated by the first valid frontmatter value in
+//! updated, modified, date, created order, or by its modification time if none is valid. Its YAML frontmatter is kept
 //! as its properties (under its heading, as `key: value` lines, as written), and `[[wikilinks]]`, tags and
 //! everything else in the text are kept as they are. Hidden folders (`.obsidian`, `.git`, `.trash`) and the
 //! dependency folders tools leave behind are skipped.
@@ -66,12 +67,16 @@ pub fn read(path: &Path) -> Result<Found> {
             });
             continue;
         };
-        let at = meta
-            .modified()
-            .ok()
-            .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_micros() as i64)
-            .filter(|t| *t > 0);
+        let text = text.replace("\r\n", "\n");
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        let (props, body) = frontmatter(text);
+        let at = frontmatter_date(&props).or_else(|| {
+            meta.modified()
+                .ok()
+                .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
+                .and_then(|d| i64::try_from(d.as_micros()).ok())
+                .filter(|t| *t > 0)
+        });
         let Some(at) = at else {
             found.skip(Reason {
                 one: "file with no modification time",
@@ -79,9 +84,6 @@ pub fn read(path: &Path) -> Result<Found> {
             });
             continue;
         };
-        let text = text.replace("\r\n", "\n");
-        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-        let (props, body) = frontmatter(text);
         if body.trim().is_empty() && props.is_empty() {
             found.skip(Reason {
                 one: "empty file",
@@ -139,4 +141,30 @@ fn frontmatter(text: &str) -> (Vec<String>, &str) {
         offset += line.len();
     }
     (vec![], text)
+}
+
+/// The first usable date in priority order, regardless of property order in the note.
+fn frontmatter_date(props: &[String]) -> Option<i64> {
+    ["updated", "modified", "date", "created"]
+        .iter()
+        .find_map(|key| {
+            props
+                .iter()
+                .filter_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    (name == *key).then_some(value.trim())
+                })
+                .find_map(|value| {
+                    let value = value
+                        .strip_prefix('"')
+                        .and_then(|v| v.strip_suffix('"'))
+                        .or_else(|| {
+                            value
+                                .strip_prefix(char::from(39))
+                                .and_then(|v| v.strip_suffix(char::from(39)))
+                        })
+                        .unwrap_or(value);
+                    time::parse(value).filter(|t| *t > 0)
+                })
+        })
 }
