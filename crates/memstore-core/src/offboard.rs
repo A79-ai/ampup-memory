@@ -2643,6 +2643,7 @@ impl Store {
             if ids.is_empty() {
                 break;
             }
+            let asked = ids.len();
             self.check_fence()?;
             let tx = Transaction::new(&table);
             let result = tx
@@ -2662,8 +2663,17 @@ impl Store {
                             // (`loads::pace_update`), so a few of them span a minute.
                             || (attempt < 6 && crate::loads::commit_throttled(&e))) => {}
                 Err(e) => {
-                    return Err(e)
-                        .with_context(|| format!("expire the replaced snapshots of {ident}"));
+                    // Another sweep of the same rewrite may have taken them since this one read the table, which a
+                    // catalog can refuse as a bad request: fewer left means the next look finishes it, or asks for
+                    // what is left.
+                    let left = self.load_fresh(ident).await.map_or(asked, |t| {
+                        let left = t.metadata().snapshots();
+                        left.filter(|s| replaced.contains(&s.snapshot_id())).count()
+                    });
+                    if left >= asked {
+                        return Err(e)
+                            .with_context(|| format!("expire the replaced snapshots of {ident}"));
+                    }
                 }
             }
         }
