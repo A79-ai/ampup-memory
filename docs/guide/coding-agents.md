@@ -231,7 +231,11 @@ fetches once from nodejs.org (a 50 to 90 MB download, checked against a pinned c
 runs with no network access and can write only to its own cache.
 
 The first send covers the last 60 days, some of which may be from before the org turned it on; later ones cover what is
-new. It counts every session of those agents on the machine, whichever project or org it was for. It names a git repository
+new. It counts what those agents used on the machine, whichever project or org it was for, while the member was signed in
+there. The logs don't say who that was, so the client keeps a list on the machine of which account was signed in and
+since when, and never sends it. Use while nobody was signed in, or while the list can't tell who was, is counted for
+nobody. A day from before the list began is sent as all the machine used; where two members sent the same day of the same
+machine that way, whose it was isn't known, and the pages show what the hooks recorded instead. It names a git repository
 only where one of the person's own remembered sessions already named it to the memory: use anywhere else, a project of
 their own among it, is counted as in no known repository. Repositories are told apart by name alone, so two of one
 name are one. Once no remembered session names a repository, its name is shown on no use either.
@@ -241,6 +245,10 @@ name), and for each agent its plan's name and the share used that the agent itse
 doesn't). A model is sent by the last part of its
 id, and as `other` where that isn't a plain name. Never a prompt, a file's path, a folder's name, a session or an account. It goes to your org's memory server and
 nowhere else.
+
+A machine's totals and the hooks may know of different calls of one day, as each can miss some: the larger count is shown,
+never both added. What hooks recorded on another machine is added: a session's usage is sent with the random id
+its machine sends these totals under.
 
 Where neither these totals nor the hooks say what a Claude Code session used, the pages take it from
 [its telemetry](#claude-codes-own-telemetry-as-well), if its person sends that with a key of their own: a member with no plugin, or a

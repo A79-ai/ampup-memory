@@ -1732,7 +1732,7 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     // whoever sent it, and read as the rest of their usage is.
     let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
     let sent = |skill: &str| {
-        json!({"machine": "m-1", "days": [{"day": today,
+        json!({"machine": "m-1", "days": [{"day": today, "split": true,
             "use": [{"agent": "antigravity", "model": "gemini-3.1-pro", "input": 9, "output": 1, "calls": 1}],
             "work": [{"agent": "antigravity", "kind": "coding", "turns": 1, "tokens": 10}],
             "skills": [{"agent": "antigravity", "name": skill, "turns": 1}]}],
@@ -1803,8 +1803,11 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     }
     let (_, raw) = usage(person("carol@acme.com"), Value::Null).await;
     assert!(
-        raw.contains("xqcarolskill") && !raw.contains("xqbobskill") && !raw.contains("xqforged"),
-        "carol reads hers alone: {raw}"
+        raw.contains("xqcarolskill")
+            && !raw.contains("xqbobskill")
+            && !raw.contains("xqforged")
+            && !raw.contains("m-1"),
+        "carol reads hers alone, and no machine: {raw}"
     );
     let (_, raw) = usage(person("bob@acme.com"), json!({"user": "carol@acme.com"})).await;
     assert!(

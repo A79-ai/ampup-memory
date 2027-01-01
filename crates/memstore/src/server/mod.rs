@@ -11766,8 +11766,10 @@ async fn handle(
             return Ok(reply(
                 StatusCode::OK,
                 // `by_agent`: a kind of work and a skill may name the agent they were in. `failures`: a machine that
-                // can't work its totals out may say so.
-                json!({"local_usage": true, "repos": repos.of(&who), "by_agent": true, "failures": true}),
+                // can't work its totals out may say so. `split`: a day may be marked as the person's alone. `you`: the
+                // caller, as the memory names them, whichever of their sign-ins or keys this is.
+                json!({"local_usage": true, "repos": repos.of(&who), "by_agent": true, "failures": true,
+                       "split": true, "you": crate::auth::acl::norm_id(who.user().trim())}),
             ));
         }
         if !args["failed"].is_null() {

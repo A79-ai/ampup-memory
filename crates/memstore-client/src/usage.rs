@@ -18,6 +18,11 @@
 //!   the names their own sessions gave it, and use anywhere else is sent as naming none. So no project of theirs is
 //!   named that a session of theirs hasn't.
 //!
+//! - **Only what the person used while signed in is theirs.** The logs hold the work of everyone who signed in on this
+//!   machine and don't say whose any of it is, so each call is counted for who was signed in when it was made, by this
+//!   machine's own list ([`crate::signins`]). That holds for the days the list covers whole, which are sent marked
+//!   `split`; one from before it is sent as all the machine's, which the memory counts only where nobody else sent it.
+//!
 //! It holds the logs it reads in memory, so a long stretch is read [`WINDOW`] days at a time, the newest first, each in a
 //! process of its own and sent before the next is read. Days that can't be read together are read one by one, and one
 //! that can't be read alone is left out, not the rest ([`collect_and_send`]).
@@ -91,6 +96,11 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// Keeps who is signed in on this machine now, where no hook may say it (an agent without any).
+pub fn signed_in() {
+    crate::signins::seen(&Client::from_env(Duration::ZERO));
+}
+
 /// At a session's start: a detached copy of this binary collects and sends (`usage`), and the hook goes on at once.
 pub fn in_background() {
     if !on() {
@@ -143,7 +153,10 @@ impl State {
     async fn of(client: &Client) -> Self {
         let (server, org) = client.place();
         // Two people of one org may share a machine: what one sent says nothing of the other's.
-        let who = client.signed_in_user().await.unwrap_or_default();
+        let who = match client.signed_in_user().await {
+            Some(u) => u,
+            None => client.signs_as().unwrap_or_default().to_string(),
+        };
         let key = hex(&sha2::Sha256::digest(
             format!("{server}\n{}\n{who}", org.unwrap_or_default()).as_bytes(),
         ));
@@ -154,6 +167,18 @@ impl State {
             .filter(Value::is_object)
             .unwrap_or_else(|| json!({}));
         Self { file, v }
+    }
+
+    /// The accounts of this state's person on this machine: its own, and any other the memory said is the same one.
+    fn accounts(&self) -> BTreeSet<String> {
+        let others = std::fs::read_dir(dir()).into_iter().flatten().flatten();
+        others
+            .filter(|f| f.file_name().to_string_lossy().starts_with("sent-"))
+            .filter_map(|f| serde_json::from_slice::<Value>(&std::fs::read(f.path()).ok()?).ok())
+            .filter(|v| v["you"].is_string() && v["you"] == self.v["you"])
+            .chain([self.v.clone()])
+            .filter_map(|v| v["account"].as_str().map(String::from))
+            .collect()
     }
 
     fn save(&self) -> Result<()> {
@@ -188,9 +213,15 @@ pub async fn run() -> Result<()> {
     if !client.has_server() {
         return Ok(());
     }
+    let (account, user) = (
+        crate::signins::account(&client),
+        client.signed_in_user().await,
+    );
+    crate::signins::seen(&client);
     let mut state = State::of(&client).await;
     let mut repos = Repos::default();
     let mut by_agent = false;
+    let mut split = false;
     let mut told_of_failures = false;
     // Asked first: where the org doesn't take it (or its server is from before this), nothing is fetched or read.
     let asked = client.post("/usage/local", &json!({"check": true})).await;
@@ -199,10 +230,24 @@ pub async fn run() -> Result<()> {
         // would otherwise use up every turn of the person's own sign-in.
         let _ = std::fs::remove_file(tried());
     }
+    // Another signed in meanwhile: what was answered is that one's.
+    if client.signed_in_user().await != user {
+        return Ok(());
+    }
     let takes = match asked {
         Ok(v) => {
             repos = Repos::of(&v["repos"]);
             by_agent = v["by_agent"] == true;
+            split = v["split"] == true;
+            // The same person may sign as more than one account here: with a sign-in, and with a key of theirs.
+            state.v["account"] = json!(account);
+            state.v["you"] = v["you"]
+                .as_str()
+                .map(|y| {
+                    let (server, org) = client.place();
+                    crate::signins::digest(&format!("{server}\n{}\n{y}", org.unwrap_or_default()))
+                })
+                .into();
             told_of_failures = v["failures"] == true;
             v["local_usage"] == true
         }
@@ -219,6 +264,9 @@ pub async fn run() -> Result<()> {
     if !takes || waits {
         return Ok(());
     }
+    // A day from before this keeps what was sent of it unless it is read again in its turn: what was read of it then
+    // isn't known, and its logs may be gone since.
+    let sent_to = state.v["last_day"].as_i64().map(|d| date(d - 2));
     // One known only since the last send names use sent before it was: those days are worked out again.
     let told = Repos::of(&state.v["repos"]);
     if repos.0.iter().any(|r| !told.0.contains(r))
@@ -231,7 +279,25 @@ pub async fn run() -> Result<()> {
     }
     state.v["repos"] = json!(repos.0);
     state.v["by_agent"] = json!(by_agent);
-    let failed = match collect_and_send(&client, &mut state, &repos, by_agent).await {
+    let takes = Takes {
+        repos,
+        by_agent,
+        split,
+        sent_to,
+        account,
+        user,
+        theirs: state.accounts(),
+    };
+    // A memory that takes split days only now: those the list covers are read again.
+    if split
+        && state.v["split"] != true
+        && let Ok(list) = crate::signins::SignIns::read()
+        && let (Some(d), Some(from)) = (state.v["last_day"].as_i64(), whole_from(&list))
+    {
+        state.v["last_day"] = json!(d.min(from + 2));
+    }
+    state.v["split"] = json!(split);
+    let failed = match collect_and_send(&client, &mut state, &takes).await {
         Ok(()) => return Ok(()),
         Err(e) => e,
     };
@@ -259,14 +325,10 @@ pub async fn run() -> Result<()> {
 /// cut off goes on where it stopped. Days that can't be read together are read one by one, and one that can't be read
 /// alone is left out (`unread`) and the rest read: it is tried again after [`AFTER_FAILURE`], or by another version
 /// of this client. Fails by the first of those, once all is done.
-async fn collect_and_send(
-    client: &Client,
-    state: &mut State,
-    repos: &Repos,
-    by_agent: bool,
-) -> Result<()> {
+async fn collect_and_send(client: &Client, state: &mut State, takes: &Takes) -> Result<()> {
     let today = (now() / 86_400) as i64;
     let oldest = today - FIRST_DAYS + 1;
+    crate::signins::prune(oldest * DAY_MS);
     let listed = |v: &Value| -> BTreeSet<i64> {
         (v.as_array().into_iter().flatten())
             .filter_map(Value::as_i64)
@@ -303,13 +365,13 @@ async fn collect_and_send(
             .take_while(|d| todo.contains(d))
             .last()
             .unwrap_or(last);
-        match scan(&node, (from, last), today, began).await {
+        match scan(&node, (from, last), today, began, takes).await {
             Ok(mut found) => {
                 if last < today {
                     // As they stand now: the newest days' scan said so.
                     found["plans"] = Value::Null;
                 }
-                if !send(client, state, &found, repos, by_agent).await? {
+                if !send(client, state, &found, takes).await? {
                     return Ok(());
                 }
                 todo.retain(|d| *d < from);
@@ -352,8 +414,10 @@ async fn collect_and_send(
     }
     // A day no longer collected needs no hash.
     let before = date(oldest - 1);
-    if let Some(d) = state.v["days"].as_object_mut() {
-        d.retain(|k, _| *k >= before);
+    for of in ["days", "read"] {
+        if let Some(d) = state.v[of].as_object_mut() {
+            d.retain(|k, _| *k >= before);
+        }
     }
     state.save()?;
     failed.map_or(Ok(()), Err)
@@ -361,13 +425,31 @@ async fn collect_and_send(
 
 /// Runs the collector over the days `from` to `last`, of a collection whose scans `began` then. `today` goes on to now,
 /// which may be past midnight by the time it is read.
-async fn scan(node: &Path, (from, last): (i64, i64), today: i64, began: Instant) -> Result<Value> {
+async fn scan(
+    node: &Path,
+    (from, last): (i64, i64),
+    today: i64,
+    began: Instant,
+    takes: &Takes,
+) -> Result<Value> {
     let dir = dir();
     let cache = cache(last == today)?;
     let script = dir.join("collector.mjs");
     if std::fs::read(&script).ok().as_deref() != Some(COLLECTOR.as_bytes()) {
         std::fs::write(&script, COLLECTOR)?;
     }
+    // When the person was signed in, for the days the list of that covers whole. What is made after this is read is the
+    // next collection's.
+    let file = dir.join("signed-in.json");
+    // Seen first, so that nothing counted here is found later to be of a time nobody knows.
+    signed_in();
+    let list = crate::signins::SignIns::read()?;
+    let whole = whole_from(&list);
+    let theirs = list.stretches(&takes.theirs, crate::signins::ms(SystemTime::now()));
+    std::fs::write(
+        &file,
+        json!({"from": whole.map(date), "signed_in": theirs}).to_string(),
+    )?;
     let out = dir.join("found.json");
     let errors = dir.join("errors.txt");
     let mut cmd = lowest_priority(node);
@@ -375,6 +457,7 @@ async fn scan(node: &Path, (from, last): (i64, i64), today: i64, began: Instant)
         .arg("--allow-fs-read=*")
         .arg(format!("--allow-fs-write={}", cache.display()))
         .arg(&script)
+        .arg(&file)
         .arg(date(from))
         .args((last < today).then(|| date(last)))
         .env_clear()
@@ -439,11 +522,46 @@ async fn scan(node: &Path, (from, last): (i64, i64), today: i64, began: Instant)
         if said.contains(LIBATOMIC.0) && !lib.exists() {
             std::fs::create_dir_all(&lib)?;
             std::fs::write(lib.join(LIBATOMIC.0), LIBATOMIC.1)?;
-            return Box::pin(scan(node, (from, last), today, began)).await;
+            return Box::pin(scan(node, (from, last), today, began, takes)).await;
         }
         return Err(anyhow!("{status}").context(why(status, &said)));
     }
     serde_json::from_slice(&text?).context(Failed("output"))
+}
+
+const DAY_MS: i64 = 86_400_000;
+
+/// The first day this machine's list of who was signed in covers whole.
+fn whole_from(list: &crate::signins::SignIns) -> Option<i64> {
+    let from = list.from()?;
+    Some((from + DAY_MS - 1).div_euclid(DAY_MS))
+}
+
+/// What one collection is for: what the org's memory takes, as it answered, and whose it is.
+struct Takes {
+    repos: Repos,
+    /// A kind of work and a skill may name their agent.
+    by_agent: bool,
+    /// A day may be marked as the person's alone.
+    split: bool,
+    /// The days before this one, that an older client sent and this one never read, stay as they were sent.
+    sent_to: Option<String>,
+    /// Who it runs as, which is who it sends as.
+    account: Option<String>,
+    user: Option<String>,
+    /// The accounts on this machine that are the same person.
+    theirs: BTreeSet<String>,
+}
+
+impl Takes {
+    /// Whether the person was signed in at `at` (ms).
+    fn theirs_at(&self, at: i64) -> bool {
+        let Ok(list) = crate::signins::SignIns::read() else {
+            return false;
+        };
+        list.from().is_none()
+            || (list.stretches(&self.theirs, i64::MAX).iter()).any(|(a, b)| (*a..*b).contains(&at))
+    }
 }
 
 /// The folder a scan may write: the one kept for the newest days, else an empty one, as older days aren't read again.
@@ -521,22 +639,42 @@ fn lowest_priority(node: &Path) -> Command {
 }
 
 /// Sends the days of `found` that changed since they were last sent, and its plans; whether the org still takes them.
-async fn send(
-    client: &Client,
-    state: &mut State,
-    found: &Value,
-    repos: &Repos,
-    by_agent: bool,
-) -> Result<bool> {
+async fn send(client: &Client, state: &mut State, found: &Value, takes: &Takes) -> Result<bool> {
     let id = machine()?;
-    let mut days: Vec<(String, Value, String)> = vec![];
+    let mut days: Vec<(String, Value, String, Value)> = vec![];
     for v in found["days"].as_array().into_iter().flatten() {
-        let Some((name, body)) = day(v, repos, by_agent) else {
+        let Some((name, mut body)) = day(v, &takes.repos, takes.by_agent) else {
             continue;
         };
+        // Where less was read of a day than before, its agent has dropped some of its logs since, and what was sent
+        // stands: of the person's own where that is what was sent, else of all the machine used.
+        let split = v["split"] == true;
+        let (all, own) = (count(&v["all"]), tokens(&body));
+        let before = &state.v["read"][&name];
+        let gone = match (before["all"].as_u64(), before["own"].as_u64()) {
+            (_, Some(n)) if split => own < n,
+            (Some(n), _) => all < n,
+            // Never read by this client, and its turn is past.
+            _ => {
+                !split
+                    && state.v["days"][&name].is_string()
+                    && takes.sent_to.as_ref().is_some_and(|d| name < *d)
+            }
+        };
+        if gone {
+            continue;
+        }
+        let was_read = json!({"all": all, "own": split.then_some(own)});
+        // None of it theirs is said too: it takes the place of what an older client sent. A memory from before takes no
+        // such mark.
+        if split && takes.split {
+            body["split"] = json!(true);
+        }
         let hash = hex(&sha2::Sha256::digest(body.to_string().as_bytes()))[..16].to_string();
         if state.v["days"][&name] != hash {
-            days.push((name, body, hash));
+            days.push((name, body, hash, was_read));
+        } else {
+            read(state, &name, &was_read);
         }
     }
     let plans: Vec<Value> = found["plans"]
@@ -544,12 +682,13 @@ async fn send(
         .into_iter()
         .flatten()
         .filter_map(plan)
+        .filter(|p| takes.theirs_at(p["at"].as_i64().unwrap_or_default() / 1000))
         .take(8)
         .collect();
     if days.is_empty() && plans.is_empty() {
         return Ok(true);
     }
-    let mut batches: Vec<&[(String, Value, String)]> = days.chunks(BATCH).collect();
+    let mut batches: Vec<&[(String, Value, String, Value)]> = days.chunks(BATCH).collect();
     if batches.is_empty() {
         batches.push(&[]);
     }
@@ -560,6 +699,13 @@ async fn send(
         if i == 0 && !plans.is_empty() {
             body["plans"] = json!(plans);
         }
+        // Another signed in since: what is left is for when this one is back. Asked just before each send, as a sign-in
+        // renewed by it takes up the one that replaced it.
+        let here = Client::from_env(Duration::from_secs(60));
+        if crate::signins::account(&here) != takes.account || client.renewed().await? != takes.user
+        {
+            return Ok(false);
+        }
         let v = client.post("/usage/local", &body).await?;
         if v["local_usage"] != true {
             state.v["on"] = json!(false);
@@ -569,12 +715,28 @@ async fn send(
         if !state.v["days"].is_object() {
             state.v["days"] = json!({});
         }
-        for (name, _, hash) in batch.iter() {
+        for (name, _, hash, was_read) in batch.iter() {
             state.v["days"][name] = json!(hash);
+            read(state, name, was_read);
         }
         state.save()?;
     }
     Ok(true)
+}
+
+/// Keeps how much was read of a day.
+fn read(state: &mut State, day: &str, was_read: &Value) {
+    if !state.v["read"].is_object() {
+        state.v["read"] = json!({});
+    }
+    state.v["read"][day] = was_read.clone();
+}
+
+/// The tokens of a day as it is sent.
+fn tokens(day: &Value) -> u64 {
+    (day["use"].as_array().into_iter().flatten())
+        .flat_map(|u| ["input", "cache_write", "cache_read", "output"].map(|k| count(&u[k])))
+        .sum()
 }
 
 /* ---------- What may leave the machine ---------- */
@@ -760,6 +922,12 @@ fn plan(v: &Value) -> Option<Value> {
         o["plan"] = json!(p);
     }
     Some(o)
+}
+
+/// [`machine`], where this one sends totals: none is made for a memory that doesn't take them.
+pub(crate) fn sends_as() -> Option<String> {
+    let id = std::fs::read_to_string(dir().join("machine")).ok()?;
+    (on() && uuid::Uuid::parse_str(id.trim()).is_ok()).then(|| id.trim().to_string())
 }
 
 /// This machine, as the memory tells it from the person's others: a random id that says nothing of it.

@@ -5829,28 +5829,30 @@ import{join as join67}from"node:path";var AGENTS={claude:"claude-code","kilo-cod
 const main=/^(.+?)[\\/]\.claude[\\/]worktrees[\\/]/.exec(path2)?.[1];const origin=projectOriginKey(path2)??(main&&projectOriginKey(main))??folderNameOriginKey(path2);return origin?originRepoName(origin):
 void 0}function work(d,agent,kind){const key=`${agent}
 ${kind}`;let w=d.work.get(key);if(!w)d.work.set(key,w={agent,kind,turns:0,tokens:0});return w}function skill(d,agent,name){const key=`${agent}
-${name}`;let s=d.skills.get(key);if(!s)d.skills.set(key,s={agent,name,turns:0});return s}async function days(first2,last){const start=new Date(`${first2}T00:00:00Z`);const stop=last?new Date(Date.parse(
-`${last}T00:00:00Z`)+864e5):void 0;const from=new Date(start.getTime()-864e5);const to=stop?new Date(stop.getTime()+864e5):new Date;const out=new Map;const day=at=>{const t=new Date(at);if(Number.isNaN(
-t.getTime())||t<start||stop&&t>=stop)return void 0;const key=t.toISOString().slice(0,10);let d=out.get(key);if(!d)out.set(key,d={use:new Map,work:new Map,skills:new Map});return d};if(stop)readUntil(to);
-const written=new Date(from.getTime()+FIRST_PAINT_MTIME_MARGIN_MS);const{result}=await withColdFirstPaintFloor(written,()=>parseAllSessions({start:from,end:to}));for(const project of result){const repo=repoOf(
-project.projectPath);for(const session of project.sessions){for(const turn of session.turns){const skills=new Set;const by=turn.assistantCalls[0]?.provider??"";const whose=AGENTS[by]??by;for(const c of turn.
-assistantCalls){const d2=day(c.timestamp);if(!d2||c.model==="<synthetic>")continue;const agent=AGENTS[c.provider]??c.provider;const key=`${agent}
+${name}`;let s=d.skills.get(key);if(!s)d.skills.set(key,s={agent,name,turns:0});return s}async function days(signedIn2,first2,last){const start=new Date(`${first2}T00:00:00Z`);const stop=last?new Date(
+Date.parse(`${last}T00:00:00Z`)+864e5):void 0;const from=new Date(start.getTime()-864e5);const to=stop?new Date(stop.getTime()+864e5):new Date;const out=new Map;const day=at=>{const t=new Date(at);if(Number.
+isNaN(t.getTime())||t<start||stop&&t>=stop)return void 0;const key=t.toISOString().slice(0,10);let d=out.get(key);if(!d)out.set(key,d={split:!!signedIn2.from&&key>=signedIn2.from,all:0,use:new Map,work:new Map,
+skills:new Map});return d};const theirs=(d,at)=>{const t=Date.parse(at);return!d.split||signedIn2.signed_in.some(([from2,to2])=>t>=from2&&t<to2)};if(stop)readUntil(to);const written=new Date(from.getTime()+
+FIRST_PAINT_MTIME_MARGIN_MS);const{result}=await withColdFirstPaintFloor(written,()=>parseAllSessions({start:from,end:to}));for(const project of result){const repo=repoOf(project.projectPath);for(const session of project.
+sessions){for(const turn of session.turns){const skills=new Set;const by=turn.assistantCalls[0]?.provider??"";const whose=AGENTS[by]??by;for(const c of turn.assistantCalls){const d2=day(c.timestamp);if(!d2||
+c.model==="<synthetic>")continue;const one={input:count3(c.usage.inputTokens),cache_write:count3(c.usage.cacheCreationInputTokens),cache_write_1h:count3(c.cacheCreationOneHourTokens),cache_read:count3(
+c.usage.cacheReadInputTokens),output:count3(billableOutputTokens(c.provider,c.usage.outputTokens,c.usage.reasoningTokens))};const tokens2=one.input+one.cache_write+one.cache_read+one.output;d2.all+=tokens2;
+if(!theirs(d2,c.timestamp))continue;const agent=AGENTS[c.provider]??c.provider;const key=`${agent}
 ${c.model}
-${repo??""}`;let u=d2.use.get(key);if(!u){u={agent,model:c.model,...repo?{repo}:{},input:0,cache_write:0,cache_write_1h:0,cache_read:0,output:0,calls:0};d2.use.set(key,u)}const one={input:count3(c.usage.
-inputTokens),cache_write:count3(c.usage.cacheCreationInputTokens),cache_write_1h:count3(c.cacheCreationOneHourTokens),cache_read:count3(c.usage.cacheReadInputTokens),output:count3(billableOutputTokens(
-c.provider,c.usage.outputTokens,c.usage.reasoningTokens))};u.input+=one.input;u.cache_write+=one.cache_write;u.cache_write_1h+=one.cache_write_1h;u.cache_read+=one.cache_read;u.output+=one.output;u.calls+=
-c.supplementaryAccounting?0:c.requestCount??1;work(d2,agent,turn.category).tokens+=one.input+one.cache_write+one.cache_read+one.output;for(const s of c.skills)skills.add(s)}const d=turn.assistantCalls.
-length?day(turn.timestamp):void 0;if(!d)continue;work(d,whose,turn.category).turns+=turn.projectContinuation?0:1;for(const s of skills)skill(d,whose,s).turns+=1}}}return[...out].sort(([a],[b])=>a.localeCompare(
-b)).map(([key,d])=>({day:key,use:[...d.use.values()].sort((a,b)=>a.agent.localeCompare(b.agent)||a.model.localeCompare(b.model)||(a.repo??"").localeCompare(b.repo??"")),work:[...d.work.values()].sort(
-(a,b)=>a.agent.localeCompare(b.agent)||a.kind.localeCompare(b.kind)),skills:[...d.skills.values()].sort((a,b)=>a.agent.localeCompare(b.agent)||a.name.localeCompare(b.name))}))}var read=path2=>{try{return readFileSync14(
-path2,"utf8")}catch{return void 0}};function codex2(){const root=join67(process.env.CODEX_HOME||join67(homedir52(),".codex"),"sessions");const files=[];const list=(dir,depth)=>{let names=[];try{names=
-readdirSync10(dir).sort().reverse()}catch{return}for(const n of depth<3?names.slice(0,2):names){const path2=join67(dir,n);if(depth<3)list(path2,depth+1);else if(n.endsWith(".jsonl"))files.push({path:path2,
-at:statSync9(path2,{throwIfNoEntry:false})?.mtimeMs??0})}};list(root,0);for(const f of files.sort((a,b)=>b.at-a.at).slice(0,20)){const lines=(read(f.path)??"").split("\n");for(let i=lines.length-1;i>=
-0;i--){if(!lines[i].includes('"rate_limits"'))continue;let v;try{v=JSON.parse(lines[i])}catch{continue}const r=v?.payload?.rate_limits;const windows=[r?.primary,r?.secondary].flatMap(w=>typeof w?.used_percent===
-"number"&&typeof w?.window_minutes==="number"?[{minutes:count3(w.window_minutes),used_percent:Math.max(0,w.used_percent),...typeof w.resets_at==="number"?{resets_at:Math.round(w.resets_at*1e6)}:{}}]:[]);
-const at=Date.parse(v?.timestamp)*1e3;if(!windows.length||!Number.isFinite(at))continue;const plan=typeof r.plan_type==="string"?r.plan_type.replace(/^./,c=>c.toUpperCase()):void 0;return{agent:"codex",
-...plan?{plan}:{},windows,at}}}return void 0}function claude2(){const dir=process.env.CLAUDE_CONFIG_DIR;let account;try{account=JSON.parse(read(join67(dir||homedir52(),".claude.json"))??"{}").oauthAccount}catch{
-return void 0}const tier=String(account?.userRateLimitTier??account?.organizationRateLimitTier??"");const own=[[/max_20x/,"Max 20x"],[/max_5x/,"Max 5x"],[/_pro$/,"Pro"]].find(([re])=>re.test(tier))?.[1];
-const org={claude_team:"Team",claude_enterprise:"Enterprise"}[String(account?.organizationType??"")];const plan=org?/max/.test(tier)?`${org} Premium`:org:own;return plan?{agent:"claude-code",plan,windows:[],
-at:Date.now()*1e3}:void 0}var[first="",lastDay]=process.argv.slice(2);if(![first,lastDay??first].every(d=>/^\d{4}-\d{2}-\d{2}$/.test(d))){console.error("usage: collector.mjs <first day, YYYY-MM-DD> [<\
-last day>]");process.exit(2)}var plans=[codex2(),claude2()].filter(p=>p!=null);process.stdout.write(JSON.stringify({days:await days(first,lastDay),plans}));
+${repo??""}`;let u=d2.use.get(key);if(!u){u={agent,model:c.model,...repo?{repo}:{},input:0,cache_write:0,cache_write_1h:0,cache_read:0,output:0,calls:0};d2.use.set(key,u)}u.input+=one.input;u.cache_write+=
+one.cache_write;u.cache_write_1h+=one.cache_write_1h;u.cache_read+=one.cache_read;u.output+=one.output;u.calls+=c.supplementaryAccounting?0:c.requestCount??1;work(d2,agent,turn.category).tokens+=tokens2;
+for(const s of c.skills)skills.add(s)}const d=turn.assistantCalls.length?day(turn.timestamp):void 0;if(!d||!theirs(d,turn.assistantCalls[0].timestamp))continue;work(d,whose,turn.category).turns+=turn.
+projectContinuation?0:1;for(const s of skills)skill(d,whose,s).turns+=1}}}return[...out].sort(([a],[b])=>a.localeCompare(b)).map(([key,d])=>({day:key,split:d.split,all:d.all,use:[...d.use.values()].sort(
+(a,b)=>a.agent.localeCompare(b.agent)||a.model.localeCompare(b.model)||(a.repo??"").localeCompare(b.repo??"")),work:[...d.work.values()].sort((a,b)=>a.agent.localeCompare(b.agent)||a.kind.localeCompare(
+b.kind)),skills:[...d.skills.values()].sort((a,b)=>a.agent.localeCompare(b.agent)||a.name.localeCompare(b.name))}))}var read=path2=>{try{return readFileSync14(path2,"utf8")}catch{return void 0}};function codex2(){
+const root=join67(process.env.CODEX_HOME||join67(homedir52(),".codex"),"sessions");const files=[];const list=(dir,depth)=>{let names=[];try{names=readdirSync10(dir).sort().reverse()}catch{return}for(const n of depth<
+3?names.slice(0,2):names){const path2=join67(dir,n);if(depth<3)list(path2,depth+1);else if(n.endsWith(".jsonl"))files.push({path:path2,at:statSync9(path2,{throwIfNoEntry:false})?.mtimeMs??0})}};list(root,
+0);for(const f of files.sort((a,b)=>b.at-a.at).slice(0,20)){const lines=(read(f.path)??"").split("\n");for(let i=lines.length-1;i>=0;i--){if(!lines[i].includes('"rate_limits"'))continue;let v;try{v=JSON.
+parse(lines[i])}catch{continue}const r=v?.payload?.rate_limits;const windows=[r?.primary,r?.secondary].flatMap(w=>typeof w?.used_percent==="number"&&typeof w?.window_minutes==="number"?[{minutes:count3(
+w.window_minutes),used_percent:Math.max(0,w.used_percent),...typeof w.resets_at==="number"?{resets_at:Math.round(w.resets_at*1e6)}:{}}]:[]);const at=Date.parse(v?.timestamp)*1e3;if(!windows.length||!Number.
+isFinite(at))continue;const plan=typeof r.plan_type==="string"?r.plan_type.replace(/^./,c=>c.toUpperCase()):void 0;return{agent:"codex",...plan?{plan}:{},windows,at}}}return void 0}function claude2(){
+const dir=process.env.CLAUDE_CONFIG_DIR;let account;try{account=JSON.parse(read(join67(dir||homedir52(),".claude.json"))??"{}").oauthAccount}catch{return void 0}const tier=String(account?.userRateLimitTier??
+account?.organizationRateLimitTier??"");const own=[[/max_20x/,"Max 20x"],[/max_5x/,"Max 5x"],[/_pro$/,"Pro"]].find(([re])=>re.test(tier))?.[1];const org={claude_team:"Team",claude_enterprise:"Enterpri\
+se"}[String(account?.organizationType??"")];const plan=org?/max/.test(tier)?`${org} Premium`:org:own;return plan?{agent:"claude-code",plan,windows:[],at:Date.now()*1e3}:void 0}var[signedIn="",first="",
+lastDay]=process.argv.slice(2);if(![first,lastDay??first].every(d=>/^\d{4}-\d{2}-\d{2}$/.test(d))){console.error("usage: collector.mjs <signed-in.json> <first day, YYYY-MM-DD> [<last day>]");process.exit(
+2)}var plans=[codex2(),claude2()].filter(p=>p!=null);process.stdout.write(JSON.stringify({days:await days(JSON.parse(readFileSync14(signedIn,"utf8")),first,lastDay),plans}));

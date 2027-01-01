@@ -141,8 +141,9 @@ impl<'a> Row<'a> {
             .any(|p| p.session.as_ref().is_some_and(|s| s.ended_at.is_none()))
     }
 
-    /// What its model calls used on each day, by model: a part's of no known day on the day that part began.
-    fn used(&self) -> BTreeMap<(chrono::NaiveDate, &'a str), ModelUsage> {
+    /// What its model calls used on each day, by model and the machine it was on: a part's of no known day on the day
+    /// that part began.
+    fn used(&self) -> BTreeMap<(chrono::NaiveDate, &'a str, Option<&'a str>), ModelUsage> {
         let mut out: BTreeMap<_, ModelUsage> = BTreeMap::new();
         for (i, p) in self.parts.iter().enumerate() {
             let Some(u) = p.session.as_ref().and_then(|s| s.usage.as_ref()) else {
@@ -150,8 +151,10 @@ impl<'a> Row<'a> {
             };
             // A backfilled one began when it ran (`at`), not when it was sent.
             let began = if i == 0 { self.at } else { p.asked_at };
-            for (k, x) in u.by_day(date_of(began)) {
-                out.entry(k).or_default().add(&x);
+            for ((day, m), x) in u.by_day(date_of(began)) {
+                out.entry((day, m, u.machine.as_deref()))
+                    .or_default()
+                    .add(&x);
             }
         }
         out
@@ -1112,6 +1115,7 @@ pub async fn team_usage(
         let repos = crate::local_usage::Repos::read(store, session.scope()).await?;
         crate::local_usage::add_to(&mut usage, rows, &repos, of);
     }
+    crate::local_usage::unsaid(&mut usage);
     // Who of these is on which team, for a page of teams: only for one who reads everyone's.
     if reader.every_session && team.is_none() {
         let users: Vec<&str> = usage["people"]
@@ -1466,12 +1470,17 @@ async fn whole(
     let mut tally = crate::team_usage::Tally::default();
     let mut known = crate::traced_usage::Known::default();
     // Each day's use at its place in the window: none for a day before it.
-    let in_window = |r: &Row| -> Vec<(u32, String, ModelUsage)> {
+    let in_window = |r: &Row| -> Vec<crate::team_usage::DayUse> {
         (r.used().into_iter())
-            .filter_map(|((day, m), u)| {
+            .filter_map(|((day, m, machine), used)| {
                 let i = u32::try_from((day - first_date).num_days()).ok()?;
                 // A machine whose clock runs ahead: today's.
-                Some((i.min(n_days as u32 - 1), m.to_string(), u))
+                Some(crate::team_usage::DayUse {
+                    day: i.min(n_days as u32 - 1),
+                    model: m.to_string(),
+                    machine: machine.map(str::to_string),
+                    used,
+                })
             })
             .collect()
     };
