@@ -1806,13 +1806,16 @@ struct RootCounts {
     /// Whether everything counted was of the state above ([`crate::kept_answers::of_its_state`]): counts that took the
     /// advice from a list kept from an earlier state are counted again ([`ROOT_AGAIN`]).
     whole: bool,
-    refreshing: bool,
+    /// The count under way for it, which holds the mark this points to until it ends, however it ends: counted, failed,
+    /// crashed or dropped. Its own, so a count that outlives its entry says nothing of the entry made after it.
+    counting: std::sync::Weak<()>,
 }
 
 /// Each reader's last root counts, by scope, whether read on main as it is now, and the reader's closure: never
 /// shared between readers.
-static ROOTS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, RootCounts>>> =
-    std::sync::LazyLock::new(Default::default);
+static ROOTS: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<String, RootCounts>>,
+> = std::sync::LazyLock::new(Default::default);
 
 /// Wakes whoever waits for a reader's root counts when any reader's are kept, to look again as it did before: it says
 /// nothing of whose. Not when a count fails: the next look starts it again, so that one waits its usual time.
@@ -1839,7 +1842,9 @@ async fn root_counts(store: &Store, session: &Session, who: &Principal) -> Optio
         who.user(),
         who.tokens().join(",")
     );
-    let mut kept = ROOTS.lock().unwrap();
+    // Held by the count started here, if one is.
+    let mark = Arc::new(());
+    let mut kept = ROOTS.lock();
     let (answer, refresh) = match kept.get_mut(&key) {
         Some(c) => {
             // Lost since they were counted: a loss this server counted, or one main's state shows. Without a mark
@@ -1861,9 +1866,9 @@ async fn root_counts(store: &Store, session: &Session, who: &Principal) -> Optio
                 None
             };
             let done = c.counts.is_some() && (c.whole || c.at.elapsed() < ROOT_AGAIN);
-            let refresh = !c.refreshing && !(current && done);
+            let refresh = c.counting.strong_count() == 0 && !(current && done);
             if refresh {
-                c.refreshing = true;
+                c.counting = Arc::downgrade(&mark);
             }
             (answer, refresh)
         }
@@ -1875,7 +1880,7 @@ async fn root_counts(store: &Store, session: &Session, who: &Principal) -> Optio
                 main.clone(),
                 None,
                 false,
-                true,
+                Arc::downgrade(&mark),
             );
             (None, true)
         }
@@ -1884,6 +1889,7 @@ async fn root_counts(store: &Store, session: &Session, who: &Principal) -> Optio
     if refresh {
         let (store, session, who) = (store.clone(), session.clone(), who.clone());
         tokio::spawn(async move {
+            let _mark = mark;
             let began = std::time::Instant::now();
             // Boxed: it is large, and a spawned task's future is built on the stack before it is moved to the heap.
             let count = Box::pin(count_root(&store, &session, &who));
@@ -1897,25 +1903,26 @@ async fn root_counts(store: &Store, session: &Session, who: &Principal) -> Optio
                     timed.marks
                 );
             }
-            let mut kept = ROOTS.lock().unwrap();
             match got {
                 Ok(counts) => {
-                    keep_root(&mut kept, key, state, main, Some(counts), whole, false);
+                    let mut kept = ROOTS.lock();
+                    keep_root(
+                        &mut kept,
+                        key,
+                        state,
+                        main,
+                        Some(counts),
+                        whole,
+                        Default::default(),
+                    );
                     ROOT_COUNTED.notify_waiters();
                 }
-                Err(e) => {
-                    // Not started while memory is short: counted, not logged each time.
-                    if !e.is::<crate::running::Shed>() {
-                        eprintln!("root counts: {}: {e:#}", session.scope().namespace());
-                    }
-                    // Counts kept from before still answer; a first count that failed is tried again on the
-                    // next read.
-                    match kept.get(&key).map(|c| c.counts.is_some()) {
-                        Some(true) => kept.get_mut(&key).unwrap().refreshing = false,
-                        Some(false) => drop(kept.remove(&key)),
-                        None => {}
-                    }
+                // Counts kept from before still answer; the next read counts again. Not started while memory is
+                // short: counted, not logged each time.
+                Err(e) if !e.is::<crate::running::Shed>() => {
+                    eprintln!("root counts: {}: {e:#}", session.scope().namespace());
                 }
+                Err(_) => {}
             }
         });
     }
@@ -1945,7 +1952,7 @@ fn keep_root(
     main: Option<crate::kept_answers::At>,
     counts: Option<Counts>,
     whole: bool,
-    refreshing: bool,
+    counting: std::sync::Weak<()>,
 ) {
     if kept.len() >= MAX_ROOTS && !kept.contains_key(&key) {
         kept.retain(|_, c| c.at.elapsed() < ROOT_STALE);
@@ -1962,7 +1969,7 @@ fn keep_root(
             at,
             counts,
             whole,
-            refreshing,
+            counting,
         },
     );
 }
