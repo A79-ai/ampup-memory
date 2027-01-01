@@ -47,6 +47,7 @@ opendal-conditional.workspace = true
 lance.workspace = true
 datafusion.workspace = true
 lance-index.workspace = true
+lance-io.workspace = true
 lance-tokenizer.workspace = true
 toml_edit.workspace = true
 shlex.workspace = true
