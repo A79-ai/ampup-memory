@@ -125,9 +125,11 @@ async fn follows<F: Future, T: PartialEq>(work: F, seen: impl Fn() -> T) -> F::O
     }
 }
 
-/// `work` on a search index's files: the requests for them, sent by tasks of Lance's, are its signs.
+/// `work`, a write of a search index: the requests it makes for the index's files, sent by tasks of Lance's, are its
+/// signs. Those of other work are not ([`crate::search::OwnRequests`]).
 pub(crate) async fn index_work<F: Future>(work: F) -> F::Output {
-    follows(work, crate::search::index_requests).await
+    let own = crate::search::OwnRequests::default();
+    follows(own.of(work), || own.sent()).await
 }
 
 /// The signs of work that is done for whoever waits for it, in a task that is no loop's: a commit that carries

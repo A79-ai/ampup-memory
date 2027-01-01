@@ -45,6 +45,7 @@ use lance_index::scalar::inverted::query::CombinedFieldsQuery;
 use lance_index::scalar::{
     BuiltinIndexType, FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams,
 };
+use lance_io::utils::tracking_store::IOTracker;
 
 use serde::{Deserialize, Serialize};
 
@@ -2155,9 +2156,64 @@ pub(crate) fn index_reads() -> (u64, u64) {
 pub(crate) fn index_requests() -> u64 {
     let stores = STORES.lock().unwrap();
     let open = stores.iter().filter_map(|(s, _)| s.upgrade());
-    open.map(|s| s.io_tracker().stats())
-        .map(|s| s.read_iops + s.write_iops)
-        .sum()
+    open.map(|s| requests(s.io_tracker())).sum()
+}
+
+fn requests(of: &IOTracker) -> u64 {
+    let s = of.stats();
+    s.read_iops + s.write_iops
+}
+
+tokio::task_local! {
+    /// Who counts the requests of the index write this task makes. A task doesn't hand it to those it spawns: no write
+    /// opens a dataset, or takes its newest version, in one. Lance's read through the dataset they were given.
+    static COUNTED: OwnRequests;
+}
+
+/// The requests of one index write, apart from every other read and write of the indexes in this process: a counter for
+/// each dataset the write opens or takes at its newest version ([`at_newest`]), which Lance's tasks send theirs through
+/// too. What a write reads through a file that was held open before it isn't counted.
+#[derive(Clone, Default)]
+pub(crate) struct OwnRequests(Arc<std::sync::Mutex<Vec<IOTracker>>>);
+
+impl OwnRequests {
+    /// `write`, whose requests these are.
+    pub(crate) async fn of<F: std::future::Future>(&self, write: F) -> F::Output {
+        COUNTED.scope(self.clone(), write).await
+    }
+
+    /// How many so far; those of the whole process while the write has opened nothing.
+    pub(crate) fn sent(&self) -> u64 {
+        let own = self.0.lock().unwrap();
+        match own.is_empty() {
+            true => index_requests(),
+            false => own.iter().map(requests).sum(),
+        }
+    }
+}
+
+/// `ds`, its requests from now on counted as those of the index write this task makes, if it makes one.
+async fn counted(ds: Dataset) -> lance::Result<Dataset> {
+    let Ok(own) = COUNTED.try_with(OwnRequests::clone) else {
+        return Ok(ds);
+    };
+    let (ds, counter) = match ds.object_store(None).await?.has_direct_local_paths() {
+        // Files on disk are read past any wrapper, and counted by their store: it gets one of its own.
+        true => {
+            let store = Arc::new(lance::io::ObjectStore::local());
+            let counter = store.io_tracker().clone();
+            let ds = ds.with_object_store(store, None);
+            count_reads(&ds).await;
+            (ds, counter)
+        }
+        false => {
+            let counter = IOTracker::default();
+            let wrapper: Arc<dyn lance::io::WrappingObjectStore> = Arc::new(counter.clone());
+            (ds.with_object_store_wrappers([wrapper]), counter)
+        }
+    };
+    own.0.lock().unwrap().push(counter);
+    Ok(ds)
 }
 
 /// Everything this process shares between index updates, made again: the Lance session and its caches, and the
@@ -2586,7 +2642,7 @@ async fn open_ds_at(uri: &str, version: Option<u64>) -> lance::Result<Dataset> {
     .load()
     .await?;
     count_reads(&ds).await;
-    Ok(ds)
+    counted(ds).await
 }
 
 /// Whether an index write failed for a reason trying again can clear: a storage request that broke off or
@@ -2652,7 +2708,8 @@ where
 
 /// `ds` checked out at its newest version, where a write [`retrying`] runs starts: after another writer's
 /// commit preempted the last try, the version that try read is no longer one a commit can follow.
-pub(crate) async fn at_newest(mut ds: Dataset) -> Result<Dataset> {
+pub(crate) async fn at_newest(ds: Dataset) -> Result<Dataset> {
+    let mut ds = counted(ds).await?;
     ds.checkout_latest().await?;
     Ok(ds)
 }
