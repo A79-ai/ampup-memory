@@ -157,6 +157,103 @@ function claudeTool(tool: string, input: any): { name: string; input: any } {
   }
 }
 
+// GPT models get OpenCode's `apply_patch` tool instead of `edit`/`write`, and one patch can touch several
+// files while one transcript line names one file. So a completed patch is written as one Edit/Write/MultiEdit
+// line per file it touches, in the shapes the client already reads. Anything we can't read (a failed patch,
+// a malformed one) is passed on raw, exactly as before: the session must never stop because of it.
+type PatchEdit = { old_string: string; new_string: string }
+
+function applyPatchTools(patchText: unknown): { name: string; input: any }[] | null {
+  if (typeof patchText !== "string") return null
+  // Skip exactly the lines OpenCode's own parser skips (patch/index.ts `parsePatch`): it trims the patch,
+  // strips a heredoc wrapper, finds the Begin/End markers by their trimmed text (anything outside them is
+  // ignored), and then skips any line it doesn't recognise — a blank line after an Add/Delete section, a
+  // non-`+` line in an Add, a non-`@@` line in an Update, a line in a hunk that starts with none of
+  // space/`-`/`+`. A section ends at any line starting `***`. Anything stricter here would drop the files
+  // of a patch OpenCode accepted and applied.
+  const cleaned = patchText
+    .replace(/\r\n/g, "\n")
+    .trim()
+    .replace(/^(?:cat\s+)?<<['"]?(\w+)['"]?\s*\n([\s\S]*?)\n\1\s*$/, "$2")
+  const lines = cleaned.split("\n")
+  const begin = lines.findIndex((line) => line.trim() === "*** Begin Patch")
+  const end = lines.findIndex((line) => line.trim() === "*** End Patch")
+  if (begin === -1 || end === -1 || begin >= end) return null
+
+  const tools: { name: string; input: any }[] = []
+  let i = begin + 1
+  // OpenCode needs no space after the colon, and a header with no path is no header at all: it is skipped
+  // like any other unrecognised line, along with the lines that follow it.
+  const header = (line: string, kind: string) => {
+    if (!line.startsWith(`*** ${kind} File:`)) return null
+    return line.slice(kind.length + 10).trim() || null
+  }
+
+  while (i < end) {
+    const line = lines[i]
+    const added = header(line, "Add")
+    const updated = header(line, "Update")
+    const deleted = header(line, "Delete")
+    if (added !== null) {
+      const content: string[] = []
+      i++
+      while (i < end && !lines[i].startsWith("***")) {
+        if (lines[i].startsWith("+")) content.push(lines[i].slice(1))
+        i++
+      }
+      tools.push({ name: "Write", input: { file_path: added, content: content.length ? content.join("\n") + "\n" : "" } })
+    } else if (deleted !== null) {
+      i++
+      // A deletion carries no new text; leave new_string out entirely (an empty one reads as text the
+      // model wrote) so the path is recorded in "Files changed" with no invented content.
+      tools.push({ name: "Edit", input: { file_path: deleted, old_string: "" } })
+    } else if (updated !== null) {
+      i++
+      let path = updated
+      if (i < end && lines[i].startsWith("*** Move to:")) {
+        // An empty move target is no move in OpenCode, so the file keeps its own path.
+        path = lines[i].slice("*** Move to:".length).trim() || updated
+        i++
+      }
+      const edits: PatchEdit[] = []
+      while (i < end && !lines[i].startsWith("***")) {
+        if (!lines[i].startsWith("@@")) {
+          i++
+          continue
+        }
+        i++
+        const oldLines: string[] = []
+        const newLines: string[] = []
+        while (i < end && !lines[i].startsWith("@@") && !lines[i].startsWith("***")) {
+          const hunk = lines[i]
+          if (hunk.startsWith(" ")) {
+            oldLines.push(hunk.slice(1))
+            newLines.push(hunk.slice(1))
+          } else if (hunk.startsWith("-")) {
+            oldLines.push(hunk.slice(1))
+          } else if (hunk.startsWith("+")) {
+            newLines.push(hunk.slice(1))
+          }
+          i++
+        }
+        edits.push({ old_string: oldLines.join("\n"), new_string: newLines.join("\n") })
+      }
+      if (edits.length === 1) {
+        tools.push({ name: "Edit", input: { file_path: path, ...edits[0] } })
+      } else if (edits.length > 1) {
+        tools.push({ name: "MultiEdit", input: { file_path: path, edits } })
+      } else {
+        // A pure rename, or an update with no hunks (OpenCode still writes the file back): record the
+        // path, leaving new_string out so no text is invented for it.
+        tools.push({ name: "Edit", input: { file_path: path, old_string: "" } })
+      }
+    } else {
+      i++
+    }
+  }
+  return tools.length ? tools : null
+}
+
 function resultText(output: unknown): string {
   if (typeof output === "string") return output
   if (output == null) return ""
@@ -212,17 +309,27 @@ async function writeTranscript(sdk: any, s: Session, cwd: string): Promise<void>
       if (p?.type === "text" && typeof p.text === "string" && p.text.trim() && !p.synthetic) {
         line(uuid, "assistant", [{ type: "text", text: p.text }], info.time?.created)
       } else if (p?.type === "tool" && (p.state?.status === "completed" || p.state?.status === "error")) {
-        const t = claudeTool(p.tool, p.state.input)
-        line(uuid, "assistant", [{ type: "tool_use", id: p.callID, name: t.name, input: t.input }], info.time?.created)
         const failed = p.state.status === "error"
-        line(`${uuid}:result`, "user", [
-          {
-            type: "tool_result",
-            tool_use_id: p.callID,
-            content: failed ? resultText(p.state.error) : resultText(p.state.output),
-            ...(failed ? { is_error: true } : {}),
-          },
-        ])
+        // One apply_patch call can change several files: one (tool_use, tool_result) pair per file, with
+        // deterministic ids (the first keeps the ids the raw line had, so a transcript written before this
+        // change doesn't gain a duplicate; the rest are suffixed by position). Lines are written once by
+        // uuid and reloaded from disk on restart, so a restarted OpenCode writes none of them again.
+        const expanded =
+          p.tool === "apply_patch" && !failed ? applyPatchTools(p.state.input?.patchText) : null
+        const tools = expanded ?? [claudeTool(p.tool, p.state.input)]
+        tools.forEach((t, idx) => {
+          const lineUuid = idx === 0 ? uuid : `${uuid}:${idx}`
+          const callID = idx === 0 ? p.callID : `${p.callID}:${idx}`
+          line(lineUuid, "assistant", [{ type: "tool_use", id: callID, name: t.name, input: t.input }], info.time?.created)
+          line(`${lineUuid}:result`, "user", [
+            {
+              type: "tool_result",
+              tool_use_id: callID,
+              content: failed ? resultText(p.state.error) : resultText(p.state.output),
+              ...(failed ? { is_error: true } : {}),
+            },
+          ])
+        })
       }
     })
   }
