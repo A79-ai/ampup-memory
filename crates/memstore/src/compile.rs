@@ -1110,10 +1110,23 @@ pub async fn run_with(
     opts: &Options,
     limit: usize,
 ) -> Result<Compiled> {
-    let mut done = Compiled::default();
     if sources.is_empty() {
-        return Ok(done);
+        return Ok(Compiled::default());
     }
+    let pass = run_begun(store, scope, branch, sources, cx, opts, limit);
+    store.drawing(scope, pass).await
+}
+
+async fn run_begun(
+    store: &Store,
+    scope: &Scope,
+    branch: &str,
+    sources: &[String],
+    cx: &Extractor,
+    opts: &Options,
+    limit: usize,
+) -> Result<Compiled> {
+    let mut done = Compiled::default();
     let id = compiler_id_with(sources, cx, opts);
     let size = opts.batch.unwrap_or_else(batch);
     let template = c2s_prompt(opts.kind);
@@ -1149,6 +1162,13 @@ pub async fn run_with(
         if todo.is_empty() && unreadable.is_empty() {
             break;
         }
+        // As it stands before the skills are read. What is gone by now is neither read nor recorded as read, and a skill
+        // that names it, as one past its retention, isn't held back for it.
+        let before = store.fresh_visibility(scope, branch).await?;
+        let (gone, todo): (Vec<Episode>, Vec<Episode>) = todo
+            .into_iter()
+            .partition(|e| before.is_taken(&e.episode_id));
+        tried.extend(gone.into_iter().map(|e| e.episode_id));
         let row = |episode_id: String, n: i64| Extraction {
             episode_id,
             extractor: id.clone(),
@@ -1177,6 +1197,8 @@ pub async fn run_with(
                 .or_default()
                 .push(e);
         }
+        let stands =
+            |id: &String| !before.is_taken(id) && (before.knows_episode(id) || tried.contains(id));
         let mut stop = false;
         for (acl, eps) in groups {
             let mut batches: Vec<Vec<Episode>> = vec![];
@@ -1211,6 +1233,13 @@ pub async fn run_with(
                     .get(k + 1)
                     .zip(round.as_ref().ok())
                     .map(|(b, r)| (b, r.after(&acl)));
+                // What its skills are written from: the sources it read, and those of the skills it was shown.
+                let mut rests_on: BTreeSet<String> =
+                    batch.iter().map(|e| e.episode_id.clone()).collect();
+                if let Ok(r) = &round {
+                    let shown = r.lib.values().flat_map(|(m, _)| &m.sources);
+                    rests_on.extend(shown.filter(|s| stands(s)).cloned());
+                }
                 // This round's AIP graphs and index, and its commit, while the next round's C2S runs.
                 let (result, next) = futures::join!(
                     async {
@@ -1221,7 +1250,14 @@ pub async fn run_with(
                                 row(e.episode_id.clone(), (*skills + *candidates) as i64)
                             }));
                             store
-                                .commit_compiled(scope, branch, actor, docs, &read)
+                                .commit_compiled(
+                                    scope,
+                                    branch,
+                                    actor,
+                                    docs,
+                                    &read,
+                                    rests_on.into_iter().collect(),
+                                )
                                 .await?;
                             done.episodes += batch.len();
                             done.skills += skills;
@@ -1264,7 +1300,7 @@ pub async fn run_with(
         }
         if !pending.is_empty() {
             store
-                .commit_compiled(scope, branch, actor, &[], &pending)
+                .commit_compiled(scope, branch, actor, &[], &pending, vec![])
                 .await?;
         }
         if stop {
