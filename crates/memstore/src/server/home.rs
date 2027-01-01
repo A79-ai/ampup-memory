@@ -581,6 +581,8 @@ async fn answer(
     let counts = async {
         // The root's counts, once counted: until then each folder's count is null.
         loop {
+            // Heard from before the look, so counts kept between it and the wait aren't missed.
+            let counted = crate::browse::ROOT_COUNTED.notified();
             let root = browse(json!({"op": "ls", "path": []})).await?;
             let children = root["children"].as_array().cloned().unwrap_or_default();
             if children.iter().all(|c| !c["count"].is_null()) {
@@ -593,7 +595,7 @@ async fn answer(
                 crate::phases::mark("home counts");
                 return Some(Value::Object(m));
             }
-            tokio::time::sleep(COUNTS_EVERY).await;
+            let _ = tokio::time::timeout(COUNTS_EVERY, counted).await;
         }
     };
     let week = async {

@@ -1814,6 +1814,10 @@ struct RootCounts {
 static ROOTS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, RootCounts>>> =
     std::sync::LazyLock::new(Default::default);
 
+/// Wakes whoever waits for a reader's root counts when any reader's are kept, to look again as it did before: it says
+/// nothing of whose. Not when a count fails: the next look starts it again, so that one waits its usual time.
+pub(crate) static ROOT_COUNTED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
 /// The root's counts for the caller, if they are known yet. Counting reads every fact the caller may read, which
 /// takes long in a large org, so it never runs on the request: the counts are kept by reader, and at the same
 /// ledger state they are the same. On main as it is now, counts from an earlier state answer, however old, while
@@ -1895,7 +1899,10 @@ async fn root_counts(store: &Store, session: &Session, who: &Principal) -> Optio
             }
             let mut kept = ROOTS.lock().unwrap();
             match got {
-                Ok(counts) => keep_root(&mut kept, key, state, main, Some(counts), whole, false),
+                Ok(counts) => {
+                    keep_root(&mut kept, key, state, main, Some(counts), whole, false);
+                    ROOT_COUNTED.notify_waiters();
+                }
                 Err(e) => {
                     // Not started while memory is short: counted, not logged each time.
                     if !e.is::<crate::running::Shed>() {
