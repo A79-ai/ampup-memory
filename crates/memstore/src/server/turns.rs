@@ -235,6 +235,7 @@ pub(super) async fn resume(
         app: word(args, "app"),
         not_app: word(args, "not_app"),
         repo: word(args, "repo"),
+        remote: word(args, "remote"),
         not_session: word(args, "not_session_id"),
         bytes: number(args, "max_bytes")?.map(|n| n as usize),
         exact: args["exact"].as_bool() == Some(true),
@@ -256,6 +257,8 @@ pub(super) fn resume_tool() -> Value {
         "inputSchema": {"type": "object", "properties": {
             "repo": {"type": "string", "description": "The repository's name (its origin's last word, else its \
                 folder's), to resume the newest session there"},
+            "remote": {"type": "string", "description": "With repo, where this checkout of it comes from (its \
+                origin, without any sign-in): a session in another repository of the same name is passed over"},
             "not_app": {"type": "string", "description": "This agent (claude-code, codex, ...): its own sessions \
                 are passed over"},
             "app": {"type": "string", "description": "Only a session of this agent"},
