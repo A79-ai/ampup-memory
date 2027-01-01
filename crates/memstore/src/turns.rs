@@ -748,6 +748,19 @@ fn origin_key(remote: &str) -> String {
     format!("{}/{}", host.to_lowercase(), path.trim_end_matches('/'))
 }
 
+/// A wait as a handoff says it: `40 minutes`, `2 h 10 min`, `3 days`.
+fn wait_words(secs: i64) -> String {
+    let m = (secs + 59) / 60;
+    match m {
+        ..=90 => format!("{m} minute{}", if m == 1 { "" } else { "s" }),
+        91..=2880 => match m % 60 {
+            0 => format!("{} h", m / 60),
+            r => format!("{} h {r} min", m / 60),
+        },
+        _ => format!("{} days", (m + 720) / 1440),
+    }
+}
+
 /// A turn as a handoff shows it: who said it, then its text indented, cut to what a handoff keeps of one.
 fn shown(t: &Turn) -> String {
     let (head, body) = match t.role.as_str() {
@@ -1045,6 +1058,12 @@ pub async fn resume(
         if m.at > 0 {
             v["resumed_at"] = json!(crate::audit::rfc3339(m.at));
         }
+        // Why its agent stopped it, and when that clears: a session waiting on its usage limit is told from one done.
+        for key in ["stopped", "stopped_until"] {
+            if let Some(x) = m.about.as_ref().map(|a| &a[key]).filter(|x| !x.is_null()) {
+                v[key] = x.clone();
+            }
+        }
         v
     };
     let chain = json!({"app": root.0, "session_id": root.1});
@@ -1221,10 +1240,22 @@ pub async fn resume(
     }
     let about = head.about.clone().unwrap_or(Value::Null);
     if about["stopped"] == "usage_limit" {
-        text.push_str(
-            "\nIts agent stopped it at a usage limit, in the middle of a turn: the last step may be half done, so \
-             check what it left before carrying on.",
-        );
+        let now = crate::now_micros() / 1_000_000;
+        let clears = match about["stopped_until"].as_i64().map(|t| t - now) {
+            Some(left) if left > 0 => format!(
+                " (its agent says that limit clears in about {})",
+                wait_words(left)
+            ),
+            Some(_) => {
+                " (that limit has cleared since, so the person can also go on in that agent)"
+                    .to_string()
+            }
+            None => String::new(),
+        };
+        text.push_str(&format!(
+            "\nIts agent stopped it at a usage limit{clears}, in the middle of a turn: the last step may be half \
+             done, so check what it left before carrying on."
+        ));
     }
     let co = &about["checkout"];
     if let Some(branch) = co["branch"].as_str().or(co["head"].as_str()) {
@@ -1288,6 +1319,7 @@ pub async fn resume(
         "members": listed,
         "checkout": about["checkout"],
         "stopped": about["stopped"],
+        "stopped_until": about["stopped_until"],
         "text": text,
     }))
 }

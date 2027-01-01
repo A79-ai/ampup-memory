@@ -221,7 +221,8 @@ fn word(v: &Value, max: usize) -> Option<String> {
 /// What a part's sender says of its session beside its turns, as the part keeps it ([`ABOUT`]): the session it
 /// carries on (`resumes`: its `app` and `session_id`, `at` when in µs, and `chain`, the session the whole chain began
 /// with, whose id names it in every agent), where its checkout stood (`checkout`: `remote`, `branch`, `head`, and how
-/// many files were `dirty` and commits `ahead` of the remote) and why its agent stopped it (`stopped`). Ids and
+/// many files were `dirty` and commits `ahead` of the remote) and why its agent stopped it (`stopped`, and
+/// `stopped_until`, when its agent said a usage limit clears, in seconds since 1970). Ids and
 /// names only, never text of a session, and each left out where it isn't well formed: it is kept in the part's body,
 /// so it goes when the part does.
 fn about(args: &Value, harness: &str, session: &str, pii: bool) -> Option<Value> {
@@ -274,6 +275,13 @@ fn about(args: &Value, harness: &str, session: &str, pii: bool) -> Option<Value>
     }
     if let Some(why) = args["stopped"].as_str().filter(|w| STOPPED.contains(w)) {
         out.insert("stopped".into(), json!(why));
+        // When its agent said that limit clears: a time in seconds, of this century.
+        if let Some(t) = args["stopped_until"]
+            .as_u64()
+            .filter(|t| *t < 4_102_444_800)
+        {
+            out.insert("stopped_until".into(), json!(t));
+        }
     }
     (!out.is_empty()).then_some(Value::Object(out))
 }
@@ -930,7 +938,7 @@ pub async fn chain(
                 v["resumed_at"] = json!(at(taken(k)));
                 v["from"] = json!({"app": a["resumes"]["app"], "session_id": a["resumes"]["session_id"]});
             }
-            for key in ["stopped", "checkout"] {
+            for key in ["stopped", "stopped_until", "checkout"] {
                 if !a[key].is_null() {
                     v[key] = a[key].clone();
                 }

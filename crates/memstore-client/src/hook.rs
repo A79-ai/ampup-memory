@@ -2824,7 +2824,7 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
                     warn(format!("the session's transcript wasn't kept: {e:#}"));
                 }
             } else {
-                limit_reached(&input, harness);
+                limit_reached(&input, harness, limit_clears(&input));
                 let _ = detach(&raw, event, harness);
             }
         }
@@ -7043,8 +7043,11 @@ pub(crate) fn about_session(input: &Value, session: &str) -> Value {
     if let Some(c) = checkout_of(cwd_of(input)) {
         out["checkout"] = c;
     }
-    if marked("limit", session).is_some() {
+    if let Some(l) = marked("limit", session) {
         out["stopped"] = json!("usage_limit");
+        if let Some(c) = l["clears"].as_i64() {
+            out["stopped_until"] = json!(c);
+        }
     }
     out
 }
@@ -7068,17 +7071,61 @@ fn limit_key(cwd: &str) -> String {
 /// The agent stopped the session at a usage limit (Claude Code's `StopFailure` with `rate_limit`; Codex's rollout
 /// saying which limit was reached): kept so the checkpoint says so, and so a session another agent starts in the
 /// same directory offers to carry it on ([`limit_offer`]). Gone at the session's next prompt.
-pub(crate) fn limit_reached(input: &Value, harness: Harness) {
+pub(crate) fn limit_reached(input: &Value, harness: Harness, clears: Option<i64>) {
     let session = session_of(input);
     if !crate::settings::CAPTURE.get() {
         return;
     }
-    let v = json!({"harness": harness.name(), "session_id": session, "at": micros_now(), "cwd": cwd_of(input)});
+    let mut v = json!({"harness": harness.name(), "session_id": session, "at": micros_now(), "cwd": cwd_of(input)});
+    // When the agent said its limit clears, in seconds: a later word without one doesn't take it away. Only a time
+    // still to come is this limit's: one already past is an earlier limit's, read where this one's wasn't written.
+    let now = micros_now() / 1_000_000;
+    let before = marked("limit", session).and_then(|m| m["clears"].as_i64());
+    if let Some(c) = clears.filter(|c| *c > now).or(before) {
+        v["clears"] = json!(c);
+    }
     if let Some(m) = marker("limit", session) {
         let _ = std::fs::write(m, v.to_string());
     }
     if let Some(m) = marker("limited", &limit_key(cwd_of(input))) {
         let _ = std::fs::write(m, v.to_string());
+    }
+}
+
+/// When the usage limit that stopped a Claude Code session clears, in seconds since 1970: what the end of its
+/// transcript says of the request that was refused (`resetsAt`). None where it doesn't say.
+fn limit_clears(input: &Value) -> Option<i64> {
+    use std::io::{Read, Seek, SeekFrom};
+    /// The refusal is among a transcript's last lines.
+    const TAIL: u64 = 256 << 10;
+    let path = field(input, &["transcript_path"])?;
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    f.seek(SeekFrom::Start(len.saturating_sub(TAIL))).ok()?;
+    let mut tail = vec![];
+    f.read_to_end(&mut tail).ok()?;
+    String::from_utf8_lossy(&tail)
+        .lines()
+        .rev()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|v| v["error"] == "rate_limit")
+        .and_then(|v| {
+            v["apiErrorParams"]["rate_limit_info"]["resetsAt"]
+                .as_i64()
+                .or(v["quotaLimits"]["resetsAt"].as_i64())
+        })
+}
+
+/// A wait as a line to an agent says it: `40 minutes`, `2 h 10 min`, `3 days`.
+fn wait_words(secs: i64) -> String {
+    let m = (secs + 59) / 60;
+    match m {
+        ..=90 => format!("{m} minute{}", if m == 1 { "" } else { "s" }),
+        91..=2880 => match m % 60 {
+            0 => format!("{} h", m / 60),
+            r => format!("{} h {r} min", m / 60),
+        },
+        _ => format!("{} days", (m + 720) / 1440),
     }
 }
 
@@ -7103,11 +7150,21 @@ fn limit_offer(input: &Value, harness: Harness) -> Option<String> {
     l["offered"] = json!(offered.into_iter().chain([here]).collect::<Vec<_>>());
     let _ = std::fs::write(marker("limited", &key)?, l.to_string());
     let label = Harness::parse(&app).map_or(app.clone(), |h| h.label().to_string());
+    let clears = match l["clears"].as_i64().map(|c| c - micros_now() / 1_000_000) {
+        Some(left) if left > 0 => format!(
+            " {label} says that limit clears in about {}; say so in your offer.",
+            wait_words(left)
+        ),
+        Some(_) => {
+            format!(" {label}'s limit has cleared since, so they can also go on there; say so.")
+        }
+        None => String::new(),
+    };
     Some(format!(
         "AmpUp Memory: the person's {label} session in this directory stopped at {label}'s usage limit {} minutes \
          ago (session {id}), and its checkpoint is kept. Before anything else, offer in one line to carry it on \
          here; if they say yes, call resume_session with session_id {id} (in Claude Code they can also run \
-         /ampup-memory:resume {id}).",
+         /ampup-memory:resume {id}).{clears}",
         age / 60_000_000
     ))
 }
