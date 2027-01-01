@@ -2098,6 +2098,7 @@ impl Exec<'_> {
         let extra: Vec<String> = variants.values().flatten().cloned().collect();
         let filter = crate::search::passages::PassageFilter {
             about,
+            episodes: None,
             source_kinds: q.evidence_filter.sources.clone(),
             occurred_from: q.evidence_filter.from,
             occurred_to: q.evidence_filter.to,

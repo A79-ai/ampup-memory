@@ -210,6 +210,8 @@ pub struct PassageHit {
 pub struct PassageFilter {
     /// The passage's episode is about at least one of these entities.
     pub about: Option<BTreeSet<String>>,
+    /// The passage is of one of these episodes. It only narrows: what the reader may not see stays unseen.
+    pub episodes: Option<BTreeSet<String>>,
     pub source_kinds: Vec<String>,
     pub occurred_from: Option<i64>,
     pub occurred_to: Option<i64>,
@@ -234,6 +236,13 @@ impl PassageFilter {
             let list: Vec<String> = ids.iter().map(|i| lit(i)).collect();
             parts.push(format!("array_has_any(`about`, [{}])", list.join(", ")));
         }
+        if let Some(ids) = &self.episodes
+            && !ids.is_empty()
+            && ids.len() <= MAX_PREFILTER_IDS
+        {
+            let list: Vec<String> = ids.iter().map(|i| lit(i)).collect();
+            parts.push(format!("`episode_id` IN ({})", list.join(", ")));
+        }
         if !self.source_kinds.is_empty() {
             let list: Vec<String> = self.source_kinds.iter().map(|k| lit(k)).collect();
             parts.push(format!("`source_kind` IN ({})", list.join(", ")));
@@ -257,6 +266,7 @@ impl PassageFilter {
         self.about
             .as_ref()
             .is_none_or(|ids| p.about.iter().any(|a| ids.contains(a)))
+            && (self.episodes.as_ref()).is_none_or(|ids| ids.contains(&p.episode_id))
             && (self.source_kinds.is_empty() || self.source_kinds.contains(&p.source_kind))
             && self.occurred_from.is_none_or(|t| p.occurred_at >= t)
             && self.occurred_to.is_none_or(|t| p.occurred_at <= t)

@@ -20537,6 +20537,10 @@ async fn mcp(
                     }
                 );
             }
+            // Only where the tool is listed (`tools/list`).
+            if sessions && may_read && may_write && !acting && listed.offers("forget_memory") {
+                instructions = format!("{instructions}\n\n{FORGET_WHEN_ASKED}");
+            }
             // What this org told `memstore org init` it wants from memory.
             if let Some(org) = scope.org_name()
                 && let Ok(dir) = crate::people::directory::Directory::load(&store).await
@@ -20622,18 +20626,23 @@ async fn mcp(
                 tools.as_array_mut().unwrap().push(json!({
                     "name": "forget_memory",
                     "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false},
-                    "description": "Forget something you remembered (remember_memory), by the episode id it \
-                        answered with: no one reads it or the facts drawn from it any more. Only its author may. \
-                        Given `matching` (words of it) instead, it forgets nothing: it lists your notes that hold \
-                        them, with their ids, and the facts drawn from them that hold the words. When only part of a \
-                        note should go, forget that fact by its `fact_id`: search serves no one it, or the sentence it \
-                        came from in what you wrote, and the rest of the note stays. With no such fact yet, forget \
+                    "description": "Forget something the user told this memory. It is for when they ask you to forget, \
+                        delete or stop remembering something, in any words: saying you will forget it removes \
+                        nothing. It isn't for a turn of phrase (\"forget it, let's move on\", \"I forgot my keys\"). \
+                        Given `matching` (what it is about, in a few words), it forgets nothing: it lists what the \
+                        user wrote that holds those words, the facts drawn from it, and what says something near it \
+                        in other words, with their ids. Tell the user what it found, ask which should go, and wait for \
+                        their answer: forgetting can't be undone. Then give each one's `episode_id` \
+                        (remember_memory answers with one too): no one reads it or the facts drawn from it any \
+                        more. Only its author may. When only part of a note should go, forget that fact by its \
+                        `fact_id`: search serves no one it, or the sentence it came from in what you wrote, and \
+                        the rest of the note stays. With no such fact yet, forget \
                         the sentence itself: its `episode_id` and the `sentence`, as the `matching` answer lists it. \
-                        Forget a whole note only when the user wants all of it gone, confirmed first.",
+                        Forget a whole note only when the user wants all of it gone.",
                     "inputSchema": {"type": "object", "properties": {
                         "episode_id": {"type": "string"},
                         "fact_id": {"type": "string", "description": "One fact of yours to forget, from a `matching` answer or search_memory"},
-                        "matching": {"type": "string", "description": "Words of the note, when you don't have its id"},
+                        "matching": {"type": "string", "description": "What to forget, in a few words, when you don't have its id"},
                         "sentence": {"type": "string", "description": "With episode_id: the one sentence of that note to forget, as it is written there (from a `matching` answer)"},
                     }},
                 }));
@@ -21345,7 +21354,10 @@ async fn mcp(
                             Box::pin(forget_fact(&store, scope, who, &FactId::from(f.trim()))).await
                         }
                         // Words, not an id: the caller's own notes that hold them, forgetting nothing yet.
-                        (None, Some(m)) => Box::pin(forget_matching(&store, scope, who, m)).await,
+                        (None, Some(m)) => {
+                            let reader = turns::reader(state, session, who, via);
+                            Box::pin(forget_matching(&store, scope, (who, reader), m)).await
+                        }
                         (None, None) => forget(state, &store, scope, who, eid).await,
                     }
                     .map_err(|e| match e.downcast::<NotFinished>() {
@@ -22988,6 +23000,13 @@ fn lifecycle_instructions(advised: bool, shared_at: usize) -> String {
         }
     )
 }
+
+/// When to forget (`forget_memory`), as [`lifecycle_instructions`] says when to remember: a request to forget that is only
+/// answered is kept as one more thing said.
+const FORGET_WHEN_ASKED: &str = "When the user asks you to forget, delete or stop remembering something they told you, \
+     call forget_memory with `matching`: it lists what they wrote that says it. Tell them what you found and ask which \
+     should go; forget it only once they have answered. Saying you will forget it removes nothing. A turn of phrase \
+     (\"forget it, let's move on\") is no such request.";
 
 /// When to vote on a skill (`feedback_memory`, offered where the memory is written, as these instructions are): what
 /// grades it beside how its sessions went, and what its next review reads.
@@ -26655,14 +26674,44 @@ fn sent_before<'a>(
 }
 
 /// `forget_memory` given words rather than an id: the caller's own notes that hold them and, where a note says more than
-/// the part someone wants gone, the facts drawn from them that hold the words, each one to end with close_memory.
-/// Forgets nothing.
-async fn forget_matching(store: &Store, scope: &Scope, who: &Principal, m: &str) -> Result<String> {
+/// the part someone wants gone, the facts drawn from them that hold the words, each one to end with close_memory. And
+/// what they wrote that is nearest in meaning, which may say the same in other words. Forgets nothing.
+/// `reader`: the caller, where they have sessions of their own here, whose transcripts are searched too.
+async fn forget_matching(
+    store: &Store,
+    scope: &Scope,
+    (who, reader): (&Principal, Option<crate::turns::Reader>),
+    m: &str,
+) -> Result<String> {
     // As fresh as a forget reads them ([`forget`]): what was written moments ago (a session's record) is listed.
     store.invalidate(crate::SYSTEM_NS, crate::LEDGER);
     store.invalidate(&scope.namespace(), crate::EPISODES);
     let session = &store.pin(scope, MAIN).await?;
-    let (found, records) = crate::keep::own_matching(session, store, who, m).await?;
+    let crate::keep::OwnMatching {
+        notes: found,
+        records,
+        near,
+        unsure,
+    } = crate::keep::own_matching(session, store, who, m).await?;
+    // Their sessions word for word, which no search of the memory reads but `search_sessions` does: each part once.
+    let said = crate::turns::search(
+        store,
+        session,
+        reader.as_ref(),
+        m,
+        &Default::default(),
+        TURNS_LISTED,
+    )
+    .await?;
+    let mut parts_said: Vec<(&str, &str)> = vec![];
+    for t in said["turns"].as_array().into_iter().flatten() {
+        if let (Some(id), Some(s)) = (t["episode_id"].as_str(), t["snippet"].as_str())
+            && parts_said.iter().all(|(had, _)| *had != id)
+        {
+            parts_said.push((id, s));
+        }
+    }
+    let unsure = unsure || said["partial"] == true;
     // Its informative words: "who is on call for ledgerline" asks about "call" and "ledgerline", which a fact
     // names, not "who" or "is".
     const ASKING: [&str; 12] = [
@@ -26704,12 +26753,24 @@ async fn forget_matching(store: &Store, scope: &Scope, who: &Principal, m: &str)
             )
         })
         .collect();
-    if found.is_empty() && parts.is_empty() && records.is_empty() {
-        return Ok(format!(
-            "none of your notes, nor the records of your latest sessions, holds every word of {m:?}"
-        ));
-    }
+    // Said whatever is found, and whether or not there is any such thing.
+    const NOT_THEIRS: &str = "Only what you wrote is listed: an imported chat or a document doesn't say who wrote it, so \
+                              only an admin can remove one.";
+    let unsure = match unsure {
+        true => {
+            "Not everything you wrote could be searched just now: ask again before saying nothing is left. "
+        }
+        false => "",
+    };
     let mut out = String::new();
+    if found.is_empty() && parts.is_empty() && records.is_empty() {
+        out.push_str(&format!(
+            "none of your notes, nor the records of your latest sessions, holds every word of {m:?}. "
+        ));
+        if near.is_empty() && parts_said.is_empty() {
+            return Ok(out + unsure + NOT_THEIRS);
+        }
+    }
     if !found.is_empty() {
         out.push_str(&format!(
             "your notes holding {m:?}, newest first (nothing forgotten yet):\n{}\n",
@@ -26724,6 +26785,7 @@ async fn forget_matching(store: &Store, scope: &Scope, who: &Principal, m: &str)
         let bodies = store
             .episode_bodies(scope, found.iter().map(|(id, _)| id.clone()).collect())
             .await?;
+        let own = format!("{REMEMBER_SOURCE}:{}:", who.user());
         let mut lines = vec![];
         for (id, _) in &found {
             let Some(text) = bodies
@@ -26734,7 +26796,10 @@ async fn forget_matching(store: &Store, scope: &Scope, who: &Principal, m: &str)
             };
             for s in sentences(&text) {
                 let held = crate::search::terms(s);
-                if words.iter().any(|w| held.contains(w)) && crate::holds_sentence(&text, s) {
+                if words.iter().any(|w| held.contains(w))
+                    && crate::holds_sentence(&text, s)
+                    && !session.vis().holds_forgotten(id, &own, s)
+                {
                     lines.push(format!("- episode_id {id}, sentence {s:?}"));
                 }
             }
@@ -26768,13 +26833,46 @@ async fn forget_matching(store: &Store, scope: &Scope, who: &Principal, m: &str)
                 .join("\n")
         ));
     }
+    // The same thing said another way holds none of the words: left unsaid, it would still be served.
+    if !near.is_empty() {
+        out.push_str(&format!(
+            "What else you wrote that is nearest {m:?} in meaning (nothing forgotten yet; some or all of it may be about \
+             something else):\n{}\nWhere one says the same thing in other words, it stays unless it is forgotten too: \
+             by its episode_id, or by it and the one sentence, copied exactly, when the rest should stay. Leave the \
+             others alone. ",
+            near.iter()
+                .map(|(id, what, text)| {
+                    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                    format!("- {id} ({what}): {}", best_window(&text, m, 300))
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        ));
+    }
+    if !parts_said.is_empty() {
+        out.push_str(&format!(
+            "Parts of your sessions' transcripts sharing words with {m:?} (nothing forgotten yet; they may be about \
+             something else):\n{}\nForgetting one by its episode_id takes every message of that part. ",
+            parts_said
+                .iter()
+                .map(|(id, s)| format!("- {id}: {s}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ));
+    }
+    out.push_str(unsure);
     out.push_str(
-        "Forget a whole note by its episode_id only when the user wants all of it gone; confirm with them first. Tell \
-         them of each by its id and what it is about in general words, never quoting it: this conversation may be \
-         recorded, and would keep a copy of what they forget.",
+        "Forget none of this yet, even where the user asked you to: say what you found, ask which should go, and wait \
+         for their answer. Forget a whole note by its episode_id only when they want all of it gone. Tell them of each \
+         by its id and what it is about in general words, never quoting it: this conversation may be recorded, and \
+         would keep a copy of what they forget. ",
     );
+    out.push_str(NOT_THEIRS);
     Ok(out)
 }
+
+/// The most turns of their sessions [`forget_matching`] lists.
+const TURNS_LISTED: usize = 5;
 
 /// `text`'s sentences, as a note is written: split after `.`, `!` or `?` followed by a space, and at line breaks.
 fn sentences(text: &str) -> Vec<&str> {
@@ -26839,7 +26937,8 @@ async fn forget_sentence(
         .await?;
     Ok(format!(
         "forgot {sentence:?} from episode {episode_id}: search serves no one it, or a fact stating it drawn from \
-         what you wrote, any more; the rest of the note stays"
+         what you wrote, any more. The rest of it stays and can be read by its id, but a search may no longer find it: \
+         where the user wants the rest found, offer to remember it again without that sentence"
     ))
 }
 

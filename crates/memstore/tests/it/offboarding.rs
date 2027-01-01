@@ -3388,6 +3388,78 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
             );
         }
     }
+    // Asked by words, a sentence she forgot is in nothing she is listed, though her recap of it is kept.
+    let body = tool("forget_memory", json!({"matching": "xqvault xqpager"})).await;
+    assert!(
+        !body.contains("Dana Kim") && !body.contains(&recap[..16]),
+        "what Carol forgot is listed: {body}"
+    );
+    // What she wrote in other words than she asks by is listed for her to forget: a note, and her transcript. What Bob
+    // wrote is not, in her words or others, whether she may read it or not, nor is hers for him; and she may not
+    // forget it by its id.
+    let said = remember(s, "?org=acme", &carol, "xqnutmeal peanuts close her throat").await;
+    let kept = remember(s, "?org=acme", &carol, "xqlassi is what she drinks").await;
+    let bobs = remember(s, "?org=acme", &bob, "xqnutmeal allergy, as xqbobtells it").await;
+    let call = json!({"source": "notes", "body": "xqnutmeal allergy, xqbobhush to himself"});
+    let body = as_bob("remember_memory", call).await;
+    assert!(body.contains("remembered in"), "{body}");
+    let nuts =
+        json!({"data": [[0, {"find": "passages", "text": "xqnutmeal allergy", "limit": 100}]]});
+    let (_, body) = post(&format!("{s}/query?org=acme"), &carol, &nuts).await;
+    assert!(
+        body.contains(&said[..16]) && body.contains(&bobs[..16]) && !body.contains("xqbobhush"),
+        "{body}"
+    );
+    let asked = json!({"matching": "xqnutmeal allergy"});
+    let body = tool("forget_memory", asked.clone()).await;
+    assert!(
+        body.contains(&said),
+        "what she wrote in other words isn't hers to forget: {body}"
+    );
+    assert!(
+        !body.contains(&bobs) && !body.contains("xqbobtells") && !body.contains("xqbobhush"),
+        "Carol is listed what Bob wrote: {body}"
+    );
+    let body = as_bob("forget_memory", asked.clone()).await;
+    assert!(
+        body.contains(&bobs) && !body.contains(&said) && !body.contains("close her throat"),
+        "Bob is listed what Carol wrote: {body}"
+    );
+    let words = json!({"matching": "xqcarolran unsaidword"});
+    let body = tool("forget_memory", words.clone()).await;
+    assert!(
+        body.contains("Parts of your sessions' transcripts") && body.contains("xqcarolran"),
+        "her transcript isn't listed: {body}"
+    );
+    let body = as_bob("forget_memory", words).await;
+    assert!(
+        !body
+            .replace("xqcarolran unsaidword", "")
+            .contains("xqcarolran"),
+        "Bob is listed Carol's transcript: {body}"
+    );
+    let body = tool("forget_memory", json!({"episode_id": bobs})).await;
+    assert!(
+        body.contains("no episode") && !body.contains("forgot episode"),
+        "Carol forgot Bob's note: {body}"
+    );
+    let body = tool("forget_memory", json!({"episode_id": said})).await;
+    assert!(body.contains(&format!("forgot episode {said}")), "{body}");
+    let body = tool("forget_memory", asked).await;
+    assert!(
+        !body.contains(&said) && !body.contains("close her throat"),
+        "what she forgot is listed: {body}"
+    );
+    let (_, body) = post(&format!("{s}/query?org=acme"), &carol, &nuts).await;
+    assert!(
+        !body.contains(&said[..16]) && body.contains(&bobs[..16]),
+        "what she forgot is found, or Bob's went with it: {body}"
+    );
+    let body = tool("get_episode", json!({"episode_id": kept})).await;
+    assert!(
+        body.contains("xqlassi"),
+        "a note beside it went too: {body}"
+    );
     let forgot = dir.path().join("export-forgot");
     let (ok, out, err) = memstore(
         &home,
@@ -4088,18 +4160,18 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     }
     assert!(trace_of(&bob, &"d3".repeat(16)).await.contains("xqownbobs"));
     let done: Value = serde_json::from_str(&body).unwrap();
-    // Her eight notes with the records of what she was served before the last four, both parts of her advice trace,
+    // Her ten notes with the records of what she was served before the last six, both parts of her advice trace,
     // her session transcript's three versions of two parts (the two she forgot too), the part she wrote and forgot
     // of the session whose spans name Bob too, her session's conversation so far, the two kept of the session that
     // searched her turns, the two versions of the messages she appended to one, and the two parts of the conversation
     // her hook's Stops sent (0 to 2, which she forgot, and 2 to 4). Of what was deleted by its source: three parts of
     // another session's conversation (0 to 2 and 2 to 4, deleted, and 4 to 6, sent after) and two of its transcript
     // (0 to 4, deleted, and 4 to 9, sent after). And the two sessions' traces her own keys sent.
-    assert_eq!(done["forgotten"]["acme"]["episodes"], 32, "{body}");
+    assert_eq!(done["forgotten"]["acme"]["episodes"], 36, "{body}");
     // Her facts: nine extracted (the one she forgot and one Bob's words support too among them), a1's lens fact drawn
-    // from her note, and her eight notes' own (each note is a fact citing it alone). The sentences she forgot go with
+    // from her note, and her ten notes' own (each note is a fact citing it alone). The sentences she forgot go with
     // them: the fact's, and the one she forgot before any fact was drawn from it.
-    assert_eq!(done["forgotten"]["acme"]["facts"], 18, "{body}");
+    assert_eq!(done["forgotten"]["acme"]["facts"], 20, "{body}");
     assert_eq!(done["forgotten"]["acme"]["quotes"], 2, "{body}");
     // Her ownership, her decision and the proposal built on her note are in no file; the entity is unowned, the
     // inbox doesn't list the proposal, and a change to the entity publishes without review.
