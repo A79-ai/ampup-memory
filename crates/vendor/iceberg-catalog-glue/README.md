@@ -15,4 +15,7 @@ prefix on every Glue database name. Namespace `ns` is database `<prefix>ns`, onl
 listed, and every identifier handed back names the namespace without it. Two installs then keep their catalogs
 apart in one account and region (`tools/deploy/aws/cloudformation`).
 
-Drop this copy for the published crate once it maps `timestamptz` and can prefix database names.
+And in `src/catalog.rs`: loading a table Glue doesn't have (`EntityNotFoundException`) is a `TableNotFound` error, as the
+other catalogs answer it, where the published crate answers `Unexpected`.
+
+Drop this copy for the published crate once it maps `timestamptz`, can prefix database names and says `TableNotFound`.
