@@ -8239,6 +8239,10 @@ fn index_round(state: &Arc<State>, wait: chrono::Duration) -> bool {
                     Err(e) => {
                         all = false;
                         metrics.index_failures.inc();
+                        // Tried again at once, it would keep the others waiting as long each round.
+                        if e.is::<search::TooLong>() {
+                            STUCK.lock().unwrap().rest(&scope);
+                        }
                         eprintln!(
                             "index update of {scope} failed (search keeps the previous index): {e:#}"
                         );

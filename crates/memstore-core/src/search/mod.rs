@@ -2870,6 +2870,22 @@ pub enum Tidy {
 
 /// Files of an index part past which they are compacted ([`tidy`]).
 const MAX_FRAGMENTS: usize = 32;
+/// A compaction not done after this long is given up, for the next one to do: several times what the longest takes
+/// (some minutes). One that truly needs longer would be given up each time, and its night's line says "failed".
+const COMPACT_SECS: u64 = 1_800;
+
+/// A compaction given up after that long.
+#[derive(Debug)]
+pub struct TooLong(std::time::Duration);
+
+impl std::fmt::Display for TooLong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "not done after {} s: given up", self.0.as_secs())
+    }
+}
+
+impl std::error::Error for TooLong {}
+
 /// Segments a keyword or scalar index may have, the settled one counted, before its newest are merged ([`tidy`]).
 const MAX_DELTAS: usize = 4;
 /// As [`MAX_DELTAS`], of the vector index.
@@ -2963,9 +2979,28 @@ pub(crate) async fn tidy_with(ds: &mut Dataset, how: Tidy, convert: bool) -> Res
                     excluded_fragment_ids,
                     batch_size: Some(1024),
                     io_buffer_size: Some(64 << 20),
+                    // One file at a time: the files opened ahead share that buffer. By default every one of them is
+                    // opened at once, and where a carry had put a column of a large file in a file of its own, what
+                    // was read ahead took the buffer whole while the batch under way still waited for a page of that
+                    // column, which then never came.
+                    fragment_readahead: Some(1),
                     ..Default::default()
                 };
-                lance::dataset::optimize::compact_files(&mut ds, options, None).await?;
+                let work = lance::dataset::optimize::compact_files(&mut ds, options, None);
+                // Whatever it waits for, it ends: index updates wait behind it, every org's. Its caller keeps the
+                // index's turn until what it had sent can no longer land, so a delete of the index comes after that.
+                let limit = std::time::Duration::from_secs(crate::settings::fixed(
+                    "compact_secs",
+                    COMPACT_SECS,
+                ));
+                match tokio::time::timeout(limit, work).await {
+                    Ok(done) => done?,
+                    Err(_) => {
+                        start_anew();
+                        tokio::time::sleep(crate::writer::late()).await;
+                        return Err(TooLong(limit).into());
+                    }
+                };
                 Ok(ds)
             }
         })
