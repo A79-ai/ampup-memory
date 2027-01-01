@@ -11814,7 +11814,7 @@ impl Store {
                     since = Some((Instant::now(), ROWS_WAIT));
                 }
                 Err(e) => {
-                    let e = retry::unnamed(e);
+                    let e = retry::unread(retry::unnamed(e));
                     if by_ns.len() > 1 {
                         eprintln!("group commit: the rows of {ns} failed, the others go on: {e:#}");
                     }
@@ -11982,7 +11982,7 @@ impl Store {
         'tries: for attempt in 0u32.. {
             steps.attempts = attempt + 1;
             let at = Instant::now();
-            let snap = self.ledger_now().await?;
+            let snap = self.ledger_now().await.map_err(retry::unread)?;
             steps.snapshot += at.elapsed();
             steps.read(&snap.rows);
             // Each scope's ledger as read now, before the batch's rows go on it: the one held for this read of the
@@ -13609,7 +13609,7 @@ impl Store {
             true => Ok(snap),
             false => {
                 drop(snap);
-                self.ledger_now().await
+                self.ledger_now().await.map_err(retry::unread)
             }
         };
         let ready = std::mem::take(&mut *self.ledger_line.ready.lock().unwrap());
@@ -21372,6 +21372,13 @@ const FILES_GONE_TRIES: u32 = 5;
 /// Tries of an append that got no answer in time, before it is given up on: each takes as long as the catalog is given.
 const UNANSWERED_TRIES: u32 = 2;
 
+/// How long an append tries again after errors that may never pass ([`loads::not_refused`]), such as a sign-in that fails.
+pub(crate) const UNCLEAR_FOR: Duration = Duration::from_secs(15);
+
+/// The same at the ledger, which is then looked at for it ([`LOOK_AGAIN`]): about 20 s in all, as a sender may wait no
+/// longer than 30.
+const UNCLEAR_AT_LEDGER: Duration = Duration::from_secs(5);
+
 /// When the ledger is read for a commit whose answer was lost, each after the one before ([`Store::append_to_ledger`]):
 /// a catalog that failed is often back within seconds.
 const LOOK_AGAIN: [Duration; 4] = [
@@ -21421,6 +21428,7 @@ async fn commit_tries(
     // Tries in a row that found files the table names gone, and the table as it was.
     let mut files_gone = 0;
     let mut unanswered = 0;
+    let began = Instant::now();
     let load = || async { Ok(catalog.load_table(table.identifier()).await?) };
     let mut table = match on_conflict {
         // `table` may be a cached copy: as the catalog has it now.
@@ -21594,7 +21602,12 @@ async fn commit_tries(
             });
         }
         unanswered += u32::from(loads::no_answer(&e));
-        if unanswered >= UNANSWERED_TRIES {
+        let most = match on_conflict {
+            OnConflict::Recommit => UNCLEAR_FOR,
+            OnConflict::Fail => UNCLEAR_AT_LEDGER,
+        };
+        let unclear = loads::not_refused(&e) && began.elapsed() > most;
+        if unanswered >= UNANSWERED_TRIES || unclear || attempt >= 400 && !conflict {
             // The ledger's caller looks for it itself ([`Store::append_to_ledger`]).
             match on_conflict {
                 OnConflict::Recommit => anyhow::bail!("{}: {e:#}", retry::MAY_BE_SAVED),

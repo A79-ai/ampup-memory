@@ -394,7 +394,7 @@ impl Catalog for Counted {
         self.inner.get_namespace(ns).await
     }
     async fn namespace_exists(&self, ns: &NamespaceIdent) -> iceberg::Result<bool> {
-        self.inner.namespace_exists(ns).await
+        self.inner.namespace_exists(ns).await.map_err(unread)
     }
     async fn update_namespace(
         &self,
@@ -407,7 +407,7 @@ impl Catalog for Counted {
         self.inner.drop_namespace(ns).await
     }
     async fn list_tables(&self, ns: &NamespaceIdent) -> iceberg::Result<Vec<TableIdent>> {
-        self.inner.list_tables(ns).await
+        self.inner.list_tables(ns).await.map_err(unread)
     }
     async fn create_table(
         &self,
@@ -444,11 +444,8 @@ impl Catalog for Counted {
     }
     async fn update_table(&self, commit: TableCommit) -> iceberg::Result<Table> {
         let table = commit.identifier().clone();
-        paced(
-            &table,
-            answered_update(&table, self.inner.update_table(commit)),
-        )
-        .await
+        let sent = answered_update(&table, self.inner.update_table(commit));
+        paced(&table, async { sent.await.map_err(refused_or_unknown) }).await
     }
 }
 
@@ -465,7 +462,7 @@ async fn answered<T, F: Future<Output = iceberg::Result<T>>>(
 ) -> iceberg::Result<T> {
     for tries_left in [1, 0] {
         if let Ok(r) = tokio::time::timeout(ANSWER_WITHIN, read()).await {
-            return r;
+            return r.map_err(unread);
         }
         eprintln!(
             "memstore: the catalog gave no answer about {table} in {} s: {}",
@@ -481,6 +478,18 @@ async fn answered<T, F: Future<Output = iceberg::Result<T>>>(
         iceberg::ErrorKind::Unexpected,
         format!("connection error: the catalog gave no answer about {table}"),
     ))
+}
+
+/// `e`, of a read from the catalog, worded as a lost connection where the HTTP client got no whole answer, whatever its
+/// own words for why: callers take that for transient ([`crate::retry::is_transient`]). Not of an update, which may have
+/// landed ([`refused_or_unknown`]).
+fn unread(e: iceberg::Error) -> iceberg::Error {
+    // Once: a store made from another's catalog wraps it again.
+    let said = e.to_string().contains("read: connection error");
+    match e.message() == "Failed to execute http request" && !said {
+        true => e.with_context("read", "connection error"),
+        false => e,
+    }
 }
 
 /// How long the catalog has to answer one update of a table ([`answered_update`]): far past the slowest.
@@ -524,6 +533,40 @@ async fn answered_update<T>(
         iceberg::ErrorKind::Unexpected,
         format!("{NO_ANSWER} ({table})"),
     ))
+}
+
+/// What an update says that failed with no clear refusal ([`refused_or_unknown`]).
+const NOT_REFUSED: &str = "no clear refusal: commit state is unknown";
+
+/// `e`, of an update that was sent: as it is where the catalog clearly refused it, by the error's kind or the answer's
+/// status. Any other, as a connection that closed before the answer came, leaves it open whether the update landed, and
+/// says so in the words the library has for that ([`crate::commit_state_unknown`]): whoever sent it looks.
+///
+/// Some of those never left this process (signing in failed, or the client's own steps before the request): nothing in
+/// the error tells them from the rest.
+fn refused_or_unknown(e: iceberg::Error) -> iceberg::Error {
+    use iceberg::ErrorKind::*;
+    let said = e.to_string();
+    // The client's first words on an answer it has no kind for ("Unexpected, context: { status: 403 Forbidden, ..."):
+    // only there, as what follows is the answer's own text.
+    let status = said
+        .split_once(", context: { status: ")
+        .filter(|(kind, _)| !kind.contains(' '))
+        .and_then(|(_, rest)| rest.get(..3)?.parse::<u16>().ok());
+    let refused = matches!(
+        e.kind(),
+        CatalogCommitConflicts | TableNotFound | NamespaceNotFound | PreconditionFailed
+    ) || matches!(status, Some(400 | 401 | 403 | 404 | 429));
+    match refused || said.contains("commit state is unknown") {
+        true => e,
+        false => e.with_context("update", NOT_REFUSED),
+    }
+}
+
+/// Whether an update failed with `e`, which leaves open whether it landed and isn't known to pass
+/// ([`refused_or_unknown`]).
+pub(crate) fn not_refused(e: &anyhow::Error) -> bool {
+    format!("{e:#}").contains(NOT_REFUSED) && !crate::retry::is_transient(e)
 }
 
 /// Whether an update failed with `e` for having no answer in time.

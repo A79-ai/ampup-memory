@@ -88,6 +88,10 @@ const MARK_PROP: &str = "memstore.mark-changed";
 const PENDING_STALE_MS: i64 = 60 * 60 * 1000;
 /// How often a pass tries its commit again before it gives up.
 const MAX_SWAP_RETRIES: u32 = 200;
+
+/// What a rewrite says whose commit may have landed, or may yet.
+const KEPT_FOR_SWEEP: &str =
+    "whether the rewrite's commit landed is unknown: its new files were kept for a later sweep";
 /// How many nights in a row the episodes' rewrite was put off ([`PutOff`]), and the last of them: `<n>/<night>`.
 const PUT_OFF_PROP: &str = "memstore.rewrite-put-off";
 /// A table rewritten in place carries this property: when its last rewrite committed (ms since the epoch). Set by
@@ -269,8 +273,8 @@ enum Replaced {
     Landed,
     /// Refused for sure (409): nothing of that try is referenced. The table as it is now.
     Refused(iceberg::table::Table),
-    /// Its answer was lost and a reload doesn't show it: it may still land. The table as it is now.
-    Unsure(iceberg::table::Table),
+    /// Its answer was lost and a reload doesn't show it: it may still land. The table as it is now, and the error.
+    Unsure(iceberg::table::Table, anyhow::Error),
 }
 
 /// What a rewrite's commit replaced, written next to the table's metadata before the commit and named by
@@ -1572,6 +1576,7 @@ impl Store {
         let mut loaded: HashMap<String, iceberg::spec::Manifest> = HashMap::new();
         let mut carried: Vec<iceberg::spec::ManifestFile> = vec![];
         let mut swap_tries = 0u32;
+        let swapping = std::time::Instant::now();
         for attempt in 0u32.. {
             swap_tries = attempt + 1;
             // The table as it is now, and what was appended to it since the read.
@@ -1715,8 +1720,12 @@ impl Store {
             let fresh = match outcome {
                 Ok(Replaced::Landed) => break,
                 Ok(Replaced::Refused(fresh)) => fresh,
-                Ok(Replaced::Unsure(fresh)) => {
+                Ok(Replaced::Unsure(fresh, e)) => {
                     unsure = true;
+                    // One that may never pass isn't tried for as long as a lost race.
+                    if crate::loads::not_refused(&e) && swapping.elapsed() > crate::UNCLEAR_FOR {
+                        return Err(e.context(KEPT_FOR_SWEEP));
+                    }
                     fresh
                 }
                 // Anything else: whether it landed is told by a reload. Not there: it may still land (a request
@@ -1724,10 +1733,7 @@ impl Store {
                 Err(e) => match self.load_fresh(ident).await {
                     Ok(t) if has_rewrite(&t, &rewrite_id) => break,
                     _ => {
-                        return Err(e.context(
-                            "whether the rewrite's commit landed is unknown: its new files were kept for a later \
-                             sweep",
-                        ));
+                        return Err(e.context(KEPT_FOR_SWEEP));
                     }
                 },
             };
@@ -2174,7 +2180,7 @@ impl Store {
         // twice on its way is refused the second time) unless the name is still there.
         let pending = format!("{PENDING_PREFIX}{rewrite_id}");
         if !refused || !now.metadata().properties().contains_key(&pending) {
-            return Ok(Replaced::Unsure(now));
+            return Ok(Replaced::Unsure(now, e));
         }
         // Refused for sure (no retry inside the transaction: the copy turns them off): what this try wrote goes,
         // its manifest too (its column bounds hold the rows' values).

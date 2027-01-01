@@ -14212,11 +14212,15 @@ async fn what_is_checked_is_checked_on_the_ledger_it_lands_on() {
     *held.fails.lock().unwrap() = None;
     assert!(e.is::<memstore::NotChecked>(), "{e:#}");
     assert_eq!(text("xunread"), 0);
-    // One that landed, its answer lost, keeps its text.
+    // One that landed, its answer lost and the ledger not read since, keeps its text.
     let on = TableIdent::new(NamespaceIdent::new(ledger.0.into()), ledger.1.into());
-    *held.unheard.lock().unwrap() = Some(on);
+    held.once_listed(&acme, move |h| {
+        *h.unheard.lock().unwrap() = Some(on.clone());
+        *h.fails.lock().unwrap() = Some(on.clone());
+    });
     sends(&["xlost"]).await.unwrap_err();
-    assert!(kept("xlost").await, "the control");
+    *held.fails.lock().unwrap() = None;
+    assert!(held.did() && kept("xlost").await, "the control");
     one.drop_left_out(&acme, &[&note("xlost")]).await.unwrap();
     assert_eq!(text("xlost"), 1);
     for said in ["xbusy", "xunread"] {
