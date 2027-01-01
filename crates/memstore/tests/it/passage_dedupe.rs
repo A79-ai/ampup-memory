@@ -125,10 +125,7 @@ fn files_with(root: &Path, tag: &str) -> Vec<PathBuf> {
 
 /// Bring acme's fact and passage indexes up to date, as a server's update does.
 async fn index(store: &Store, scope: &Scope) {
-    memstore::search::update(store, scope).await.unwrap();
-    memstore::search::passages::update(store, scope)
-        .await
-        .unwrap();
+    crate::offboarding::index(store, std::slice::from_ref(scope)).await;
 }
 
 fn episode(source: &str, acl: &str, about: &str, at: i64) -> Episode {
@@ -390,6 +387,16 @@ async fn a_text_several_people_hold_reaches_each_only_through_their_own_copy() {
     finds(s, "bob", &bob, json!({}), &["slack:bob"]).await;
     assert!(!opens(s, &alice, &a_old).await);
 
+    // One turn from the compaction to the last update below, so that the server's own update can't go on with what
+    // this one left.
+    let turn = memstore::writer::Turn::acquire(
+        &store,
+        &format!("index:{scope}"),
+        chrono::Utc::now() + chrono::Duration::seconds(120),
+    )
+    .await
+    .unwrap();
+    let held = turn.store(&store);
     // Compact while Alice's forgotten copies are still stored. Interrupt the carry after its
     // commit by making the progress dataset readable but unable to write a new data file.
     store
@@ -414,10 +421,10 @@ async fn a_text_several_people_hold_reaches_each_only_through_their_own_copy() {
         }
     };
     let restore = interrupt(passages::dir_uri(&store, &scope));
-    passages::update(&store, &scope).await.unwrap_err();
+    passages::update(&held, &scope).await.unwrap_err();
     restore();
     let restore = interrupt(dedupe::dir_uri(&store, &scope));
-    dedupe::update(&store, &scope).await.unwrap_err();
+    dedupe::update(&held, &scope).await.unwrap_err();
     restore();
     // Bob's unchanged row was carried in place (its file key written again), not copied beside
     // the original three. Forgetting each of Alice's notes wrote a new ACL commit, so neither
@@ -433,17 +440,18 @@ async fn a_text_several_people_hold_reaches_each_only_through_their_own_copy() {
             "index_retries=0;index_chunk_rows=4;passage_dedupe_budget_secs=0",
         );
     }
-    assert_eq!(dedupe::update(&store, &scope).await.unwrap(), (1, 0, 0));
+    assert_eq!(dedupe::update(&held, &scope).await.unwrap(), (1, 0, 0));
     unsafe { std::env::set_var("AMPUP_MEMORY_TEST", "index_retries=0") };
-    let (written, marked, _) = dedupe::update(&store, &scope).await.unwrap();
+    let (written, marked, _) = dedupe::update(&held, &scope).await.unwrap();
     assert!(marked > 0);
     assert_eq!(written, 1, "only the last changed row needs its body");
-    let (written, marked, _) = passages::update(&store, &scope).await.unwrap();
+    let (written, marked, _) = passages::update(&held, &scope).await.unwrap();
     assert!(marked > 0);
     assert_eq!(written, 2, "the first layout also reuses Bob's row");
     assert_eq!(v2(&store, &scope, TAG).await.unwrap(), (1, 3));
     finds(s, "alice", &alice, json!({}), &[]).await;
     finds(s, "bob", &bob, json!({}), &["slack:bob"]).await;
+    turn.finish().await;
 
     // Alice's copies erased: the text stays, held for bob's alone.
     store

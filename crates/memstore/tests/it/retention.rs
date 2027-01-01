@@ -2504,17 +2504,15 @@ async fn an_index_a_purge_could_not_delete_is_deleted_by_the_next_index_round() 
         Scope::org("acme").unwrap(),
         Scope::team("acme", "a1").unwrap(),
     );
-    let update = async |scope: &Scope| {
-        memstore::search::update(&store, scope).await?;
-        memstore::search::passages::update(&store, scope).await
-    };
+    let update =
+        async |scope: &Scope| crate::offboarding::index(&store, std::slice::from_ref(scope)).await;
     for (scope, gone, stays) in [
         (&acme, "xqorggone", "xqorgstays"),
         (&a1, "xqteamgone", "xqteamstays"),
     ] {
         seed(&store, scope, "slack:C1:1.0", gone, DAY).await;
         seed(&store, scope, "slack:C1:2.0", stays, DAY).await;
-        update(scope).await.unwrap();
+        update(scope).await;
         assert!(
             !files_with(&index_dir, gone).is_empty(),
             "{gone} is indexed"
@@ -2560,7 +2558,13 @@ async fn an_index_a_purge_could_not_delete_is_deleted_by_the_next_index_round() 
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     seed(&store, &acme, "slack:C1:3.0", "xqorglate", DAY).await;
-    update(&acme)
+    // The update that has the turn.
+    let held = turn.store(&store);
+    let stopped = async {
+        memstore::search::update(&held, &acme).await?;
+        memstore::search::passages::update(&held, &acme).await
+    };
+    stopped
         .await
         .expect_err("an update wrote to an index being deleted");
     assert_eq!(files_with(&index_dir, "xqorglate"), Vec::<PathBuf>::new());
@@ -2669,7 +2673,7 @@ async fn an_index_a_purge_could_not_delete_is_deleted_by_the_next_index_round() 
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    update(&acme).await.unwrap();
+    update(&acme).await;
     assert!(!files_with(&index_dir, "xqorgstays").is_empty());
     let hits = found("xqorgstays xqorggone owner").await;
     assert!(hits.iter().any(|v| v.contains("xqorgstays")), "{hits:?}");
@@ -2724,7 +2728,7 @@ async fn an_index_a_purge_could_not_delete_is_deleted_by_the_next_index_round() 
     {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    update(&acme).await.unwrap();
+    update(&acme).await;
     set_mode("data", 0o555);
     let delete = json!({"op": "delete_org", "org": "acme", "confirm": "acme"});
     for _ in 0..2 {

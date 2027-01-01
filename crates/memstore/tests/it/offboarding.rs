@@ -1027,11 +1027,29 @@ async fn extract(store: &Store, scope: &Scope, tag: &str, from: &[&str]) {
     store.commit(scope, "extractor", &[], &[f]).await.unwrap();
 }
 
+/// Run `update` under `scope`'s index turn, as a server's own update does, so that the two never overlap.
+pub(crate) async fn in_turn<T>(
+    store: &Store,
+    scope: &Scope,
+    update: impl AsyncFnOnce(&Store) -> T,
+) -> T {
+    let until = chrono::Utc::now() + chrono::Duration::seconds(120);
+    let turn = memstore::writer::Turn::acquire(store, &format!("index:{scope}"), until)
+        .await
+        .unwrap();
+    let done = update(&turn.store(store)).await;
+    turn.finish().await;
+    done
+}
+
 /// Bring every scope's fact and passage index up to date, so the index holds what the tables hold.
-async fn index(store: &Store, scopes: &[Scope]) {
+pub(crate) async fn index(store: &Store, scopes: &[Scope]) {
     for s in scopes {
-        memstore::search::update(store, s).await.unwrap();
-        memstore::search::passages::update(store, s).await.unwrap();
+        in_turn(store, s, async |store: &Store| {
+            memstore::search::update(store, s).await.unwrap();
+            memstore::search::passages::update(store, s).await.unwrap();
+        })
+        .await;
     }
 }
 
@@ -1609,9 +1627,11 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         )
         .await
         .unwrap();
-    let (written, _, _) = memstore::search::passages::update(&store, &acme)
-        .await
-        .unwrap();
+    let (written, _, _) = in_turn(&store, &acme, async |store: &Store| {
+        memstore::search::passages::update(store, &acme).await
+    })
+    .await
+    .unwrap();
     assert_eq!(written, 0, "passages written again after a compaction");
     assert_eq!(
         memstore::search::passages::index_segments(&store, &acme)
@@ -1641,7 +1661,13 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         .await
         .unwrap();
     assert!(compacted.is_some(), "acme's facts weren't rewritten");
-    let (written, _) = memstore::search::update(&store, &acme).await.unwrap();
+    let facts_updated = async || {
+        in_turn(&store, &acme, async |store: &Store| {
+            memstore::search::update(store, &acme).await
+        })
+        .await
+    };
+    let (written, _) = facts_updated().await.unwrap();
     assert_eq!(written, 0, "facts written again after a compaction");
     assert_eq!(
         memstore::search::index_segments(&store, &acme)
@@ -1692,13 +1718,17 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&marks, std::fs::Permissions::from_mode(mode)).unwrap();
     };
-    set_mode(0o555);
-    let stopped = memstore::search::update(&store, &acme).await;
-    set_mode(0o755);
+    let stopped = in_turn(&store, &acme, async |store: &Store| {
+        set_mode(0o555);
+        let stopped = memstore::search::update(store, &acme).await;
+        set_mode(0o755);
+        stopped
+    })
+    .await;
     stopped.expect_err("marking the new files was to fail");
     seed(&store, &acme, "xqcarrytwo").await;
     compact_facts().await;
-    memstore::search::update(&store, &acme).await.unwrap();
+    facts_updated().await.unwrap();
     assert_eq!(
         surplus().await,
         before,
