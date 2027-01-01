@@ -1200,7 +1200,12 @@ async fn pass(
                     l["mark_error"] = json!(super::writer::redacted(&e));
                 }
                 maintained.insert(scope.clone(), at);
-                if !(crate::offboard::unnamed::deletes() && files_wait(&l)) && !texts_wait(&l) {
+                // Settled, it isn't looked at again until something changes there: not while its indexes wait.
+                let untidy = l["index_tidy"]["result"] == "failed";
+                if !(crate::offboard::unnamed::deletes() && files_wait(&l))
+                    && !texts_wait(&l)
+                    && !untidy
+                {
                     walk.settled(&scope);
                 }
                 pause = c.pace;

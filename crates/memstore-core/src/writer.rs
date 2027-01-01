@@ -726,6 +726,11 @@ impl Drop for Commit {
 /// no version names; the version is committed by the dropped work itself.
 const LATE: Duration = Duration::from_secs(240);
 
+/// [`LATE`], or what a test says it is.
+pub(crate) fn late() -> Duration {
+    Duration::from_secs(crate::settings::fixed("index_late_secs", LATE.as_secs()))
+}
+
 /// A cross-process task lock. Drop fences it immediately (that of work given up, after [`LATE`]); after an abort its
 /// heartbeat must expire.
 /// Normal completion releases it only after the operation and every commit made under it have settled.
@@ -878,12 +883,8 @@ impl Drop for Turn {
             let (lease, heartbeat) = (self.lease.clone(), self.heartbeat.abort_handle());
             let commits = self.commits.clone();
             tokio::spawn(async move {
-                let late = crate::settings::fixed("index_late_secs", LATE.as_secs());
                 // And for as long as a commit made under it is out, as in [`Turn::finish`].
-                tokio::join!(
-                    tokio::time::sleep(Duration::from_secs(late)),
-                    commits.settled()
-                );
+                tokio::join!(tokio::time::sleep(late()), commits.settled());
                 lease.stop();
                 heartbeat.abort();
             });
