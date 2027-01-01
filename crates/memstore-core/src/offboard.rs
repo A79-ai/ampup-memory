@@ -2312,8 +2312,9 @@ impl Store {
             _ => {
                 let props = self.props_of(ident).await?;
                 if props.get(SWEEP_PROP).is_some_and(|s| ours(s)) {
-                    self.update_props(ident, &[], &[SWEEP_PROP.to_string()])
-                        .await?;
+                    // Given up on, it could land later and take off the mark a rewrite since has set.
+                    let mark = [SWEEP_PROP.to_string()];
+                    crate::loads::until_answered(self.update_props(ident, &[], &mark)).await?;
                 }
             }
         }

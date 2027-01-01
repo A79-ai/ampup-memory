@@ -444,7 +444,11 @@ impl Catalog for Counted {
     }
     async fn update_table(&self, commit: TableCommit) -> iceberg::Result<Table> {
         let table = commit.identifier().clone();
-        paced(&table, self.inner.update_table(commit)).await
+        paced(
+            &table,
+            answered_update(&table, self.inner.update_table(commit)),
+        )
+        .await
     }
 }
 
@@ -477,6 +481,54 @@ async fn answered<T, F: Future<Output = iceberg::Result<T>>>(
         iceberg::ErrorKind::Unexpected,
         format!("connection error: the catalog gave no answer about {table}"),
     ))
+}
+
+/// How long the catalog has to answer one update of a table ([`answered_update`]): far past the slowest.
+static UPDATE_WITHIN: LazyLock<Duration> =
+    LazyLock::new(|| Duration::from_millis(crate::settings::fixed("update_within_ms", 60_000)));
+
+tokio::task_local! {
+    /// [`until_answered`].
+    static AWAITED: ();
+}
+
+/// `work`, whose updates are waited for until they are answered, however long that takes: where one given up on could
+/// land over what is made after it.
+pub(crate) async fn until_answered<F: Future>(work: F) -> F::Output {
+    AWAITED.scope((), work).await
+}
+
+/// What an update says that got no answer in time.
+const NO_ANSWER: &str = "the catalog gave no answer: commit state is unknown";
+
+/// `update`, an update of `table` sent once, given up on when no answer came within [`UPDATE_WITHIN`]: every save of the
+/// table waits behind it. It may have landed, and may land yet, so it fails as one whose answer was lost: whoever sent it
+/// reads the table for it. One made on a snapshot can't land once another has; one that would do harm late waits for its
+/// answer ([`until_answered`]).
+async fn answered_update<T>(
+    table: &TableIdent,
+    update: impl Future<Output = iceberg::Result<T>>,
+) -> iceberg::Result<T> {
+    if AWAITED.try_with(|_| ()).is_ok() {
+        return update.await;
+    }
+    let within = *UPDATE_WITHIN;
+    if let Ok(r) = tokio::time::timeout(within, update).await {
+        return r;
+    }
+    eprintln!(
+        "memstore: the catalog gave no answer to an update of {table} in {} s: it may have landed",
+        within.as_secs()
+    );
+    Err(iceberg::Error::new(
+        iceberg::ErrorKind::Unexpected,
+        format!("{NO_ANSWER} ({table})"),
+    ))
+}
+
+/// Whether an update failed with `e` for having no answer in time.
+pub(crate) fn no_answer(e: &anyhow::Error) -> bool {
+    format!("{e:#}").contains(NO_ANSWER)
 }
 
 /// `update`, an update of `table`, in its turn ([`pace_update`]) and noted if refused for the rate. Once per
