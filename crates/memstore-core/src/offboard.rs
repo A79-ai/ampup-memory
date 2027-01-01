@@ -1587,7 +1587,13 @@ impl Store {
                 let at = chrono::Utc::now().timestamp_millis().to_string();
                 let refreshed = self.refresh_pending(ident, &pending, &at).await?;
                 now = self.load_fresh(ident).await?;
-                if !refreshed || now.metadata().properties().get(&pending) != Some(&at) {
+                // A refresh that landed late puts back the name of a pass a sweep has ended. The sweep names it as
+                // ended, deletes its files, then takes that name off: one of the two is seen here.
+                let props = now.metadata().properties();
+                let named = refreshed && props.get(&pending) == Some(&at);
+                let ended = props.contains_key(&format!("{ENDED_PREFIX}{rewrite_id}"));
+                let files = written.iter().map(|f| io.exists(f.file_path()));
+                if !named || ended || futures::future::try_join_all(files).await?.contains(&false) {
                     anyhow::bail!(
                         "{ident}: this rewrite was taken for one that died (not refreshed for an hour) and its \
                          files may be gone: this try wasn't sent"
