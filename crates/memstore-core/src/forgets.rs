@@ -44,6 +44,8 @@ pub(crate) struct Names<'a> {
     pub(crate) people: &'a [String],
     pub(crate) episodes: &'a [Episode],
     pub(crate) facts: &'a [Fact],
+    /// The episodes it rests on besides those its facts cite ([`Store::commit_compiled`]).
+    pub(crate) rests_on: &'a [String],
 }
 
 /// The marks of each batch of the ledger table as last read: (org, place).
@@ -266,6 +268,7 @@ impl Store {
             .iter()
             .flat_map(|f| f.source_episodes.iter())
             .map(|e| &**e)
+            .chain(names.rests_on.iter().map(String::as_str))
             .filter(|e| !own(e))
             .collect();
         if cited.is_empty() {

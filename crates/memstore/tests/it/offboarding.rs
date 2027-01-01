@@ -16865,3 +16865,121 @@ async fn what_is_being_shared_as_someone_is_forgotten_is_not() {
         assert!(!kept.is_empty(), "{what}: never written again");
     }
 }
+
+/// Whether the model is to wait before it writes a skill, and how often it was asked for one.
+static SKILL_WAITS: AtomicBool = AtomicBool::new(false);
+static SKILLS_ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The compile model's answer: one skill, from every source it is shown, that says each one's made-up word.
+fn skill_said(prompt: &str) -> String {
+    let Some(at) = prompt.rfind("New sources follow") else {
+        return "{}".into();
+    };
+    SKILLS_ASKED.fetch_add(1, Ordering::SeqCst);
+    tokio::task::block_in_place(|| {
+        let began = Instant::now();
+        while SKILL_WAITS.load(Ordering::SeqCst) {
+            assert!(began.elapsed() < Duration::from_secs(60), "never let go");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    let said: std::collections::BTreeSet<&str> = prompt[at..]
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .collect();
+    let of = |p: &str| -> Vec<&str> { said.iter().filter(|w| w.starts_with(p)).copied().collect() };
+    let sources: Vec<&str> = of("SRC").into_iter().filter(|s| s.len() > 3).collect();
+    json!({"skills": [{"slug": "keep-the-list", "title": "Keep the list", "when": "the list is asked for",
+                       "steps": of("xqskill"), "if": [], "sources": sources}]})
+    .to_string()
+}
+
+/// A skill being compiled as one of its sources is forgotten, with the person who wrote it or alone, is never saved,
+/// and the next compile writes it from the others.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_skill_under_way_as_a_source_is_forgotten_is_not_saved() {
+    if !crate::own_process("offboarding::a_skill_under_way_as_a_source_is_forgotten_is_not_saved") {
+        return;
+    }
+    let url = crate::isolation::chat_stand_in(skill_said).await;
+    // SAFETY: this test runs in a process of its own (`own_process`), before any store.
+    unsafe {
+        for (k, v) in [
+            ("AMPUP_MEMORY_MODEL_CACHE", "off"),
+            ("AMPUP_MEMORY_LLM", "openai"),
+            ("AMPUP_MEMORY_LLM_URL", &*url),
+            ("AMPUP_MEMORY_LLM_MODEL", "stand-in"),
+            ("AMPUP_MEMORY_TEST", "hard_staleness_ms=1000"),
+        ] {
+            std::env::set_var(k, v);
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = platform::local_dir(dir.path()).await.unwrap();
+    // The server that compiles, and the one that takes the forget.
+    let (store, other) = (Store::new(catalog.clone()), Store::new(catalog));
+    let op = Actor {
+        user: "op".into(),
+        superuser: true,
+        ..Default::default()
+    };
+    let change = async |c: Value| {
+        memstore::people::directory::apply(&other, &op, &serde_json::from_value(c).unwrap())
+            .await
+            .unwrap()
+    };
+    let cx = memstore::extract::Extractor::compile_from_env()
+        .unwrap()
+        .unwrap();
+    for what in ["person", "note"] {
+        let [ana, ben] = ["ana", "ben"].map(|u| format!("{u}@{what}.com"));
+        change(json!({"op": "create_org", "org": what, "admin": ana})).await;
+        change(json!({"op": "invite", "org": what, "members": [{"user": ben}]})).await;
+        let scope = Scope::org(what).unwrap();
+        other.ensure_scope(&scope).await.unwrap();
+        let note = |user: &str, word: &str| {
+            let said = format!("The list is kept under {word}.");
+            let source = format!("mcp:remember_memory:{user}:notes");
+            Episode::sourced(&source, said.as_bytes(), &["*"])
+        };
+        let notes = [note(&ana, "xqskilla"), note(&ben, "xqskillb")];
+        other.commit(&scope, "server", &notes, &[]).await.unwrap();
+        // The compiling server reads both.
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        let sources = ["mcp:remember_memory:".to_string()];
+        let compile = || memstore::compile::run(&store, &scope, "main", &sources, &cx, 10);
+        let skill = async || {
+            let who = memstore::Principal::new(&ana, &[]);
+            let now = Store::new(store.catalog());
+            let found = now.document(&scope, &who, "skills/keep-the-list", None);
+            let found = found.await.unwrap().map(|(_, _, b)| b);
+            String::from_utf8(found.unwrap_or_default()).unwrap()
+        };
+        let asked = SKILLS_ASKED.load(Ordering::SeqCst);
+        SKILL_WAITS.store(true, Ordering::SeqCst);
+        let forgotten = async {
+            let began = Instant::now();
+            while SKILLS_ASKED.load(Ordering::SeqCst) == asked {
+                assert!(began.elapsed() < Duration::from_secs(60), "never asked");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            if what == "person" {
+                let forget = memstore::offboard::forget_user(&other, &op, &ben, Some(what));
+                forget.await.unwrap();
+            } else {
+                let theirs = |s: &str| memstore::remembered_by(s, &ben);
+                let forget = other.forget(&scope, &ben, &notes[1].episode_id, theirs);
+                assert!(forget.await.unwrap(), "not forgotten");
+            }
+            SKILL_WAITS.store(false, Ordering::SeqCst);
+        };
+        let (compiled, ()) = tokio::join!(compile(), forgotten);
+        assert_eq!(skill().await, "", "{what}: saved all the same");
+        assert!(compiled.is_err(), "{what}: said to be compiled");
+
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        compile().await.unwrap();
+        let said = skill().await;
+        assert!(said.contains("xqskilla"), "{what}: never written: {said}");
+        assert!(!said.contains("xqskillb"), "{what}: {said}");
+    }
+}

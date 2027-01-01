@@ -7457,6 +7457,7 @@ impl PendingCommit {
             people: &self.people,
             episodes: &self.episodes,
             facts: &self.facts,
+            rests_on: self.arrived.as_ref().map_or(&[], |a| &a.rests_on),
         }
     }
 
@@ -9745,7 +9746,9 @@ impl Store {
     /// Commit the facts an extractor read from committed episodes, with one [`Extraction`] row per episode
     /// it read (also those it found nothing in), on main. Both land in one commit or neither does.
     /// Commit what a compile wrote (skill, AIP and index documents) with the record of the episodes it read
-    /// (`extractions` rows under the compiler's id), on `branch`, in one commit.
+    /// (`extractions` rows under the compiler's id), on `branch`, in one commit. None of it is committed where one of
+    /// the episodes the documents were written from, `rests_on`, is gone from the ledger the commit lands on, or its
+    /// author was forgotten since this began ([`Store::drawing`]).
     pub async fn commit_compiled(
         &self,
         scope: &Scope,
@@ -9753,11 +9756,27 @@ impl Store {
         actor: &str,
         documents: &[Episode],
         read: &[Extraction],
+        rests_on: Vec<String>,
     ) -> Result<String> {
         anyhow::ensure!(!read.is_empty(), "nothing compiled");
         not_held(branch)?;
-        self.commit_full(scope, branch, actor, documents, &[], read, &[], None)
-            .await
+        let arrived = (!documents.is_empty())
+            .then(|| Arrival::resting_on(rests_on, documents, branch == MAIN));
+        self.commit_shared_full(
+            scope,
+            branch,
+            actor,
+            documents.into(),
+            &[],
+            read,
+            &[],
+            None,
+            false,
+            arrived,
+            Why::Unsaid,
+            [].into(),
+        )
+        .await
     }
 
     /// Commit what the engine derived from what the scope holds, on main, in one commit: its own records
@@ -12884,6 +12903,7 @@ impl Store {
             people,
             episodes,
             facts: &[],
+            rests_on: &[],
         };
         let ns = scope.namespace();
         let started = Instant::now();
@@ -19543,6 +19563,8 @@ pub struct Arrival {
     since: Since,
     /// Whose commits these are, where they may be taken back ([`Arrival::landing`]).
     landing: Option<late::Landing>,
+    /// The episodes what is committed was written from ([`Arrival::resting_on`]).
+    rests_on: Arc<[String]>,
 }
 
 #[derive(Clone)]
@@ -19576,10 +19598,28 @@ impl Arrival {
         Arrival::of(Since::Check(Check(Arc::new(refuses))))
     }
 
+    /// For a commit of `documents`, written from the episodes `ids`: none of them where one of those is gone on main. One
+    /// main never had is gone too, unless the commit isn't `on_main`.
+    fn resting_on(ids: Vec<String>, documents: &[Episode], on_main: bool) -> Arrival {
+        let ids: Arc<[String]> = ids.into();
+        let of = ids.clone();
+        let all: HashSet<String> = documents.iter().map(|d| d.episode_id.clone()).collect();
+        let gone =
+            move |vis: &Vis, id: &String| vis.is_taken(id) || on_main && !vis.knows_episode(id);
+        Arrival {
+            rests_on: ids,
+            ..Arrival::checked(move |vis, _| match of.iter().any(|id| gone(vis, id)) {
+                true => all.clone(),
+                false => HashSet::new(),
+            })
+        }
+    }
+
     fn of(since: Since) -> Arrival {
         Arrival {
             since,
             landing: None,
+            rests_on: [].into(),
         }
     }
 
