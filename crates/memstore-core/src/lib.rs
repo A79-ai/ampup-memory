@@ -57,6 +57,7 @@ pub mod recent_readers;
 pub mod resident;
 pub mod shared_str;
 pub mod silence;
+use coded::by_value;
 pub use coded::{Text, text, text_of};
 pub mod otel_calls;
 pub mod otel_feedback;
@@ -9976,7 +9977,8 @@ impl Store {
         branch: &str,
         extractor: &str,
     ) -> Result<HashSet<String>> {
-        self.reads(scope, branch, extractor, false).await
+        self.reads(scope, branch, &HashSet::from([extractor]), false)
+            .await
     }
 
     /// The episodes an extractor with `extractor`'s prompt has read on `branch`, whatever its model: an id
@@ -9990,35 +9992,41 @@ impl Store {
         extractor: &str,
     ) -> Result<HashSet<String>> {
         let Some(own) = after_model(extractor) else {
-            return self.reads(scope, branch, extractor, false).await;
+            return self.extracted_on(scope, branch, extractor).await;
         };
         let ns = scope.namespace();
         let rows = self.side_rows(&ns, EXTRACTIONS).await?;
-        let mut readers: HashSet<&str> = HashSet::from([extractor]);
-        for b in rows.iter() {
-            // Read in place ([`extraction_columns`]): each reader's id is borrowed from the cached rows.
-            let by = extraction_columns(b).2;
-            readers.extend(
-                (0..b.num_rows())
-                    .map(|i| by.value(i))
-                    .filter(|by| after_model(by) == Some(own)),
-            );
-        }
-        let mut done = HashSet::new();
-        for r in readers {
-            done.extend(self.reads(scope, branch, r, false).await?);
-        }
-        Ok(done)
+        let readers = running::cpu(
+            rows.iter().map(|b| b.num_rows()).sum::<usize>() >= running::CPU_ROWS,
+            || {
+                let mut readers: HashSet<&str> = HashSet::from([extractor]);
+                for b in rows.iter() {
+                    // Read in place ([`extraction_columns`]): each reader's id is borrowed from the cached rows.
+                    let mut same = by_value(extraction_columns(b).2, |by| {
+                        let same = after_model(by) == Some(own);
+                        if same {
+                            readers.insert(by);
+                        }
+                        same
+                    });
+                    for i in 0..b.num_rows() {
+                        same(i);
+                    }
+                }
+                readers
+            },
+        );
+        self.reads(scope, branch, &readers, false).await
     }
 
-    /// The episodes `extractor` has read on `branch`, or given up on. With `since_revival`, an episode a newer
+    /// The episodes any of `extractors` has read on `branch`, or given up on. With `since_revival`, an episode a newer
     /// version superseded and that was written again since counts only by what was read of it after it came
     /// back: a reader whose output the newer version overwrote (the compiler's library) reads it again.
     async fn reads(
         &self,
         scope: &Scope,
         branch: &str,
-        extractor: &str,
+        extractors: &HashSet<&str>,
         since_revival: bool,
     ) -> Result<HashSet<String>> {
         let ns = scope.namespace();
@@ -10033,37 +10041,22 @@ impl Store {
             ),
             false => None,
         };
-        let times = ledger.as_ref().map(|l| l.times());
-        let mut done: HashSet<String> = HashSet::new();
-        let mut failed: HashMap<&str, usize> = HashMap::new();
-        for b in rows.iter() {
-            // Read in place, copying only the episodes it keeps ([`extraction_columns`]).
-            let ((commit, ep, by), facts) = (extraction_columns(b), longs(b, "facts"));
-            for (i, &found) in facts.iter().enumerate() {
-                let (commit, ep) = (commit.value(i), ep.value(i));
-                if by.value(i) != extractor || !vis.committed.contains(commit) {
-                    continue;
-                }
-                if let Some(times) = &times
-                    && let Some(back) = vis.revived.get(ep)
-                    && times.get(commit).is_none_or(|t| t < back)
-                {
-                    continue;
-                }
-                if found == Some(FAILED_TRY) {
-                    *failed.entry(ep).or_default() += 1;
-                } else if !done.contains(ep) {
-                    done.insert(ep.to_string());
-                }
-            }
-        }
-        done.extend(
-            failed
-                .into_iter()
-                .filter(|(_, n)| *n >= EXTRACT_TRIES)
-                .map(|(ep, _)| ep.to_string()),
-        );
-        Ok(done)
+        let many = rows.iter().map(|b| b.num_rows()).sum::<usize>() >= running::CPU_ROWS;
+        Ok(running::cpu(many, || {
+            let times = ledger.as_ref().map(|l| l.times());
+            episodes_read(
+                rows.iter(),
+                extractors,
+                |commit| vis.committed.contains(commit),
+                |commit, ep| {
+                    times.as_ref().is_some_and(|times| {
+                        vis.revived
+                            .get(ep)
+                            .is_some_and(|back| times.get(commit).is_none_or(|t| t < back))
+                    })
+                },
+            )
+        }))
     }
 
     /// [`Store::to_extract_where_on`] for a reader whose output a record's newer version overwrites (the compiler's
@@ -10077,7 +10070,9 @@ impl Store {
         extractor: &str,
         limit: usize,
     ) -> Result<(Vec<Episode>, Vec<String>)> {
-        let done = self.reads(scope, branch, extractor, true).await?;
+        let done = self
+            .reads(scope, branch, &HashSet::from([extractor]), true)
+            .await?;
         self.unread(scope, branch, &done, limit, &|_| true, false, None)
             .await
     }
@@ -22891,6 +22886,45 @@ pub fn optional_fact_ids(b: &RecordBatch, col: &str) -> Vec<Option<FactId>> {
                 .collect()
         }
     }
+}
+
+/// The episodes that `rows`, the scope's extraction records, say any of `extractors` read, or that one of them gave up on,
+/// in a commit `committed` takes, but for the reads `before` leaves out (by their commit and episode). In place: only
+/// the episodes it answers are copied, and each distinct extractor and commit is asked about once a batch.
+fn episodes_read<'a>(
+    rows: impl Iterator<Item = &'a RecordBatch>,
+    extractors: &HashSet<&str>,
+    committed: impl Fn(&str) -> bool,
+    before: impl Fn(&str, &str) -> bool,
+) -> HashSet<String> {
+    let mut done: HashSet<&str> = HashSet::new();
+    let mut failed: HashMap<(&str, &str), usize> = HashMap::new();
+    for b in rows {
+        let (commit, ep, by) = extraction_columns(b);
+        let facts = b
+            .column_by_name("facts")
+            .expect("facts")
+            .as_primitive::<arrow_array::types::Int64Type>();
+        let mut theirs = by_value(by, |by| extractors.contains(by));
+        let mut landed = by_value(commit, &committed);
+        for i in 0..b.num_rows() {
+            if !theirs(i) || !landed(i) {
+                continue;
+            }
+            let id = ep.value(i);
+            if done.contains(id) || before(commit.value(i), id) {
+                continue;
+            }
+            if !facts.is_null(i) && facts.value(i) == FAILED_TRY {
+                *failed.entry((by.value(i), id)).or_default() += 1;
+            } else {
+                done.insert(id);
+            }
+        }
+    }
+    let given_up = failed.into_iter().filter(|(_, n)| *n >= EXTRACT_TRIES);
+    done.extend(given_up.map(|((_, ep), _)| ep));
+    done.into_iter().map(String::from).collect()
 }
 
 /// The commit, episode and extractor of a batch of cached extraction records, read in place (coded or not:
