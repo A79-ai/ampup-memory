@@ -1,8 +1,9 @@
 // The "Add memory" button by a chat site's composer (sites.js says where the composer is).
 //
 // A click searches the person's memory with what they've typed so far and adds the best matches to the composer as
-// a quoted block. The person reads it, edits it and sends it themselves: nothing is added unasked, and nothing of the
-// conversation is kept. This script never sees the key: the extension's worker makes the request.
+// a quoted block. A later click searches without the notes added before, and adds only the ones not there yet.
+// The person reads it, edits it and sends it themselves: nothing is added unasked, and nothing of the conversation is
+// kept. This script never sees the key: the extension's worker makes the request.
 (() => {
   const sites = globalThis.AMPUP_MEMORY_SITES || [];
   const site = sites.find((s) => s.hosts.some((h) => location.hostname === h || location.hostname.endsWith("." + h)));
@@ -10,6 +11,9 @@
   window.__ampupMemoryComposer = true;
 
   const MAX_LINES = 5;
+  const HEAD = "Context from my memory (AmpUp Memory):";
+  // The note lines added on this page, so that what the person types at the end of one is told apart from it.
+  const added = new Set();
   let host, button, note, noteTimer;
   let busy = false;
 
@@ -119,20 +123,45 @@
     }
   }
 
-  function draftOf(el) {
+  function textOf(el) {
     return (el.tagName === "TEXTAREA" ? el.value : el.innerText || "").trim();
+  }
+
+  const oneLine = (s) => String(s).replace(/\s+/g, " ").trim();
+
+  /** What the person typed, without the notes added before, and those notes. A block is its first line and the quoted
+   * lines under it (an editor may put empty lines between them). */
+  function read(el) {
+    const typed = [];
+    const notes = new Set();
+    let inBlock = false;
+    for (const raw of textOf(el).split("\n")) {
+      const line = oneLine(raw);
+      // The longest match: one note can start with the whole of another.
+      const known = [...added].filter((n) => line.startsWith(n)).sort((a, b) => b.length - a.length)[0];
+      if (line === HEAD) {
+        inBlock = true;
+      } else if (known || (inBlock && line.startsWith(">"))) {
+        notes.add(known || line);
+        if (known && line.length > known.length) typed.push(line.slice(known.length).trim());
+      } else if (line || !inBlock) {
+        inBlock = false;
+        typed.push(raw);
+      }
+    }
+    return { typed: typed.join("\n").trim(), notes };
   }
 
   // Source text first, then the facts linked to it, as the search ranks them.
   const linesOf = (found) => [...found.passages, ...found.facts];
 
-  function block(found) {
-    const quoted = linesOf(found).slice(0, MAX_LINES).map((l) => {
-      const text = String(l.text).replace(/\s+/g, " ").trim();
-      return `> ${text}${l.date ? ` (${l.date})` : ""}`;
-    });
-    return ["Context from my memory (AmpUp Memory):", ...quoted].join("\n");
+  /** The best matches as quoted lines, each once. */
+  function quoted(found) {
+    const lines = linesOf(found).slice(0, MAX_LINES);
+    return [...new Set(lines.map((l) => oneLine(`> ${l.text}${l.date ? ` (${l.date})` : ""}`)))];
   }
+
+  const headsIn = (el) => textOf(el).split(HEAD).length - 1;
 
   function caretToEnd(el) {
     el.focus();
@@ -146,6 +175,8 @@
 
   /** Adds `text` at the end of the composer, as the site's own editor would take typing or a paste. */
   function insert(el, text) {
+    const heads = headsIn(el);
+    const took = () => headsIn(el) > heads;
     if (el.tagName === "TEXTAREA") {
       const before = el.value;
       const value = before.trim() ? `${before.replace(/\s+$/, "")}\n\n${text}` : text;
@@ -154,9 +185,8 @@
       el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
       el.focus();
       el.setSelectionRange(value.length, value.length);
-      return el.value.includes(text.split("\n")[0]);
+      return took();
     }
-    const head = text.split("\n")[0];
     const add = (el.innerText || "").trim() ? `\n\n${text}` : text;
     caretToEnd(el);
     // Rich editors (ProseMirror, Quill) take a paste and turn its lines into their own paragraphs.
@@ -164,13 +194,13 @@
       const data = new DataTransfer();
       data.setData("text/plain", add);
       const paste = new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true });
-      if (!el.dispatchEvent(paste) && (el.innerText || "").includes(head)) return true;
+      if (!el.dispatchEvent(paste) && took()) return true;
     } catch {
       // No synthetic paste here: type it instead.
     }
     caretToEnd(el);
     try {
-      if (document.execCommand("insertText", false, add) && (el.innerText || "").includes(head)) return true;
+      if (document.execCommand("insertText", false, add) && took()) return true;
     } catch {
       // Fall through to adding the lines by hand.
     }
@@ -181,14 +211,14 @@
       el.appendChild(p);
     }
     el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: add }));
-    return (el.innerText || "").includes(head);
+    return took();
   }
 
   async function onClick() {
     if (busy) return;
     const at = find();
     if (!at) return place();
-    const draft = draftOf(at.composer);
+    const draft = read(at.composer).typed;
     if (!draft) {
       say("Type what you'll ask first: Add memory searches your memory with it.");
       return;
@@ -207,9 +237,15 @@
       }
       const now = find();
       if (!now) return place();
-      const n = Math.min(MAX_LINES, linesOf(found).length);
-      if (insert(now.composer, block(found))) {
-        say(`Added ${n} from your memory. Read it over before you send.`);
+      const { notes } = read(now.composer);
+      const fresh = quoted(found).filter((l) => !notes.has(l));
+      if (!fresh.length) {
+        say("Nothing new: what your memory has on this is already here.");
+        return;
+      }
+      if (insert(now.composer, [HEAD, ...fresh].join("\n"))) {
+        fresh.forEach((l) => added.add(l));
+        say(`Added ${fresh.length} from your memory. Read it over before you send.`);
       } else {
         say("Couldn't add it to this composer. Search from the toolbar button and copy it instead.", true);
       }
