@@ -609,5 +609,6 @@ operator's and dream ops are refused. See [security-model.md](security-model.md#
   flight at once (64).
 - 503 for advice with no routing model, from `/ready` during warm-up, and with `Retry-After: 1` when the server is
   at its connection or in-flight cap. Also, with `Retry-After`, for a save to send again: the memory was deleted and
-  made again while it was being saved, or the server can't tell whether it landed. Sent again, it is a new save. An MCP
+  made again while it was being saved, or the server can't tell whether it landed. Sent again, it is a new save. And for
+  a `/forget` or `/retract` the storage didn't answer: send the same request again, which is safe. An MCP
   tool says it as an error with `retry_after_secs` in `_meta`.
