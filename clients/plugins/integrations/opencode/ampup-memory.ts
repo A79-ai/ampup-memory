@@ -204,9 +204,9 @@ function applyPatchTools(patchText: unknown): { name: string; input: any }[] | n
       tools.push({ name: "Write", input: { file_path: added, content: content.length ? content.join("\n") + "\n" : "" } })
     } else if (deleted !== null) {
       i++
-      // A deletion carries no new text; an Edit with an empty new_string records the path in "Files changed"
-      // without inventing content the model wrote.
-      tools.push({ name: "Edit", input: { file_path: deleted, old_string: "", new_string: "" } })
+      // A deletion carries no new text; leave new_string out entirely (an empty one reads as text the
+      // model wrote) so the path is recorded in "Files changed" with no invented content.
+      tools.push({ name: "Edit", input: { file_path: deleted, old_string: "" } })
     } else if (updated !== null) {
       i++
       let path = updated
@@ -244,8 +244,8 @@ function applyPatchTools(patchText: unknown): { name: string; input: any }[] | n
         tools.push({ name: "MultiEdit", input: { file_path: path, edits } })
       } else {
         // A pure rename, or an update with no hunks (OpenCode still writes the file back): record the
-        // path, with no invented text.
-        tools.push({ name: "Edit", input: { file_path: path, old_string: "", new_string: "" } })
+        // path, leaving new_string out so no text is invented for it.
+        tools.push({ name: "Edit", input: { file_path: path, old_string: "" } })
       }
     } else {
       i++
