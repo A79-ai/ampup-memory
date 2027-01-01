@@ -38,6 +38,13 @@ const same = (a: Named, b: Named) => a.app === b.app && a.session_id === b.sessi
 const STOPPED: Record<string, string> = { usage_limit: "Stopped at a usage limit" };
 /** Whether the limit that stopped `m` is over, by what its agent said. */
 const cleared = (m: Member) => m.stopped_until != null && m.stopped_until * 1000 <= Date.now();
+/** A reset time as a card says it: the hour today, the day too on another. */
+function clearsAt(secs: number): string {
+  const d = new Date(secs * 1000);
+  const time = d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+  const today = d.toDateString() === new Date().toDateString();
+  return today ? `at ${time}` : `${d.toLocaleDateString(undefined, { month: "short", day: "numeric" })} at ${time}`;
+}
 
 /** The chain logged session `id` is of, once read: null where it is of none, or its reader may not read it. */
 export function useChain(sel: Selection, id: string, ask: boolean): Chain | null {
@@ -112,13 +119,13 @@ export function ChainCard({
                   `${began ? "took it back" : "Resumed"} from ${harnessName(m.from.app)}, ${when(us(m.resumed_at))}`}
               </div>
               {m.checkout && <div className="tr-muted tr-small">{checkoutLine(m.checkout)}</div>}
+              {m.stopped_until != null && (
+                <div className="tr-muted tr-small">
+                  {cleared(m) ? "Its limit has cleared since" : `Its limit clears ${clearsAt(m.stopped_until)}`}
+                </div>
+              )}
               <div className="tr-chain-foot">
-                {m.stopped && (
-                  <span className={`tr-pill ${cleared(m) ? "" : "tr-pill-bad"}`}>
-                    {STOPPED[m.stopped] ?? `Stopped: ${m.stopped}`}
-                    {m.stopped_until != null && (cleared(m) ? " · cleared since" : ` · clears ${when(m.stopped_until * 1e6)}`)}
-                  </span>
-                )}
+                {m.stopped && <span className="tr-pill tr-pill-bad">{STOPPED[m.stopped] ?? `Stopped: ${m.stopped}`}</span>}
                 {m.holds && <span className="tr-pill tr-pill-ok">Holds it now</span>}
                 {here ? (
                   <span className="tr-muted tr-small">this session</span>

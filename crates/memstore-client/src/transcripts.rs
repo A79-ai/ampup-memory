@@ -1104,6 +1104,7 @@ pub(super) async fn send(client: &Client, input: &Value, harness: Harness, due: 
                     .any(|k| limits[*k].as_str().is_some_and(|t| !t.is_empty()))
             {
                 // The windows it is at the end of say when they open again; the last of those is when it can go on.
+                // No time where none is full: a limit on credits or spend clears at no window's end.
                 let window = |k: &str| {
                     let w = &limits[k];
                     (w["used_percent"].as_f64().unwrap_or(0.0) >= 99.5)
@@ -1113,8 +1114,7 @@ pub(super) async fn send(client: &Client, input: &Value, harness: Harness, due: 
                 let clears = [window("primary"), window("secondary")]
                     .into_iter()
                     .flatten()
-                    .max()
-                    .or(limits["primary"]["resets_at"].as_i64());
+                    .max();
                 super::limit_reached(input, harness, clears);
             }
             fitted(left_out(turns), ENTRY_MAX)

@@ -2979,9 +2979,7 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
                 parts.push(opened_line(&input));
                 parts.push(carried_on(&input));
             }
-            // At a prompt too: some agents have no start hook (Antigravity), and a session already open when
-            // another agent here reached its limit is as good a place to go on. Once a session either way.
-            if event == "session-start" || event == "prompt" {
+            if event == "session-start" {
                 parts.push(limit_offer(&input, harness));
             }
             let used: usize = parts.iter().flatten().map(|p| p.chars().count()).sum();
@@ -7079,9 +7077,11 @@ pub(crate) fn limit_reached(input: &Value, harness: Harness, clears: Option<i64>
         return;
     }
     let mut v = json!({"harness": harness.name(), "session_id": session, "at": micros_now(), "cwd": cwd_of(input)});
-    // When the agent said its limit clears, in seconds: a later word without one doesn't take it away.
+    // When the agent said its limit clears, in seconds: a later word without one doesn't take it away. Only a time
+    // still to come is this limit's: one already past is an earlier limit's, read where this one's wasn't written.
+    let now = micros_now() / 1_000_000;
     let before = marked("limit", session).and_then(|m| m["clears"].as_i64());
-    if let Some(c) = clears.or(before) {
+    if let Some(c) = clears.filter(|c| *c > now).or(before) {
         v["clears"] = json!(c);
     }
     if let Some(m) = marker("limit", session) {
@@ -7132,8 +7132,8 @@ fn wait_words(secs: i64) -> String {
 /// How long a start offers to carry on a session its agent stopped at a usage limit.
 const LIMIT_OFFER: Duration = Duration::from_secs(12 * 3600);
 
-/// At a session's start or next prompt in a directory where another agent's session stopped at its usage limit not
-/// long ago: a line offering to carry that one on here, once a session. Read from this machine alone.
+/// At a session's start in a directory where another agent's session stopped at its usage limit not long ago: a
+/// line offering to carry that one on here, once. Read from this machine alone.
 fn limit_offer(input: &Value, harness: Harness) -> Option<String> {
     let key = limit_key(cwd_of(input));
     let mut l = marked("limited", &key)?;
