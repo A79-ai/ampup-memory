@@ -3585,7 +3585,7 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     // Carol's was kept while she was still a member, which the forget above cut short took her out as.
     let body = json!({"skills": skill("xqcarolskill")}).to_string();
     store
-        .put_usage_days(&acme, "carol@acme.com", "m-1", &[(today, body)])
+        .put_usage_days(&acme, "carol@acme.com", "m-2", &[(today, body)])
         .await
         .unwrap();
     assert!(!in_files("xqcarolskill").is_empty(), "never stored");

@@ -1732,7 +1732,7 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     // whoever sent it, and read as the rest of their usage is.
     let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
     let sent = |skill: &str| {
-        json!({"machine": "m-1", "days": [{"day": today,
+        json!({"machine": "m-1", "days": [{"day": today, "split": true,
             "use": [{"agent": "antigravity", "model": "gemini-3.1-pro", "input": 9, "output": 1, "calls": 1}],
             "work": [{"agent": "antigravity", "kind": "coding", "turns": 1, "tokens": 10}],
             "skills": [{"agent": "antigravity", "name": skill, "turns": 1}]}],
@@ -1803,8 +1803,11 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     }
     let (_, raw) = usage(person("carol@acme.com"), Value::Null).await;
     assert!(
-        raw.contains("xqcarolskill") && !raw.contains("xqbobskill") && !raw.contains("xqforged"),
-        "carol reads hers alone: {raw}"
+        raw.contains("xqcarolskill")
+            && !raw.contains("xqbobskill")
+            && !raw.contains("xqforged")
+            && !raw.contains("m-1"),
+        "carol reads hers alone, and no machine: {raw}"
     );
     let (_, raw) = usage(person("bob@acme.com"), json!({"user": "carol@acme.com"})).await;
     assert!(
@@ -1818,7 +1821,7 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         let (status, raw) = post(
             &format!("{s}/sessions?org=acme"),
             &bearer,
-            &json!({"harness": "isocode", "repo": repo, "context": "fix the build", "thread": format!("{who}-thread")}),
+            &json!({"harness": "isocode", "repo": repo, "context": "fix the build"}),
         )
         .await;
         assert_eq!(status, 200, "{who} starts a session: {raw}");
@@ -1852,41 +1855,6 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     );
     let (_, raw) = local(person("erin@globex.com"), "globex", json!({"check": true})).await;
     assert!(!raw.contains("xq"), "erin was told acme's: {raw}");
-    // Whose the sessions a machine logged are: another's is said to be someone else's, never whose, and another org's
-    // member is told nothing of it. What is recorded as nobody's on a day stays with the one person who sent it.
-    let print =
-        |id: &str| memstore::auth::hex(&sha2::Sha256::digest(id.as_bytes()))[..32].to_string();
-    let (carols, bobs) = (print("carol-thread"), print("bob-thread"));
-    let ask = json!({"machine": "m-1", "whose": {&today: [carols, bobs, print("nobody's")]}});
-    for (who, mine, theirs, counted) in [
-        ("bob@acme.com", &bobs, &carols, json!([])),
-        ("carol@acme.com", &carols, &bobs, json!([today])),
-    ] {
-        let (status, raw) = local(person(who), "acme", ask.clone()).await;
-        let said: Value = serde_json::from_str(&raw).unwrap_or_default();
-        let want = json!({"local_usage": true, "mine": {&today: [mine]}, "theirs": {&today: [theirs]},
-                          "counted": counted, "sent": {&today: 10}});
-        assert!(
-            status == 200 && said == want,
-            "{who} asks whose they are: {status} {raw}"
-        );
-    }
-    let (_, raw) = local(person("erin@globex.com"), "globex", ask.clone()).await;
-    assert!(
-        !raw.contains(&carols) && !raw.contains(&bobs),
-        "erin was told of acme's sessions: {raw}"
-    );
-    for (what, bearer) in [
-        ("an ingest key", a_ingest.clone()),
-        ("a reader key", a_reader.clone()),
-        ("another org's member", person("erin@globex.com")),
-    ] {
-        let (status, raw) = local(bearer, "acme", ask.clone()).await;
-        assert!(
-            (400..500).contains(&status) && !raw.contains(&carols),
-            "{what} asked whose acme's sessions are: {status} {raw}"
-        );
-    }
     let in_repo = |repo: &str| {
         let mut b = sent("xqcarolskill");
         b["days"][0]["use"][0]["repo"] = json!(repo);

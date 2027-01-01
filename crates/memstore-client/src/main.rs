@@ -571,6 +571,7 @@ async fn run() -> Result<()> {
             // Codex starts this at its own start, which runs where its hooks don't: the update they'd start, and
             // (Windows) hooks an older install wrote that its shell won't run.
             update::in_background(VERSION);
+            usage::signed_in();
             usage::in_background();
             #[cfg(windows)]
             let _ = hook_install::repair_codex_hooks();

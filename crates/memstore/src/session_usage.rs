@@ -101,6 +101,10 @@ pub struct Usage {
     /// Of `lookups`, those the same tool made earlier in the session with the same input: work done twice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lookups_again: Option<u64>,
+    /// The machine it was on, by the random id that machine's own totals go under ([`crate::local_usage`]), so the two
+    /// are counted once; none where the client didn't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
 }
 
 impl Usage {
@@ -238,6 +242,18 @@ pub fn parse(v: &Value) -> Result<Option<Usage>> {
         Ok(out)
     };
     out.models = used(models)?;
+    out.machine = match &v["machine"] {
+        Value::Null => None,
+        m => Some(
+            m.as_str()
+                .filter(|m| {
+                    (1..=64).contains(&m.len())
+                        && m.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                })
+                .ok_or_else(|| refuse("machine is an id"))?
+                .to_string(),
+        ),
+    };
     match &v["days"] {
         Value::Null => {}
         Value::Object(days) if days.len() <= DAYS_MAX => {

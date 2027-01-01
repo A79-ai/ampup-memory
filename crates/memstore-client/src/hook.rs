@@ -740,6 +740,20 @@ impl Client {
         }
     }
 
+    /// Who its requests are signed as, as far as this machine knows; empty for a server on this machine that needs
+    /// nobody. None where they would go unsigned to one that does.
+    pub(crate) fn signs_as(&self) -> Option<&str> {
+        let signed = self.has_server() && !self.unsigned_remote();
+        signed.then(|| self.who.as_deref().unwrap_or_default())
+    }
+
+    /// Renews its sign-in if it is about to end, which may take up another person's that replaced it meanwhile; who it
+    /// then is.
+    pub(crate) async fn renewed(&self) -> Result<Option<String>> {
+        self.bearer().await?;
+        Ok(self.signed_in_user().await)
+    }
+
     pub(crate) fn has_server(&self) -> bool {
         !self.url.is_empty()
     }
@@ -2761,7 +2775,12 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
     let input = claude_input(input, harness);
     // A session is kept in one memory, as one person: where its first hook sent it. Under another server, org or
     // sign-in its hooks send nothing, and what it says meanwhile is never sent, as with sessions not remembered.
-    let away = kept_elsewhere(&Client::from_env(Duration::ZERO), session_of(&input), true);
+    let here = Client::from_env(Duration::ZERO);
+    // A copy of this process runs on after it, as whoever its hook was.
+    if std::env::var_os(DETACHED).is_none() {
+        crate::signins::seen(&here);
+    }
+    let away = kept_elsewhere(&here, session_of(&input), true);
     if matches!(event, "session-start" | "prompt" | "stop") && std::env::var_os(DETACHED).is_none()
     {
         keep_where(&input, harness, away.is_none());
@@ -6009,7 +6028,7 @@ async fn keep_session(client: &Client, input: &Value, harness: Harness) -> Resul
         harness,
         transcript_of(input).map(Path::new),
     ) {
-        args["usage"] = u;
+        args["usage"] = on_this_machine(u);
     }
     // The name the harness gave the conversation so far, so an open session shows by it.
     if let Some(n) = title_of(&entries) {
@@ -6335,7 +6354,7 @@ fn end_args(input: &Value, harness: Harness, id: &str, seg: Option<Segment>) -> 
         }
         // What its model calls used, counts alone: what the org's savings estimate compares (`crate::sessions`).
         if let Some(u) = seg.usage {
-            args["usage"] = u;
+            args["usage"] = on_this_machine(u);
         }
         if let Some(t) = seg.prompts.iter().find(|p| !said_for_user(p)) {
             args["task"] = json!(redact(t));
@@ -7763,6 +7782,15 @@ fn call_day(v: &Value) -> Option<String> {
             _ => b.is_ascii_digit(),
         })
         .then(|| day.to_string())
+}
+
+/// A session's usage with which machine it was on, by the random id this machine's totals go under
+/// ([`crate::usage`]), so the memory counts the two once. Left out where it sends none.
+fn on_this_machine(mut usage: Value) -> Value {
+    if let Some(m) = crate::usage::sends_as() {
+        usage["machine"] = json!(m);
+    }
+    usage
 }
 
 /// What `entries`' model calls used, from Claude Code's transcript: per model, the tokens read (uncached, written to

@@ -15,6 +15,8 @@
 //! - `use`: `[day, model, repo, harness, tokens, cost_usd, calls]`, a day being its position in the window (0 the
 //!   first): the day the calls were made, as a session may go on for days and begin before the window (one whose client
 //!   didn't say is all of the day it began). `cost_usd` is at list price, null for a model the price table doesn't name.
+//!   Until the answer is given each also says its machine, by its position in `machines` (null: not said), which
+//!   [`crate::local_usage`] reads and [`crate::local_usage::unsaid`] takes out again.
 //! - `runs`: `[day, repo, harness, sessions, with_outcome, went_well, graded, stepped_in, lookups, lookups_again,
 //!   tool_calls, tool_calls_checked, tool_errors, with_usage]`. `stepped_in` (corrected requests, interrupts and mid-turn
 //!   messages) is over the `graded` sessions alone (those of an agent whose hooks record it), and `tool_errors` over the `tool_calls_checked` (the calls of
@@ -111,11 +113,21 @@ struct Person {
     sessions: u64,
     with_usage: u64,
     last: i64,
-    used: BTreeMap<(u32, u32, u32, u32), Used>,
+    /// By day, model, repository, agent and machine.
+    used: BTreeMap<(u32, u32, u32, u32, Option<u32>), Used>,
     runs: BTreeMap<(u32, u32, u32), Runs>,
     tools: BTreeMap<String, ToolUse>,
     kinds: BTreeMap<String, u64>,
     prs: BTreeMap<String, Seen>,
+}
+
+/// What a session used of one model on one day of the window.
+pub(crate) struct DayUse {
+    /// As its position.
+    pub day: u32,
+    pub model: String,
+    pub machine: Option<String>,
+    pub used: ModelUsage,
 }
 
 /// One session of the window, as [`Tally::add`] takes it.
@@ -131,7 +143,7 @@ pub(crate) struct Session<'a> {
     pub harness: Option<&'a str>,
     pub usage: Option<&'a Usage>,
     /// Of it, each model's use on each day of the window, as its position.
-    pub used: &'a [(u32, String, ModelUsage)],
+    pub used: &'a [DayUse],
     pub went_well: Option<bool>,
     pub stepped: Option<&'a Stepped>,
     /// Its kind of task's key, where one was found.
@@ -151,6 +163,7 @@ pub(crate) struct Tally {
     models: Names,
     repos: Names,
     harnesses: Names,
+    machines: Names,
     prs: Names,
     people: BTreeMap<String, Person>,
 }
@@ -172,17 +185,19 @@ impl Tally {
         user: &str,
         repo: Option<&str>,
         harness: Option<&str>,
-        used: &[(u32, String, ModelUsage)],
+        used: &[DayUse],
     ) {
         if used.is_empty() {
             return;
         }
         let (repo, harness) = self.place(repo, harness);
         let p = self.people.entry(user.to_string()).or_default();
-        for (day, m, x) in used {
+        for u in used {
+            let (m, x) = (&u.model, &u.used);
+            let machine = u.machine.as_deref().map(|m| self.machines.id(m));
             let e = p
                 .used
-                .entry((*day, self.models.id(m), repo, harness))
+                .entry((u.day, self.models.id(m), repo, harness, machine))
                 .or_default();
             e.tokens = e.tokens.saturating_add(x.tokens());
             e.calls = e.calls.saturating_add(x.calls);
@@ -285,10 +300,10 @@ impl Tally {
                 let used: Vec<Value> = p
                     .used
                     .iter()
-                    .map(|((day, model, repo, harness), u)| {
+                    .map(|((day, model, repo, harness, machine), u)| {
                         // To the millionth of a dollar: a sum of the table's prices is no finer.
                         let cost = (!u.unpriced).then(|| (u.cost * 1e6).round() / 1e6);
-                        json!([day, model, repo, harness, u.tokens, cost, u.calls])
+                        json!([day, model, repo, harness, u.tokens, cost, u.calls, machine])
                     })
                     .collect();
                 let runs: Vec<Value> = p
@@ -348,6 +363,7 @@ impl Tally {
             })
             .collect();
         json!({"models": self.models.list, "repos": self.repos.list, "harnesses": self.harnesses.list,
+               "machines": self.machines.list,
                "people": people})
     }
 }

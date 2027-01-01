@@ -11754,8 +11754,10 @@ async fn handle(
             return Ok(reply(
                 StatusCode::OK,
                 // `by_agent`: a kind of work and a skill may name the agent they were in. `failures`: a machine that
-                // can't work its totals out may say so. `whose`: it may ask whose the sessions it logged are.
-                json!({"local_usage": true, "repos": repos.of(&who), "by_agent": true, "failures": true, "whose": true}),
+                // can't work its totals out may say so. `split`: a day may be marked as the person's alone. `you`: the
+                // caller, as the memory names them, whichever of their sign-ins or keys this is.
+                json!({"local_usage": true, "repos": repos.of(&who), "by_agent": true, "failures": true,
+                       "split": true, "you": crate::auth::acl::norm_id(who.user().trim())}),
             ));
         }
         if !args["failed"].is_null() {
@@ -11767,36 +11769,32 @@ async fn handle(
                 }
             });
         }
-        let done = match args["whose"].is_null() {
-            false => crate::local_usage::whose(&store, &scope, &who, &args).await,
-            true => crate::local_usage::keep(&store, &scope, &who, &args)
-                .await
-                .map(|days| json!({"local_usage": true, "days": days})),
-        };
-        return Ok(match done {
-            Ok(v) => reply(StatusCode::OK, v),
-            Err(e) => match e.downcast_ref::<crate::local_usage::Refused>() {
-                Some(r) => {
-                    crate::local_usage::log_refused(org, &who, &r.0);
-                    reply(StatusCode::BAD_REQUEST, json!({"error": r.0}))
-                }
-                None => {
-                    eprintln!("usage/local failed: {e:#}");
-                    // Its memory was deleted or cleared meanwhile, or that couldn't be told: no failure of the
-                    // server's, answered 403 or 503 ([`crate::retry::watching`]). The client sends it again
-                    // after either.
-                    let refused = crate::retry::refused_for_good(&e).is_some()
-                        || crate::retry::send_again(&e).is_some();
-                    if !refused {
-                        crate::report::failure("usage_local", &e);
+        return Ok(
+            match crate::local_usage::keep(&store, &scope, &who, &args).await {
+                Ok(days) => reply(StatusCode::OK, json!({"local_usage": true, "days": days})),
+                Err(e) => match e.downcast_ref::<crate::local_usage::Refused>() {
+                    Some(r) => {
+                        crate::local_usage::log_refused(org, &who, &r.0);
+                        reply(StatusCode::BAD_REQUEST, json!({"error": r.0}))
                     }
-                    reply(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        json!({"error": "usage couldn't be kept"}),
-                    )
-                }
+                    None => {
+                        eprintln!("usage/local failed: {e:#}");
+                        // Its memory was deleted or cleared meanwhile, or that couldn't be told: no failure of the
+                        // server's, answered 403 or 503 ([`crate::retry::watching`]). The client sends it again
+                        // after either.
+                        let refused = crate::retry::refused_for_good(&e).is_some()
+                            || crate::retry::send_again(&e).is_some();
+                        if !refused {
+                            crate::report::failure("usage_local", &e);
+                        }
+                        reply(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            json!({"error": "usage couldn't be kept"}),
+                        )
+                    }
+                },
             },
-        });
+        );
     }
     if transcripts_route {
         let who = who.expect("public port");

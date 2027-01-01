@@ -336,19 +336,19 @@ Error?err.message:String(err)}function fingerprintDatabase(path2){const main=sta
 dev,ino:main.ino,mtimeMs:wal?Math.max(main.mtimeMs,wal.mtimeMs):main.mtimeMs,sizeBytes:main.size+(wal?.size??0),walBytes:wal?.size??0}}function sameFingerprint(a,b){return a.dev===b.dev&&a.ino===b.ino&&
 a.mtimeMs===b.mtimeMs&&a.sizeBytes===b.sizeBytes&&a.walBytes===b.walBytes}function unlinkQuietly(path2){try{unlinkSync(path2)}catch{}}function copyOptionalFile(sourcePath,destinationPath){try{copyFileSync(
 sourcePath,destinationPath);return true}catch(err){if(errorCode(err)==="ENOENT")return false;throw err}}function sourceKeyOf(sourcePath){return createHash("sha256").update(sourcePath,"utf8").digest("h\
-ex").slice(0,32)}function cacheEntryName(sourceKey,fingerprint2){const parts=`${fingerprint2.dev}:${fingerprint2.ino}:${fingerprint2.mtimeMs}:${fingerprint2.sizeBytes}:${fingerprint2.walBytes}`;return`${sourceKey}\
+ex").slice(0,32)}function cacheEntryName(sourceKey,fingerprint){const parts=`${fingerprint.dev}:${fingerprint.ino}:${fingerprint.mtimeMs}:${fingerprint.sizeBytes}:${fingerprint.walBytes}`;return`${sourceKey}\
 .${createHash("sha256").update(parts).digest("hex").slice(0,16)}.db`}function dropCopy(cacheDir,name){unlinkQuietly(join5(cacheDir,name));unlinkQuietly(join5(cacheDir,name+"-wal"));unlinkQuietly(join5(
 cacheDir,name+"-shm"))}function evictSupersededCopies(cacheDir,sourceKey,keepName){let names;try{names=readdirSync(cacheDir)}catch{return}const now=Date.now();const superseded=[];for(const name of names){
 if(!name.endsWith(".db")||name===keepName)continue;let mtimeMs;try{mtimeMs=statSync3(join5(cacheDir,name)).mtimeMs}catch{continue}if(name.startsWith(`${sourceKey}.`))superseded.push({name,mtimeMs});else if(now-
 mtimeMs>CACHE_ENTRY_MAX_AGE_MS)dropCopy(cacheDir,name)}superseded.sort((a,b)=>b.mtimeMs-a.mtimeMs);for(const[index,entry]of superseded.entries()){if(index>0||now-entry.mtimeMs>CACHE_ENTRY_MAX_AGE_MS)dropCopy(
-cacheDir,entry.name)}}function publish(tempPath,finalPath){try{renameSync2(tempPath,finalPath)}catch(err){if(!existsSync2(finalPath))throw err}}function readOnlyCachePath(sourcePath,fingerprint2){const cacheDir=join5(
-getCodeburnCacheDir(),"sqlite-ro");mkdirSync(cacheDir,{recursive:true,mode:448});const sourceKey=sourceKeyOf(sourcePath);const name=cacheEntryName(sourceKey,fingerprint2);const cachePath=join5(cacheDir,
+cacheDir,entry.name)}}function publish(tempPath,finalPath){try{renameSync2(tempPath,finalPath)}catch(err){if(!existsSync2(finalPath))throw err}}function readOnlyCachePath(sourcePath,fingerprint){const cacheDir=join5(
+getCodeburnCacheDir(),"sqlite-ro");mkdirSync(cacheDir,{recursive:true,mode:448});const sourceKey=sourceKeyOf(sourcePath);const name=cacheEntryName(sourceKey,fingerprint);const cachePath=join5(cacheDir,
 name);if(existsSync2(cachePath)){const now=new Date;try{utimesSync(cachePath,now,now)}catch{}evictSupersededCopies(cacheDir,sourceKey,name);return cachePath}const tempBase=`${cachePath}.tmp-${process.
 pid}-${randomBytes(8).toString("hex")}`;const tempWal=tempBase+"-wal";try{copyFileSync(sourcePath,tempBase);const copiedWal=copyOptionalFile(sourcePath+"-wal",tempWal);if(!sameFingerprint(fingerprintDatabase(
-sourcePath),fingerprint2)){throw new Error("SQLite database changed while preparing its read-only cache copy")}if(copiedWal)publish(tempWal,cachePath+"-wal");publish(tempBase,cachePath);evictSupersededCopies(
+sourcePath),fingerprint)){throw new Error("SQLite database changed while preparing its read-only cache copy")}if(copiedWal)publish(tempWal,cachePath+"-wal");publish(tempBase,cachePath);evictSupersededCopies(
 cacheDir,sourceKey,name);return cachePath}finally{unlinkQuietly(tempBase);unlinkQuietly(tempWal)}}function setSqliteReadonlyCopies(on){readonlyCopies=on}function openReadonlyCache(path2,originalError,copy=readonlyCopies){
-const Driver=DatabaseSync;if(Driver===null)throw new Error(getSqliteLoadError());let fingerprint2;try{fingerprint2=fingerprintDatabase(path2)}catch{throw originalError}if(fingerprint2.walBytes===0&&sqliteSupportsUriFilenames()){
-try{return new Driver(`${pathToFileURL(path2).href}?immutable=1`,{readOnly:true})}catch{}}if(!copy)throw originalError;let cachedPath;try{cachedPath=readOnlyCachePath(path2,fingerprint2)}catch(err){warnSqliteOnce(
+const Driver=DatabaseSync;if(Driver===null)throw new Error(getSqliteLoadError());let fingerprint;try{fingerprint=fingerprintDatabase(path2)}catch{throw originalError}if(fingerprint.walBytes===0&&sqliteSupportsUriFilenames()){
+try{return new Driver(`${pathToFileURL(path2).href}?immutable=1`,{readOnly:true})}catch{}}if(!copy)throw originalError;let cachedPath;try{cachedPath=readOnlyCachePath(path2,fingerprint)}catch(err){warnSqliteOnce(
 path2,`codeburn: SQLite database ${path2} is in a read-only directory and its cache copy could not be written (${describeError(err)}); skipping this database.
 `);throw originalError}return new Driver(cachedPath,{readOnly:true})}function isBlockedDatabaseError(err){return typeof err==="object"&&err!==null&&"codeburnBlocked"in err}function classifyProbe(result,isGroupContainer){
 if(result.signal==="SIGKILL")return true;if(result.error)return isGroupContainer;return result.status!==0&&result.status!==2}function refreshProbeAsync(key,path2,script,execPath,isGroupContainer){if(tccProbeRefreshing.
@@ -635,9 +635,9 @@ files,filePath,fp);if(entry)return{kind:"exact",calls:entry.calls};const stale=c
 void 0&&stale.resumeCallCount!==void 0&&fp.sizeBytes>stale.sizeBytes&&stale.resumeOffset<=fp.sizeBytes&&await endsLineAt(filePath,stale.resumeOffset)){return{kind:"resume",calls:stale.calls,offset:stale.
 resumeOffset,state:stale.resumeState,callCount:stale.resumeCallCount}}}catch{}return null}async function getCachedCodexProject(filePath){try{const s=await stat2(filePath);const cacheDir=currentCacheDir();
 const files=memCaches.get(cacheDir)?.files??await loadProjectIndex(cacheDir);const entry=getEntry(files,filePath,fingerprintFromStat(filePath,s));return entry?.project??null}catch{}return null}async function fingerprintFile(filePath){
-try{return fingerprintFromStat(filePath,await stat2(filePath))}catch{return null}}async function writeCachedCodexResults(filePath,project,calls,fingerprint2,resume){try{const cacheDir=currentCacheDir();
+try{return fingerprintFromStat(filePath,await stat2(filePath))}catch{return null}}async function writeCachedCodexResults(filePath,project,calls,fingerprint,resume){try{const cacheDir=currentCacheDir();
 const cache=await loadCache(cacheDir);const prior=cache.files[filePath];if(prior&&!continues("codex",callsView(prior.calls),callsView(calls))){await rescueCodexEntries(cacheDir,[[filePath,prior]],"sou\
-rce-replaced")}cache.files[filePath]={dev:fingerprint2.dev,ino:fingerprint2.ino,mtimeMs:fingerprint2.mtimeMs,sizeBytes:fingerprint2.sizeBytes,project,calls,...resume?{resumeOffset:resume.offset,resumeState:resume.
+rce-replaced")}cache.files[filePath]={dev:fingerprint.dev,ino:fingerprint.ino,mtimeMs:fingerprint.mtimeMs,sizeBytes:fingerprint.sizeBytes,project,calls,...resume?{resumeOffset:resume.offset,resumeState:resume.
 state,resumeCallCount:resume.callCount}:{}}}catch{}}async function evictCachedCodexResults(filePaths){try{const cacheDir=currentCacheDir();const cache=await loadCache(cacheDir);const gone=[...filePaths].
 filter(filePath=>Object.hasOwn(cache.files,filePath));await rescueCodexEntries(cacheDir,gone.map(path2=>[path2,cache.files[path2]]));for(const filePath of gone)delete cache.files[filePath];return gone.
 length>0}catch{return false}}function rescueCodexEntries(cacheDir,entries,reason="source-gone"){return rescueEntries(cacheDir,entries.map(([path2,entry])=>({tool:"codex",family:"codex-results",version:CODEX_CACHE_VERSION,
@@ -5824,38 +5824,35 @@ false;lastShardPublishAt=0;pendingShardPublish=null;sessionMemoPublications=0;pu
 ork-ledger:";sessionHydrationComplete=false;sessionFirstPaintDeferred=false;readOnlyUnreadMs=Infinity;deferredRetryableSource=false;dateFloorSkippedProviders=new Set;singlePassScope=null;loadWindow=null;
 FIRST_PAINT_MTIME_MARGIN_MS=48*60*60*1e3;firstPaintFloorMs=null;firstPaintIncludesCachedFiles=false;firstPaintPrefersCompleteSnapshot=false;firstPaintDeferredPaths=null;firstPaintDeferredThisRun=0;filesParsedFromSource=
 0;AGGREGATE_ONLY_PROVIDER="vercel-gateway";AGGREGATE_ONLY_PROVIDERS=new Set([AGGREGATE_ONLY_PROVIDER]);RefreshFenceLostError=class extends Error{};RefreshPublicationUnavailableError=class extends Error{}}});import fs from"node:fs";import{open}from"node:fs/promises";import{syncBuiltinESMExports}from"node:module";var file=await open(process.execPath,"r");var handle=Object.getPrototypeOf(file);await file.close();
-for(const name of["sync","datasync","chmod"])handle[name]=async()=>{};fs.fsyncSync=fs.fdatasyncSync=fs.fchmodSync=()=>{};syncBuiltinESMExports();init_begins();init_git_origin();init_models();init_parser();import{createHash as createHash12}from"node:crypto";import{readFileSync as readFileSync14,readdirSync as readdirSync10,statSync as statSync9}from"node:fs";
-import{homedir as homedir52}from"node:os";import{join as join67}from"node:path";var AGENTS={claude:"claude-code","kilo-code":"kilo","cursor-agent":"cursor"};var count3=n=>typeof n==="number"&&Number.isFinite(
-n)&&n>0?Math.round(n):0;function repoOf(path2){const main=/^(.+?)[\\/]\.claude[\\/]worktrees[\\/]/.exec(path2)?.[1];const origin=projectOriginKey(path2)??(main&&projectOriginKey(main))??folderNameOriginKey(
-path2);return origin?originRepoName(origin):void 0}function fingerprint(s){const named=s.isSidechain&&s.parentSessionId||s.sessionId;if(/[\\/]/.test(named))return"";const id=/^rollout-.+?-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/.
-exec(named)?.[1]??named;return createHash12("sha256").update(id).digest("hex").slice(0,32)}function work(d,session,agent,kind){const key=`${session}
-${agent}
-${kind}`;let w=d.work.get(key);if(!w)d.work.set(key,w={session,agent,kind,turns:0,tokens:0});return w}function skill(d,session,agent,name){const key=`${session}
-${agent}
-${name}`;let s=d.skills.get(key);if(!s)d.skills.set(key,s={session,agent,name,turns:0});return s}async function days(first2,last){const start=new Date(`${first2}T00:00:00Z`);const stop=last?new Date(Date.
-parse(`${last}T00:00:00Z`)+864e5):void 0;const from=new Date(start.getTime()-864e5);const to=stop?new Date(stop.getTime()+864e5):new Date;const out=new Map;const day=at=>{const t=new Date(at);if(Number.
-isNaN(t.getTime())||t<start||stop&&t>=stop)return void 0;const key=t.toISOString().slice(0,10);let d=out.get(key);if(!d)out.set(key,d={use:new Map,work:new Map,skills:new Map});return d};if(stop)readUntil(
-to);const written=new Date(from.getTime()+FIRST_PAINT_MTIME_MARGIN_MS);const{result}=await withColdFirstPaintFloor(written,()=>parseAllSessions({start:from,end:to}));for(const project of result){const repo=repoOf(
-project.projectPath);for(const session of project.sessions){const of=fingerprint(session);for(const turn of session.turns){const skills=new Set;const by=turn.assistantCalls[0]?.provider??"";const whose=AGENTS[by]??
-by;for(const c of turn.assistantCalls){const d2=day(c.timestamp);if(!d2||c.model==="<synthetic>")continue;const agent=AGENTS[c.provider]??c.provider;const key=`${of}
-${agent}
+for(const name of["sync","datasync","chmod"])handle[name]=async()=>{};fs.fsyncSync=fs.fdatasyncSync=fs.fchmodSync=()=>{};syncBuiltinESMExports();init_begins();init_git_origin();init_models();init_parser();import{readFileSync as readFileSync14,readdirSync as readdirSync10,statSync as statSync9}from"node:fs";import{homedir as homedir52}from"node:os";
+import{join as join67}from"node:path";var AGENTS={claude:"claude-code","kilo-code":"kilo","cursor-agent":"cursor"};var count3=n=>typeof n==="number"&&Number.isFinite(n)&&n>0?Math.round(n):0;function repoOf(path2){
+const main=/^(.+?)[\\/]\.claude[\\/]worktrees[\\/]/.exec(path2)?.[1];const origin=projectOriginKey(path2)??(main&&projectOriginKey(main))??folderNameOriginKey(path2);return origin?originRepoName(origin):
+void 0}function work(d,agent,kind){const key=`${agent}
+${kind}`;let w=d.work.get(key);if(!w)d.work.set(key,w={agent,kind,turns:0,tokens:0});return w}function skill(d,agent,name){const key=`${agent}
+${name}`;let s=d.skills.get(key);if(!s)d.skills.set(key,s={agent,name,turns:0});return s}async function days(signedIn2,first2,last){const start=new Date(`${first2}T00:00:00Z`);const stop=last?new Date(
+Date.parse(`${last}T00:00:00Z`)+864e5):void 0;const from=new Date(start.getTime()-864e5);const to=stop?new Date(stop.getTime()+864e5):new Date;const out=new Map;const day=at=>{const t=new Date(at);if(Number.
+isNaN(t.getTime())||t<start||stop&&t>=stop)return void 0;const key=t.toISOString().slice(0,10);let d=out.get(key);if(!d)out.set(key,d={split:!!signedIn2.from&&key>=signedIn2.from,all:0,use:new Map,work:new Map,
+skills:new Map});return d};const theirs=(d,at)=>{const t=Date.parse(at);return!d.split||signedIn2.signed_in.some(([from2,to2])=>t>=from2&&t<to2)};if(stop)readUntil(to);const written=new Date(from.getTime()+
+FIRST_PAINT_MTIME_MARGIN_MS);const{result}=await withColdFirstPaintFloor(written,()=>parseAllSessions({start:from,end:to}));for(const project of result){const repo=repoOf(project.projectPath);for(const session of project.
+sessions){for(const turn of session.turns){const skills=new Set;const by=turn.assistantCalls[0]?.provider??"";const whose=AGENTS[by]??by;for(const c of turn.assistantCalls){const d2=day(c.timestamp);if(!d2||
+c.model==="<synthetic>")continue;const one={input:count3(c.usage.inputTokens),cache_write:count3(c.usage.cacheCreationInputTokens),cache_write_1h:count3(c.cacheCreationOneHourTokens),cache_read:count3(
+c.usage.cacheReadInputTokens),output:count3(billableOutputTokens(c.provider,c.usage.outputTokens,c.usage.reasoningTokens))};const tokens2=one.input+one.cache_write+one.cache_read+one.output;d2.all+=tokens2;
+if(!theirs(d2,c.timestamp))continue;const agent=AGENTS[c.provider]??c.provider;const key=`${agent}
 ${c.model}
-${repo??""}`;let u=d2.use.get(key);if(!u){u={session:of,agent,model:c.model,...repo?{repo}:{},input:0,cache_write:0,cache_write_1h:0,cache_read:0,output:0,calls:0};d2.use.set(key,u)}const one={input:count3(
-c.usage.inputTokens),cache_write:count3(c.usage.cacheCreationInputTokens),cache_write_1h:count3(c.cacheCreationOneHourTokens),cache_read:count3(c.usage.cacheReadInputTokens),output:count3(billableOutputTokens(
-c.provider,c.usage.outputTokens,c.usage.reasoningTokens))};u.input+=one.input;u.cache_write+=one.cache_write;u.cache_write_1h+=one.cache_write_1h;u.cache_read+=one.cache_read;u.output+=one.output;u.calls+=
-c.supplementaryAccounting?0:c.requestCount??1;work(d2,of,agent,turn.category).tokens+=one.input+one.cache_write+one.cache_read+one.output;for(const s of c.skills)skills.add(s)}const d=turn.assistantCalls.
-length?day(turn.timestamp):void 0;if(!d)continue;work(d,of,whose,turn.category).turns+=turn.projectContinuation?0:1;for(const s of skills)skill(d,of,whose,s).turns+=1}}}return[...out].sort(([a],[b])=>a.
-localeCompare(b)).map(([key,d])=>({day:key,use:[...d.use.values()].sort((a,b)=>a.agent.localeCompare(b.agent)||a.model.localeCompare(b.model)||(a.repo??"").localeCompare(b.repo??"")||a.session.localeCompare(
-b.session)),work:[...d.work.values()].sort((a,b)=>a.agent.localeCompare(b.agent)||a.kind.localeCompare(b.kind)||a.session.localeCompare(b.session)),skills:[...d.skills.values()].sort((a,b)=>a.agent.localeCompare(
-b.agent)||a.name.localeCompare(b.name)||a.session.localeCompare(b.session))}))}var read=path2=>{try{return readFileSync14(path2,"utf8")}catch{return void 0}};function codex2(){const root=join67(process.
-env.CODEX_HOME||join67(homedir52(),".codex"),"sessions");const files=[];const list=(dir,depth)=>{let names=[];try{names=readdirSync10(dir).sort().reverse()}catch{return}for(const n of depth<3?names.slice(
-0,2):names){const path2=join67(dir,n);if(depth<3)list(path2,depth+1);else if(n.endsWith(".jsonl"))files.push({path:path2,at:statSync9(path2,{throwIfNoEntry:false})?.mtimeMs??0})}};list(root,0);for(const f of files.
-sort((a,b)=>b.at-a.at).slice(0,20)){const lines=(read(f.path)??"").split("\n");for(let i=lines.length-1;i>=0;i--){if(!lines[i].includes('"rate_limits"'))continue;let v;try{v=JSON.parse(lines[i])}catch{
-continue}const r=v?.payload?.rate_limits;const windows=[r?.primary,r?.secondary].flatMap(w=>typeof w?.used_percent==="number"&&typeof w?.window_minutes==="number"?[{minutes:count3(w.window_minutes),used_percent:Math.
-max(0,w.used_percent),...typeof w.resets_at==="number"?{resets_at:Math.round(w.resets_at*1e6)}:{}}]:[]);const at=Date.parse(v?.timestamp)*1e3;if(!windows.length||!Number.isFinite(at))continue;const plan=typeof r.
-plan_type==="string"?r.plan_type.replace(/^./,c=>c.toUpperCase()):void 0;return{agent:"codex",...plan?{plan}:{},windows,at}}}return void 0}function claude2(){const dir=process.env.CLAUDE_CONFIG_DIR;let account;
-try{account=JSON.parse(read(join67(dir||homedir52(),".claude.json"))??"{}").oauthAccount}catch{return void 0}const tier=String(account?.userRateLimitTier??account?.organizationRateLimitTier??"");const own=[
-[/max_20x/,"Max 20x"],[/max_5x/,"Max 5x"],[/_pro$/,"Pro"]].find(([re])=>re.test(tier))?.[1];const org={claude_team:"Team",claude_enterprise:"Enterprise"}[String(account?.organizationType??"")];const plan=org?
-/max/.test(tier)?`${org} Premium`:org:own;return plan?{agent:"claude-code",plan,windows:[],at:Date.now()*1e3}:void 0}var[first="",lastDay]=process.argv.slice(2);if(![first,lastDay??first].every(d=>/^\d{4}-\d{2}-\d{2}$/.
-test(d))){console.error("usage: collector.mjs <first day, YYYY-MM-DD> [<last day>]");process.exit(2)}var plans=[codex2(),claude2()].filter(p=>p!=null);process.stdout.write(JSON.stringify({days:await days(
-first,lastDay),plans}));
+${repo??""}`;let u=d2.use.get(key);if(!u){u={agent,model:c.model,...repo?{repo}:{},input:0,cache_write:0,cache_write_1h:0,cache_read:0,output:0,calls:0};d2.use.set(key,u)}u.input+=one.input;u.cache_write+=
+one.cache_write;u.cache_write_1h+=one.cache_write_1h;u.cache_read+=one.cache_read;u.output+=one.output;u.calls+=c.supplementaryAccounting?0:c.requestCount??1;work(d2,agent,turn.category).tokens+=tokens2;
+for(const s of c.skills)skills.add(s)}const d=turn.assistantCalls.length?day(turn.timestamp):void 0;if(!d||!theirs(d,turn.assistantCalls[0].timestamp))continue;work(d,whose,turn.category).turns+=turn.
+projectContinuation?0:1;for(const s of skills)skill(d,whose,s).turns+=1}}}return[...out].sort(([a],[b])=>a.localeCompare(b)).map(([key,d])=>({day:key,split:d.split,all:d.all,use:[...d.use.values()].sort(
+(a,b)=>a.agent.localeCompare(b.agent)||a.model.localeCompare(b.model)||(a.repo??"").localeCompare(b.repo??"")),work:[...d.work.values()].sort((a,b)=>a.agent.localeCompare(b.agent)||a.kind.localeCompare(
+b.kind)),skills:[...d.skills.values()].sort((a,b)=>a.agent.localeCompare(b.agent)||a.name.localeCompare(b.name))}))}var read=path2=>{try{return readFileSync14(path2,"utf8")}catch{return void 0}};function codex2(){
+const root=join67(process.env.CODEX_HOME||join67(homedir52(),".codex"),"sessions");const files=[];const list=(dir,depth)=>{let names=[];try{names=readdirSync10(dir).sort().reverse()}catch{return}for(const n of depth<
+3?names.slice(0,2):names){const path2=join67(dir,n);if(depth<3)list(path2,depth+1);else if(n.endsWith(".jsonl"))files.push({path:path2,at:statSync9(path2,{throwIfNoEntry:false})?.mtimeMs??0})}};list(root,
+0);for(const f of files.sort((a,b)=>b.at-a.at).slice(0,20)){const lines=(read(f.path)??"").split("\n");for(let i=lines.length-1;i>=0;i--){if(!lines[i].includes('"rate_limits"'))continue;let v;try{v=JSON.
+parse(lines[i])}catch{continue}const r=v?.payload?.rate_limits;const windows=[r?.primary,r?.secondary].flatMap(w=>typeof w?.used_percent==="number"&&typeof w?.window_minutes==="number"?[{minutes:count3(
+w.window_minutes),used_percent:Math.max(0,w.used_percent),...typeof w.resets_at==="number"?{resets_at:Math.round(w.resets_at*1e6)}:{}}]:[]);const at=Date.parse(v?.timestamp)*1e3;if(!windows.length||!Number.
+isFinite(at))continue;const plan=typeof r.plan_type==="string"?r.plan_type.replace(/^./,c=>c.toUpperCase()):void 0;return{agent:"codex",...plan?{plan}:{},windows,at}}}return void 0}function claude2(){
+const dir=process.env.CLAUDE_CONFIG_DIR;let account;try{account=JSON.parse(read(join67(dir||homedir52(),".claude.json"))??"{}").oauthAccount}catch{return void 0}const tier=String(account?.userRateLimitTier??
+account?.organizationRateLimitTier??"");const own=[[/max_20x/,"Max 20x"],[/max_5x/,"Max 5x"],[/_pro$/,"Pro"]].find(([re])=>re.test(tier))?.[1];const org={claude_team:"Team",claude_enterprise:"Enterpri\
+se"}[String(account?.organizationType??"")];const plan=org?/max/.test(tier)?`${org} Premium`:org:own;return plan?{agent:"claude-code",plan,windows:[],at:Date.now()*1e3}:void 0}var[signedIn="",first="",
+lastDay]=process.argv.slice(2);if(![first,lastDay??first].every(d=>/^\d{4}-\d{2}-\d{2}$/.test(d))){console.error("usage: collector.mjs <signed-in.json> <first day, YYYY-MM-DD> [<last day>]");process.exit(
+2)}var plans=[codex2(),claude2()].filter(p=>p!=null);process.stdout.write(JSON.stringify({days:await days(JSON.parse(readFileSync14(signedIn,"utf8")),first,lastDay),plans}));

@@ -13,6 +13,7 @@ pub mod local;
 pub mod naming;
 pub mod plugin_update;
 pub mod settings;
+mod signins;
 pub mod skills;
 pub mod update;
 pub mod usage;

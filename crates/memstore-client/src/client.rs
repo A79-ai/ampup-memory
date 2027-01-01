@@ -157,6 +157,16 @@ impl Config {
     }
 
     pub fn save(&self) -> Result<()> {
+        let place = |c: &Self| {
+            let c = c.context();
+            (
+                c.get("server").map(String::from),
+                c.get("org").map(String::from),
+            )
+        };
+        if Self::load().is_ok_and(|was| place(&was) != place(self)) {
+            crate::signins::changed();
+        }
         write_private("config.json", &serde_json::to_string_pretty(self)?)
     }
 
@@ -379,6 +389,9 @@ impl Credentials {
             if let Some(o) = old.as_ref().filter(|o| o.user == self.user) {
                 self.gateway = o.gateway.clone();
             }
+            if old.as_ref().is_none_or(|o| o.user != self.user) {
+                crate::signins::changed();
+            }
             self.save()?;
             old.filter(|o| o.user != self.user)
         };
@@ -405,6 +418,9 @@ impl Credentials {
                 }
                 !end
             });
+            if !gone.is_empty() {
+                crate::signins::changed();
+            }
             write_private("credentials.json", &serde_json::to_string_pretty(&all)?)?;
         }
         match gateway::logout(server, &gone).await {

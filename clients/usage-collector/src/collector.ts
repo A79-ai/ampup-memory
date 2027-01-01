@@ -1,20 +1,22 @@
 // What a person's coding agents used, by day, as `POST /usage/local` takes it (crates/memstore/src/local_usage.rs).
 // CodeBurn's parser (https://github.com/getagentseal/codeburn, MIT) reads each agent's own logs on this machine; this
-// adds its calls up into totals and prints them. No prompt, path or session id is printed; of a project, the name of its
+// adds its calls up into totals and prints them. No prompt, path or session is printed; of a project, the name of its
 // git repository where it has an origin, which the client passes on only for those its server already knows of the
-// person (crates/memstore-client/src/usage.rs). Each row says which session it is of by a digest of its id, which the
-// client adds up over once it has left out those recorded as another person's.
+// person (crates/memstore-client/src/usage.rs).
 //
 // The client runs it (crates/memstore-client/src/usage.rs) under Node's permission model with no `--allow-net`, no
 // child processes and one folder it may write: it can't send anything itself.
 //
-//   collector.mjs <first day, YYYY-MM-DD (UTC)> [<last day>]
+//   collector.mjs <signed-in.json> <first day, YYYY-MM-DD (UTC)> [<last day>]
+//
+// The logs hold the work of everyone who signed in to the memory on this machine, and don't say whose it is. The file
+// says when the person was ({from, signed_in: [[from, to]]}, in ms): of the days from `from` on, only the calls made then
+// are theirs (`split`); `all` is the tokens of everyone's. A day before `from` is all of it, as nobody knows.
 //
 // The parser holds every log it reads in memory until it is done, so the client asks for a long stretch a few days at a
 // time, each in a process of its own, and a run reads only the logs that overlap its days: not one last written to
 // before them, nor one that begins after them (begins.ts).
 import "./sandbox.js";
-import { createHash } from "node:crypto";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -24,7 +26,6 @@ import { billableOutputTokens } from "codeburn/src/models.js";
 import { FIRST_PAINT_MTIME_MARGIN_MS, parseAllSessions, withColdFirstPaintFloor } from "codeburn/src/parser.js";
 
 type Use = {
-  session: string;
   agent: string;
   model: string;
   repo?: string;
@@ -35,9 +36,9 @@ type Use = {
   output: number;
   calls: number;
 };
-type Work = { session: string; agent: string; kind: string; turns: number; tokens: number };
-type Skill = { session: string; agent: string; name: string; turns: number };
-type Day = { use: Map<string, Use>; work: Map<string, Work>; skills: Map<string, Skill> };
+type Work = { agent: string; kind: string; turns: number; tokens: number };
+type Skill = { agent: string; name: string; turns: number };
+type Day = { split: boolean; all: number; use: Map<string, Use>; work: Map<string, Work>; skills: Map<string, Skill> };
 
 /** The agents the client's hooks name otherwise (`Harness::session_name`, crates/memstore-client/src/hook.rs). */
 const AGENTS: Record<string, string> = { claude: "claude-code", "kilo-code": "kilo", "cursor-agent": "cursor" };
@@ -53,31 +54,23 @@ function repoOf(path: string): string | undefined {
   return origin ? originRepoName(origin) : undefined;
 }
 
-/** A session by a digest of the id its agent's hooks give it (`fingerprint`, crates/memstore/src/local_usage.rs): a
- * subagent's use is the session's that started it. None where the parser's only name for it is a path. */
-function fingerprint(s: { sessionId: string; isSidechain?: boolean; parentSessionId?: string }): string {
-  const named = (s.isSidechain && s.parentSessionId) || s.sessionId;
-  if (/[\\/]/.test(named)) return "";
-  // An older Codex log is named by its file alone, which ends with the id.
-  const id = /^rollout-.+?-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/.exec(named)?.[1] ?? named;
-  return createHash("sha256").update(id).digest("hex").slice(0, 32);
-}
-
-function work(d: Day, session: string, agent: string, kind: string) {
-  const key = `${session}\n${agent}\n${kind}`;
+function work(d: Day, agent: string, kind: string) {
+  const key = `${agent}\n${kind}`;
   let w = d.work.get(key);
-  if (!w) d.work.set(key, (w = { session, agent, kind, turns: 0, tokens: 0 }));
+  if (!w) d.work.set(key, (w = { agent, kind, turns: 0, tokens: 0 }));
   return w;
 }
 
-function skill(d: Day, session: string, agent: string, name: string) {
-  const key = `${session}\n${agent}\n${name}`;
+function skill(d: Day, agent: string, name: string) {
+  const key = `${agent}\n${name}`;
   let s = d.skills.get(key);
-  if (!s) d.skills.set(key, (s = { session, agent, name, turns: 0 }));
+  if (!s) d.skills.set(key, (s = { agent, name, turns: 0 }));
   return s;
 }
 
-async function days(first: string, last?: string) {
+type SignedIn = { from?: string | null; signed_in: [number, number][] };
+
+async function days(signedIn: SignedIn, first: string, last?: string) {
   const start = new Date(`${first}T00:00:00Z`);
   const stop = last ? new Date(Date.parse(`${last}T00:00:00Z`) + 86_400_000) : undefined;
   // Read from the day before, which isn't printed: the parser cuts a turn at the start it is given, so one that went
@@ -91,8 +84,12 @@ async function days(first: string, last?: string) {
     if (Number.isNaN(t.getTime()) || t < start || (stop && t >= stop)) return undefined;
     const key = t.toISOString().slice(0, 10);
     let d = out.get(key);
-    if (!d) out.set(key, (d = { use: new Map(), work: new Map(), skills: new Map() }));
+    if (!d) out.set(key, (d = { split: !!signedIn.from && key >= signedIn.from, all: 0, use: new Map(), work: new Map(), skills: new Map() }));
     return d;
+  };
+  const theirs = (d: Day, at: string) => {
+    const t = Date.parse(at);
+    return !d.split || signedIn.signed_in.some(([from, to]) => t >= from && t < to);
   };
   if (stop) readUntil(to);
   // The parser allows two days more for a clock that was wrong; the day before is enough.
@@ -101,7 +98,6 @@ async function days(first: string, last?: string) {
   for (const project of result) {
     const repo = repoOf(project.projectPath);
     for (const session of project.sessions) {
-      const of = fingerprint(session);
       for (const turn of session.turns) {
         const skills = new Set<string>();
         // A turn is one agent's: its session's.
@@ -111,13 +107,6 @@ async function days(first: string, last?: string) {
           const d = day(c.timestamp);
           // Claude Code's own stand-ins for a reply name no model.
           if (!d || c.model === "<synthetic>") continue;
-          const agent = AGENTS[c.provider] ?? c.provider;
-          const key = `${of}\n${agent}\n${c.model}\n${repo ?? ""}`;
-          let u = d.use.get(key);
-          if (!u) {
-            u = { session: of, agent, model: c.model, ...(repo ? { repo } : {}), input: 0, cache_write: 0, cache_write_1h: 0, cache_read: 0, output: 0, calls: 0 };
-            d.use.set(key, u);
-          }
           const one = {
             input: count(c.usage.inputTokens),
             cache_write: count(c.usage.cacheCreationInputTokens),
@@ -125,6 +114,16 @@ async function days(first: string, last?: string) {
             cache_read: count(c.usage.cacheReadInputTokens),
             output: count(billableOutputTokens(c.provider, c.usage.outputTokens, c.usage.reasoningTokens)),
           };
+          const tokens = one.input + one.cache_write + one.cache_read + one.output;
+          d.all += tokens;
+          if (!theirs(d, c.timestamp)) continue;
+          const agent = AGENTS[c.provider] ?? c.provider;
+          const key = `${agent}\n${c.model}\n${repo ?? ""}`;
+          let u = d.use.get(key);
+          if (!u) {
+            u = { agent, model: c.model, ...(repo ? { repo } : {}), input: 0, cache_write: 0, cache_write_1h: 0, cache_read: 0, output: 0, calls: 0 };
+            d.use.set(key, u);
+          }
           u.input += one.input;
           u.cache_write += one.cache_write;
           u.cache_write_1h += one.cache_write_1h;
@@ -133,14 +132,15 @@ async function days(first: string, last?: string) {
           // A record of tokens beside a call already counted is no call of its own.
           u.calls += c.supplementaryAccounting ? 0 : (c.requestCount ?? 1);
           // Its tokens on its own day, as `use` has them; the turn itself on the day it began.
-          work(d, of, agent, turn.category).tokens += one.input + one.cache_write + one.cache_read + one.output;
+          work(d, agent, turn.category).tokens += tokens;
           for (const s of c.skills) skills.add(s);
         }
         const d = turn.assistantCalls.length ? day(turn.timestamp) : undefined;
-        if (!d) continue;
+        // Its first call says whose it is: a person's message is a moment older than the hook that says who they are.
+        if (!d || !theirs(d, turn.assistantCalls[0]!.timestamp)) continue;
         // The part of a turn that went on in another project is not a turn of its own.
-        work(d, of, whose, turn.category).turns += turn.projectContinuation ? 0 : 1;
-        for (const s of skills) skill(d, of, whose, s).turns += 1;
+        work(d, whose, turn.category).turns += turn.projectContinuation ? 0 : 1;
+        for (const s of skills) skill(d, whose, s).turns += 1;
       }
     }
   }
@@ -148,9 +148,11 @@ async function days(first: string, last?: string) {
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([key, d]) => ({
       day: key,
-      use: [...d.use.values()].sort((a, b) => a.agent.localeCompare(b.agent) || a.model.localeCompare(b.model) || (a.repo ?? "").localeCompare(b.repo ?? "") || a.session.localeCompare(b.session)),
-      work: [...d.work.values()].sort((a, b) => a.agent.localeCompare(b.agent) || a.kind.localeCompare(b.kind) || a.session.localeCompare(b.session)),
-      skills: [...d.skills.values()].sort((a, b) => a.agent.localeCompare(b.agent) || a.name.localeCompare(b.name) || a.session.localeCompare(b.session)),
+      split: d.split,
+      all: d.all,
+      use: [...d.use.values()].sort((a, b) => a.agent.localeCompare(b.agent) || a.model.localeCompare(b.model) || (a.repo ?? "").localeCompare(b.repo ?? "")),
+      work: [...d.work.values()].sort((a, b) => a.agent.localeCompare(b.agent) || a.kind.localeCompare(b.kind)),
+      skills: [...d.skills.values()].sort((a, b) => a.agent.localeCompare(b.agent) || a.name.localeCompare(b.name)),
     }));
 }
 
@@ -241,10 +243,10 @@ function claude(): Plan | undefined {
   return plan ? { agent: "claude-code", plan, windows: [], at: Date.now() * 1000 } : undefined;
 }
 
-const [first = "", lastDay] = process.argv.slice(2);
+const [signedIn = "", first = "", lastDay] = process.argv.slice(2);
 if (![first, lastDay ?? first].every((d) => /^\d{4}-\d{2}-\d{2}$/.test(d))) {
-  console.error("usage: collector.mjs <first day, YYYY-MM-DD> [<last day>]");
+  console.error("usage: collector.mjs <signed-in.json> <first day, YYYY-MM-DD> [<last day>]");
   process.exit(2);
 }
 const plans = [codex(), claude()].filter((p) => p != null);
-process.stdout.write(JSON.stringify({ days: await days(first, lastDay), plans }));
+process.stdout.write(JSON.stringify({ days: await days(JSON.parse(readFileSync(signedIn, "utf8")), first, lastDay), plans }));
