@@ -49,7 +49,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
@@ -519,7 +519,9 @@ struct Entry<T> {
     /// another from an earlier state, while that one's next was worked out, is answered as an answer from an earlier
     /// state is: at once, its next worked out behind it, until one reads every part at `at`.
     whole: bool,
-    refreshing: bool,
+    /// The refresh started on it, waiting its turn or under way: its task holds the mark this points to until it ends,
+    /// however it ends (kept, failed, crashed or dropped).
+    refreshing: Weak<()>,
     /// When a loop last worked it out ahead or found it current ([`ahead`]): within [`AHEAD_FRESH`] of it, a read
     /// answered it while main moved on leaves its next to the loop.
     renewed: Option<Instant>,
@@ -760,11 +762,12 @@ impl<T: Send + Sync + 'static> Kept<T> {
                             let renewed = e.renewed.is_some_and(|t| t.elapsed() < AHEAD_FRESH);
                             // A Studio page's answer, kept however old: while memory is short, served without working
                             // the next out ([`crate::running::shed`]); a read after it is over does.
-                            if !e.refreshing
+                            if e.refreshing.strong_count() == 0
                                 && !renewed
                                 && !(self.any_age && crate::running::shed("kept_refresh"))
                             {
-                                e.refreshing = true;
+                                let mark = Arc::new(());
+                                e.refreshing = Arc::downgrade(&mark);
                                 // Boxed at once, as in [`Kept::worked_out`].
                                 let (job, ns) = (Box::pin(past_endings(work())), ns.to_string());
                                 let queued = Instant::now();
@@ -772,14 +775,15 @@ impl<T: Send + Sync + 'static> Kept<T> {
                                 tokio::spawn(crate::loads::later(crate::loads::by(
                                     "kept_refresh",
                                     async move {
+                                        // Held from before the task first runs, its wait for a turn included.
+                                        let _mark = mark;
                                         let _turn = REFRESH_TURNS.acquire().await;
                                         crate::priority::pause_for_reads().await;
                                         // Worked out meanwhile (by a read that couldn't be answered the older one): not
                                         // again.
-                                        if let Some(e) = self.entries.lock().unwrap().get_mut(&key)
+                                        if let Some(e) = self.entries.lock().unwrap().get(&key)
                                             && (e.made > queued || e.whole && e.at == at)
                                         {
-                                            e.refreshing = false;
                                             return;
                                         }
                                         let (got, whole) =
@@ -800,11 +804,6 @@ impl<T: Send + Sync + 'static> Kept<T> {
                                                 eprintln!(
                                                     "kept answer in {ns} not refreshed: {err:#}"
                                                 );
-                                                if let Some(e) =
-                                                    self.entries.lock().unwrap().get_mut(&key)
-                                                {
-                                                    e.refreshing = false;
-                                                }
                                             }
                                         }
                                     },
@@ -847,8 +846,11 @@ impl<T: Send + Sync + 'static> Kept<T> {
             let (mut done, joined) = {
                 let mut running = self.running.lock().unwrap();
                 match running.get(&key) {
+                    // Not work that crashed or was dropped: work that ends takes its entry out before it sends its
+                    // outcome, so an entry still here whose sender is gone never gets one.
                     Some(r)
-                        if r.generation == generation
+                        if r.done.has_changed().is_ok()
+                            && r.generation == generation
                             && (r.at == at || lag && r.at.lost_nothing(&at)) =>
                     {
                         if r.at != at {
@@ -898,18 +900,19 @@ impl<T: Send + Sync + 'static> Kept<T> {
                                 of_state.clone(),
                                 PART_SHED.scope(shed.clone(), timed_work(&ns, why, job)),
                             );
+                            // Whether the entry under way is this work's own, not that of work begun since, which
+                            // may be at the same state.
+                            let listed = |running: &HashMap<String, Running<T>>| {
+                                running
+                                    .get(&key)
+                                    .is_some_and(|r| r.done.same_channel(&tx.subscribe()))
+                            };
                             let mut gone = false;
                             let mut got = match stop_unwatched {
                             false => work.await,
                             true => tokio::select! {
                                 got = work => got,
-                                () = unwatched(&tx, || {
-                                    self.running
-                                        .lock()
-                                        .unwrap()
-                                        .get(&key)
-                                        .is_some_and(|r| r.at == at && r.generation == generation)
-                                }) => {
+                                () = unwatched(&tx, || listed(&self.running.lock().unwrap())) => {
                                     eprintln!("kept answer in {ns}: no read waits for it any more: stopped");
                                     gone = true;
                                     Err(anyhow!("every read that asked for it went away"))
@@ -935,10 +938,7 @@ impl<T: Send + Sync + 'static> Kept<T> {
                                 );
                             }
                             let mut running = self.running.lock().unwrap();
-                            if running
-                                .get(&key)
-                                .is_some_and(|r| r.at == at && r.generation == generation)
-                            {
+                            if listed(&running) {
                                 running.remove(&key);
                             }
                             drop(running);
@@ -1098,19 +1098,15 @@ impl<T: Send + Sync + 'static> Kept<T> {
             || crate::losses(ns) != at.mark.losses
             || !(self.keepable)(&answer)
         {
-            if let Some(e) = self.entries.lock().unwrap().get_mut(&key) {
-                e.refreshing = false;
-            }
             return answer;
         }
         let mut kept = self.entries.lock().unwrap();
         if self.newest_stays
-            && let Some(e) = kept.get_mut(&key)
+            && let Some(e) = kept.get(&key)
             && e.at.vis > at.vis
             && e.generation == generation
             && e.at.lost_nothing_here(ns)
         {
-            e.refreshing = false;
             return e.answer.clone();
         }
         if kept.len() >= self.max && !kept.contains_key(&key) {
@@ -1132,7 +1128,7 @@ impl<T: Send + Sync + 'static> Kept<T> {
                 generation,
                 answer: answer.clone(),
                 whole,
-                refreshing: false,
+                refreshing: Weak::new(),
                 renewed: ahead.then(Instant::now),
             },
         );
