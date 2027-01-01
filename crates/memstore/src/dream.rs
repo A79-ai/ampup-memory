@@ -740,7 +740,8 @@ pub(crate) async fn rules_step(
         }
     };
     let writing = turn.store(store);
-    let r = crate::dream_rules::step(&writing, scope, ex, gate.since(now), gate.budget.until).await;
+    let step = crate::dream_rules::step(&writing, scope, ex, gate.since(now), gate.budget.until);
+    let r = writing.drawing(scope, step).await;
     turn.finish().await;
     match r {
         Ok(r) => {
