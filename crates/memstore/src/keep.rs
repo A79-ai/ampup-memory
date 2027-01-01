@@ -2015,14 +2015,15 @@ pub async fn with_about(
 /// The notes `who` wrote (`remember_memory`, the server's keep, a session's note; a run's trace and their profile
 /// aside) that hold every word of `matching`, newest first, at most 10: each episode id with the start of its text.
 /// Beside them, the same of the records of their sessions ([`crate::SESSION_SOURCE`]: a session's record and its
-/// conversation), which can quote what they asked to remember. What `forget_memory` answers when given words rather
-/// than an id, so the user can say which to forget.
+/// conversation), which can quote what they asked to remember. And of all those, what is nearest `matching` in meaning
+/// and not listed yet, at most [`NEAR`]: the same thing in other words. A sentence they forgot is in none of it. What
+/// `forget_memory` answers when given words rather than an id, so the user can say which to forget.
 pub async fn own_matching(
     session: &crate::Session,
     store: &crate::Store,
     who: &crate::Principal,
     matching: &str,
-) -> Result<(Vec<(String, String)>, Vec<(String, String)>)> {
+) -> Result<OwnMatching> {
     let own = format!("{}:{}:", crate::REMEMBER_SOURCE, who.user());
     let vis = session.vis();
     let snap = store
@@ -2030,6 +2031,8 @@ pub async fn own_matching(
         .await?;
     let mut found: HashMap<String, i64> = HashMap::new();
     let mut records: HashMap<String, i64> = HashMap::new();
+    // All of them, whatever they hold: what the search by meaning is kept to.
+    let mut all: BTreeSet<String> = BTreeSet::new();
     for b in snap.rows.iter() {
         let (ids, sources) = (crate::strings(b, "episode_id"), crate::strings(b, "source"));
         let (commits, at) = (
@@ -2055,6 +2058,7 @@ pub async fn own_matching(
                 && vis.committed.contains(&commits[i])
                 && vis.can_see_episode(&ids[i], who)
             {
+                all.insert(ids[i].clone());
                 let into = if theirs { &mut found } else { &mut records };
                 into.insert(ids[i].clone(), at[i].unwrap_or_default());
             }
@@ -2063,20 +2067,75 @@ pub async fn own_matching(
     let words: Vec<String> = matching.split_whitespace().map(str::to_lowercase).collect();
     // ponytail: only the newest records are read, as a session's are many and long; a full-text index if an older
     // copy needs finding.
-    Ok((
-        holding(session, store, found, &words, usize::MAX).await?,
-        holding(session, store, records, &words, RECORDS_READ).await?,
-    ))
+    let notes = holding(session, store, &own, found, &words, usize::MAX).await?;
+    let records = holding(session, store, &own, records, &words, RECORDS_READ).await?;
+    for (id, _) in notes.iter().chain(&records) {
+        all.remove(id);
+    }
+    let (near, unsure) = match all.is_empty() {
+        true => (vec![], false),
+        false => {
+            let filter = crate::search::passages::PassageFilter {
+                episodes: Some(all),
+                ..Default::default()
+            };
+            let found = crate::search::passages::search_ranked(
+                store,
+                session.scope(),
+                vis,
+                session.index_pin(),
+                who,
+                Some(matching),
+                &[],
+                &filter,
+                NEAR,
+                crate::search::Rank::plain(),
+            )
+            .await?;
+            (found.hits, found.by_words || found.left_out)
+        }
+    };
+    let near = near.into_iter().map(|h| h.passage).map(|p| {
+        let rest = p.source.strip_prefix(&own).unwrap_or_default();
+        let what = match rest.starts_with(crate::SESSION_SOURCE) {
+            true => "a session's record",
+            false => "a note",
+        };
+        (p.episode_id, what, p.text)
+    });
+    Ok(OwnMatching {
+        notes,
+        records,
+        near: near.collect(),
+        unsure,
+    })
 }
+
+/// What a person wrote that says something, as [`own_matching`] finds it.
+pub struct OwnMatching {
+    /// Their notes holding every word: each id with the start of its text.
+    pub notes: Vec<(String, String)>,
+    /// The same of their sessions' records.
+    pub records: Vec<(String, String)>,
+    /// What is nearest in meaning beside those, nearest first: each id, what it is, and its text.
+    pub near: Vec<(String, &'static str, String)>,
+    /// Whether some of it couldn't be compared by meaning this time.
+    pub unsure: bool,
+}
+
+/// The most [`own_matching`] lists by meaning alone.
+const NEAR: usize = 5;
 
 /// How many of a person's newest session records [`own_matching`] reads.
 const RECORDS_READ: usize = 100;
 
-/// Of `episodes` (each with its time), the newest `read` at most, those whose text holds every one of `words`,
-/// newest first, at most 10: each id with the start of its text.
+/// Of `episodes` (each with its time), all by the one whose sources start with `own`, the newest `read` at most, those
+/// whose text, less what they forgot of it, holds every one of `words`, newest first, at most 10: each id with the
+/// start of its text.
 async fn holding(
     session: &crate::Session,
     store: &crate::Store,
+    own: &str,
     episodes: HashMap<String, i64>,
     words: &[String],
     read: usize,
@@ -2100,6 +2159,7 @@ async fn holding(
             else {
                 continue;
             };
+            let text = session.vis().without_forgotten(id, own, &text);
             let lower = text.to_lowercase();
             if words.iter().all(|w| lower.contains(w.as_str())) {
                 let start: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
