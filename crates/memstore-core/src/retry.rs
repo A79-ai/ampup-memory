@@ -94,6 +94,10 @@ pub fn unreadable(e: &anyhow::Error) -> &'static str {
 /// and no one reads them. Not made again here either, for the same reason.
 pub(crate) const NOT_SAVED: &str = "nothing was saved: the storage failed. Send it again";
 
+/// A commit whose ledger row wasn't sent within [`crate::SAVED_WITHIN`] of its rows. Not made again here, and nothing of it
+/// is sent after this.
+pub(crate) const TOO_LATE: &str = "nothing was saved: this took too long. Send it again";
+
 /// `e`, of a commit's rows, before its ledger row: [`NOT_SAVED`] where it is [`MAY_BE_SAVED`].
 pub(crate) fn unnamed(e: anyhow::Error) -> anyhow::Error {
     match may_be_saved(&e) {
@@ -165,6 +169,7 @@ pub(crate) fn says_send_again(text: &str) -> Option<&'static str> {
         OUTCOME_UNKNOWN,
         MAY_BE_SAVED,
         NOT_SAVED,
+        TOO_LATE,
         FILES_GONE,
         NAMES_FORGOTTEN,
         NOT_CHECKED,

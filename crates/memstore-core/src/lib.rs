@@ -7436,6 +7436,8 @@ struct PendingCommit {
     /// went to ([`WRITTEN_TO`]).
     tried: Vec<String>,
     memory: Option<uuid::Uuid>,
+    /// When the rows of its first try were begun.
+    rows_at: Option<RowsAt>,
     /// Those of the group it is in, for the background loop that waits for it: its own memory's once it is set apart.
     signs: Arc<Mutex<loops::Signs>>,
     /// When it joined the queue: a slow batch's line says how long its commits waited for their turn.
@@ -7684,8 +7686,31 @@ struct LedgerLine {
     turn: tokio::sync::Mutex<()>,
 }
 
+/// How long after its first rows were begun a commit's ledger row may still be sent ([`RowsAt::too_late`]): far past the
+/// slowest save, so that rows older than this, with a ledger that moved on since, are known to be no one's.
+static SAVED_WITHIN: std::sync::LazyLock<Duration> = std::sync::LazyLock::new(|| {
+    Duration::from_millis(crate::settings::fixed("saved_within_ms", 3_600_000))
+});
+
+/// When a commit's rows were begun, by both clocks: one stops while the machine sleeps, the other may be set back.
+#[derive(Clone, Copy)]
+struct RowsAt(Instant, std::time::SystemTime);
+
+impl RowsAt {
+    fn now() -> RowsAt {
+        RowsAt(Instant::now(), std::time::SystemTime::now())
+    }
+
+    /// Whether its ledger row may no longer be sent ([`SAVED_WITHIN`]).
+    fn too_late(&self) -> bool {
+        self.0.elapsed().max(self.1.elapsed().unwrap_or_default()) >= *SAVED_WITHIN
+    }
+}
+
 /// A group's rows for the ledger, and what they were worked out from.
 struct Ready {
+    /// Of each of its commits.
+    rows_at: Vec<RowsAt>,
     /// The ledger they were planned on.
     snap: Snapshot,
     columns: Vec<(&'static str, ArrayRef)>,
@@ -10695,6 +10720,7 @@ impl Store {
                 began: self.place(),
                 tried: vec![],
                 memory: None,
+                rows_at: None,
                 signs: signs.clone(),
             };
             let ns = scope.namespace();
@@ -11334,6 +11360,11 @@ impl Store {
                 true => "request",
                 false => batch[0].caller,
             };
+            let mut batch = batch;
+            for p in &mut batch {
+                p.rows_at.get_or_insert_with(RowsAt::now);
+            }
+            let batch = batch;
             let ids: Vec<String> = batch.iter().map(PendingCommit::new_id).collect();
             running.step(format!("group commit of {}", batch.len()));
             for p in &batch {
@@ -11415,6 +11446,7 @@ impl Store {
                     || of > 1
                         && !e.contains(retry::MAY_BE_SAVED)
                         && !e.contains(retry::NOT_SAVED)
+                        && !e.contains(retry::TOO_LATE)
                         && (governance::OwnerApprovalRequired::is_message(e)
                             || retry::says_send_again(e).is_some())
             };
@@ -11822,10 +11854,14 @@ impl Store {
             })
             .collect();
         let named: Vec<_> = batch.iter().map(|p| (p.began, p.names())).collect();
+        let rows_at = ids.iter().map(String::as_str);
+        let rows_at = rows_at
+            .zip(batch.iter().filter_map(|p| p.rows_at))
+            .collect();
         let r = match entries.iter().all(|e| Out::with_its_memory(out.get(e.0))) {
             true => Ok(()),
             false => {
-                self.append_ledger_rows(&entries, &named, &arrived, checks, out)
+                self.append_ledger_rows(&entries, &named, &arrived, &rows_at, checks, out)
                     .await
             }
         };
@@ -11888,6 +11924,7 @@ impl Store {
         entries: &[(&str, String, &str, &str, &Scope)],
         named: &[(Option<i64>, forgets::Names<'_>)],
         arrived: &[Arrived<'_>],
+        rows_at: &HashMap<&str, RowsAt>,
         checks: &mut Checks<'_>,
         out: &mut HashMap<String, Out>,
     ) -> Result<()> {
@@ -12233,6 +12270,18 @@ impl Store {
                 times.push(Some(recorded));
                 parents.push(ps.join(","));
             }
+            // Looked at last, as the checks above take what they take.
+            let late = |e: &&(&str, String, &str, &str, &Scope)| rows_at[e.0].too_late();
+            let late: Vec<&str> = entries.iter().filter(late).map(|e| e.0).collect();
+            if !late.is_empty() {
+                eprintln!(
+                    "group commit: {} commits took too long, and are refused",
+                    late.len()
+                );
+                let why = || Out::Failed(retry::TOO_LATE.into());
+                out.extend(late.into_iter().map(|id| (id.to_string(), why())));
+                continue 'tries;
+            }
             let s = |v: Vec<String>| -> ArrayRef { Arc::new(StringArray::from(v)) };
             let columns = vec![
                 ("commit_id", s(ids)),
@@ -12256,7 +12305,9 @@ impl Store {
                 let to_main = to_main.map(|e| (e.1.clone(), e.0.to_string())).collect();
                 // What was read of the ledger before is let go of: the next read of it then adds to that, not to a copy.
                 drop(ledgers);
-                self.carried_to_ledger(snap, columns, on, to_main).await
+                let rows_at = entries.iter().map(|e| rows_at[e.0]).collect();
+                self.carried_to_ledger(snap, columns, on, to_main, rows_at)
+                    .await
             };
             let (appended, timed) = phases::timed(Box::pin(append)).await;
             steps.appended(at.elapsed(), timed.marks);
@@ -13480,6 +13531,7 @@ impl Store {
         columns: Vec<(&'static str, ArrayRef)>,
         on: Vec<PlannedOn>,
         to_main: Vec<(String, String)>,
+        rows_at: Vec<RowsAt>,
     ) -> Result<()> {
         let said = |c: Option<Carried>| match c {
             Some(Carried::Landed) => Ok(()),
@@ -13498,6 +13550,7 @@ impl Store {
             columns,
             on,
             to_main,
+            rows_at,
             heard,
         });
         let (_turn, waited) = match self.ledger_line.turn.try_lock() {
@@ -13536,7 +13589,8 @@ impl Store {
             // One memory's rows chain from its heads: never two plans of it in one update.
             let there = |ns: &str| goes.iter().any(|g| g.on.iter().any(|o| o.ns == ns));
             let twice = r.on.iter().any(|o| there(&o.ns));
-            match !twice && self.still_stands(&r, &now).await {
+            let late = r.rows_at.iter().any(RowsAt::too_late);
+            match !twice && !late && self.still_stands(&r, &now).await {
                 true => goes.push(r),
                 false => _ = r.heard.send(Carried::Again),
             }
