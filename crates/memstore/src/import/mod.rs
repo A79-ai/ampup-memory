@@ -330,7 +330,7 @@ pub async fn run(a: Args) -> Result<()> {
     let target = Target::open(&dir, port).await?;
     // What the memory holds already: only the rest is written, and with nothing new nothing is.
     let have = target.held(&episodes).await?;
-    let new: Vec<Episode> = episodes
+    let mut new: Vec<Episode> = episodes
         .iter()
         .filter(|e| !have.contains(&e.id))
         .cloned()
@@ -339,6 +339,19 @@ pub async fn run(a: Args) -> Result<()> {
     if new.is_empty() {
         println!("Nothing new: every one of them is in this memory already.");
         return Ok(());
+    }
+    // A changed note is a new version of its source. Move only its metadata date, after
+    // checking the content-derived id, so the rendered text and id remain stable on re-import.
+    if a.kind == Kind::Folder {
+        for episode in &mut new {
+            if let Some(previous) = target.document_time(&episode.source).await?
+                && episode.occurred_at <= previous
+            {
+                episode.occurred_at = previous
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow!("stored date overflow for {}", episode.source))?;
+            }
+        }
     }
     let estimate = cost(&new, model.as_ref(), price);
     if estimate.paid && estimate.big && !a.yes {
@@ -393,7 +406,7 @@ pub async fn run(a: Args) -> Result<()> {
 }
 
 /// The time an item is dated by: its last turn's (a conversation's last message), else when it was last changed
-/// or started; a note's mtime.
+/// or started; a note's frontmatter date or mtime.
 fn last_time(it: &Item) -> Option<i64> {
     match it {
         Item::Conversation(c) => c
@@ -862,6 +875,49 @@ impl Target {
                     .map(|(e, _)| e.id.clone())
                     .collect())
             }
+        }
+    }
+
+    /// The date of the current version of a document, if one is stored.
+    async fn document_time(&self, source: &str) -> Result<Option<i64>> {
+        match self {
+            Target::Server { port } => {
+                let (status, text) = post(
+                    *port,
+                    "/document",
+                    &json!({"data": [[0, source]]}),
+                    Duration::from_secs(60),
+                )
+                .await?;
+                if status != 200 {
+                    bail!(
+                        "the server answered /document with {status}: {}",
+                        text.trim()
+                    );
+                }
+                let response: Value = serde_json::from_str(text.trim())
+                    .context("the server's answer to /document")?;
+                let row = response["data"]
+                    .as_array()
+                    .and_then(|rows| rows.first())
+                    .ok_or_else(|| anyhow!("the server's /document answered {response}"))?;
+                if row[1].is_null() {
+                    return Ok(None);
+                }
+                let at = row[1]["occurred_at"]
+                    .as_i64()
+                    .ok_or_else(|| anyhow!("the server's /document answered {response}"))?;
+                Ok(Some(at))
+            }
+            Target::Store { store, scope, .. } => Ok(store
+                .document(
+                    scope,
+                    &crate::Principal::new(crate::server::SERVICE_PRINCIPAL, &[]),
+                    source,
+                    None,
+                )
+                .await?
+                .map(|(_, at, _)| at)),
         }
     }
 
