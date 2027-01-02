@@ -24,7 +24,7 @@ COPY bin/${BUILDARCH}/ampup-memory /tmp/ampup-memory
 RUN AMPUP_MEMORY_MODEL_DIR=/fetch /tmp/ampup-memory embed warmup >/dev/null \
     && cp -rL /fetch /models && find /models -name '*.lock' -delete && mkdir /data
 
-FROM cgr.dev/chainguard/wolfi-base:latest@sha256:08fde33c72c0d405d41a7176291e445d12572ce9adc8fe494aa0be6e92f826a5
+FROM cgr.dev/chainguard/wolfi-base:latest@sha256:0832f44406b8c9adac5783a829e2cae1daa7a7f32f56e61135f13151995385fc
 ARG TARGETARCH
 RUN apk add --no-cache socat tini libgcc libstdc++ ca-certificates-bundle
 COPY bin/${TARGETARCH}/ /usr/local/bin/
