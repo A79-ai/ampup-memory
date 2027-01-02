@@ -17,7 +17,7 @@
 #   docker buildx build --platform linux/arm64 --load -t ampup-memory-onprem:local -f tools/deploy/docker/onprem.Dockerfile ctx
 # Bases are pinned by digest, so a release is rebuilt from what it was first built from: move them on purpose.
 
-FROM --platform=$BUILDPLATFORM cgr.dev/chainguard/glibc-dynamic:latest-dev@sha256:392959e0ab54741a15d22d4ffb262732d1e92e324f39a6268c74c7781c2f222d AS model
+FROM --platform=$BUILDPLATFORM cgr.dev/chainguard/glibc-dynamic:latest-dev@sha256:b5375136778c58fcac42cfc8eaccf5e3d52b5666210baa6359e528b139244cfc AS model
 ARG BUILDARCH
 USER root
 COPY bin/${BUILDARCH}/ampup-memory /tmp/ampup-memory
