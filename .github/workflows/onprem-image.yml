@@ -13,11 +13,12 @@
 # access.sh grants, revokes and shares it). Its tags are immutable, so a pinned version never changes under anyone:
 # there is no :latest, and a run for a tag that is already published only adds what is missing (a tarball, say).
 # Each platform is built on its own runner (the image installs packages for its platform), checked as it ships, and
-# pushed by digest; `publish` joins the two under the tag, signs it with cosign (keyless: this workflow's identity)
-# and puts a `docker save` tarball of each platform, with its sha256 and cosign bundle, in
+# handed over as a file. `publish` waits for a reviewer of the `onprem-release` environment, and is the only job that
+# reaches Google Cloud: it pushes both by digest, joins them under the tag, signs it with cosign (keyless: this
+# workflow's identity) and puts a `docker save` tarball of each platform, with its sha256 and cosign bundle, in
 # gs://ampup-memory-onprem-dist/<tag>/ for machines that can't pull. Google Cloud is reached with the job's GitHub
 # OIDC token (.github/scripts/gcp-token.sh): no key is stored. The provider (devragapp, pool github-actions,
-# ampup-memory-release) lets in only this workflow, run from main or from a v* tag.
+# ampup-memory-release) lets in only this workflow, run from main or from a v* tag, in that environment.
 name: On-prem image
 
 on:
@@ -51,12 +52,8 @@ jobs:
     name: Which release
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    permissions:
-      contents: read
-      id-token: write
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
-      published: ${{ steps.tag.outputs.published }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: tag
@@ -74,22 +71,13 @@ jobs:
           fi
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "::error::not a server release tag: '$TAG'"; exit 1; }
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName > /dev/null
-          token=$(.github/scripts/gcp-token.sh "$GCP_PROVIDER" "$GCP_SA")
-          echo "::add-mask::$token"
-          echo "$token" | docker login -u oauth2accesstoken --password-stdin https://us-docker.pkg.dev
-          if docker buildx imagetools inspect "$IMAGE:$TAG" > /dev/null 2>&1; then published=true; else published=false; fi
-          echo "$IMAGE:$TAG published already: $published"
-          { echo "tag=$TAG"; echo "published=$published"; } >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build (${{ matrix.arch }})
     needs: resolve
-    if: needs.resolve.outputs.published == 'false'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
-    permissions:
-      contents: read
-      id-token: write
     strategy:
       matrix:
         include:
@@ -100,7 +88,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Build, check and push by digest
+      - name: Build and check
         run: |
           archive=ampup-memory-cloud-${{ matrix.target }}.tar.gz
           # The client of the same release: a server's archives other than the cloud one carry it.
@@ -152,27 +140,21 @@ jobs:
             docker exec onprem-check ampup-memory-client admin status
           fi
           docker rm -f onprem-check
-          token=$(.github/scripts/gcp-token.sh "$GCP_PROVIDER" "$GCP_SA")
-          echo "::add-mask::$token"
-          echo "$token" | docker login -u oauth2accesstoken --password-stdin https://us-docker.pkg.dev
+          mkdir "$RUNNER_TEMP/oci"
           docker buildx build --platform "linux/${{ matrix.arch }}" --attest type=sbom "${labels[@]}" \
-            --output "type=image,name=$IMAGE,push-by-digest=true,name-canonical=true,push=true" \
-            --metadata-file "$RUNNER_TEMP/meta.json" -f tools/deploy/docker/onprem.Dockerfile "$ctx"
-          mkdir -p "$RUNNER_TEMP/digest"
-          python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["containerimage.digest"])' "$RUNNER_TEMP/meta.json" \
-            > "$RUNNER_TEMP/digest/${{ matrix.arch }}"
-          cat "$RUNNER_TEMP/digest/${{ matrix.arch }}"
+            --output "type=oci,dest=$RUNNER_TEMP/oci/${{ matrix.arch }}.tar" \
+            -f tools/deploy/docker/onprem.Dockerfile "$ctx"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: onprem-digest-${{ matrix.arch }}
-          path: ${{ runner.temp }}/digest/${{ matrix.arch }}
-          retention-days: 1
+          name: onprem-image-${{ matrix.arch }}
+          path: ${{ runner.temp }}/oci/${{ matrix.arch }}.tar
+          compression-level: 0
+          retention-days: 30 # as long as a run can wait for its reviewer
 
   publish:
     name: Tag, sign and publish the tarballs
     needs: [resolve, build]
-    # Also when the image was published already (build skipped): its tarballs are made if any is missing.
-    if: ${{ !cancelled() && needs.resolve.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    environment: onprem-release # its reviewers approve each run
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -185,10 +167,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: needs.build.result == 'success'
         with:
-          path: digest
-          pattern: onprem-digest-*
+          path: oci
+          pattern: onprem-image-*
           merge-multiple: true
       - name: Tag, sign, and publish the tarballs
         run: |
@@ -204,7 +185,13 @@ jobs:
           if docker buildx imagetools inspect "$ref" > /dev/null 2>&1; then
             echo "$ref is already published: not tagging or signing again"
           else
-            docker buildx imagetools create -t "$ref" "$IMAGE@$(cat digest/amd64)" "$IMAGE@$(cat digest/arm64)"
+            images=()
+            for arch in amd64 arm64; do
+              d=$(tar -xOf "oci/$arch.tar" index.json | python3 -c 'import json,sys; [m] = json.load(sys.stdin)["manifests"]; print(m["digest"])')
+              skopeo copy --all --preserve-digests "oci-archive:oci/$arch.tar" "docker://$IMAGE@$d"
+              images+=("$IMAGE@$d")
+            done
+            docker buildx imagetools create -t "$ref" "${images[@]}"
             digest=$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest.Digest}}' | tr -d '"')
             "$cosign" sign --yes "$IMAGE@$digest"
           fi
